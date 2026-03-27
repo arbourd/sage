@@ -1,0 +1,211 @@
+package cmd
+
+import (
+	"cmp"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"text/tabwriter"
+
+	"github.com/spf13/cobra"
+)
+
+var agentsCmd = &cobra.Command{
+	Use:     "agents",
+	Aliases: []string{"agent"},
+	Short:   "Manage agents",
+}
+
+// --- add ---
+
+var (
+	agentAddPath string
+	agentAddName string
+	agentAddRef  string
+)
+
+var agentsAddCmd = &cobra.Command{
+	Use:   "add <repo>",
+	Short: "Add an agent from a git repository",
+	Long: `Add an agent from a git repository.
+
+Accepted formats for <repo>:
+
+  Full git URL:
+    sage agents add https://github.com/owner/repo.git
+
+  GitHub tree URL (sets repo, branch, and path automatically):
+    sage agents add https://github.com/owner/repo/tree/main/agent-name
+
+  GitHub shorthand owner/repo/path (uses repo's default branch):
+    sage agents add owner/repo/agent-name
+    sage agents add spf13/agents/my-agent
+
+  npx install command (paste directly from an agent's README):
+    sage agents add npx agents@latest add owner/repo/agent-name`,
+	Args: cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		repo, ref, agentPath := parseRepoArg(args[0], agentAddRef, agentAddPath)
+
+		if agentPath == "" {
+			fmt.Printf("Cloning %s to detect agents ...\n", repo)
+			tmpDir, err := cloneRepo(repo, ref)
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(tmpDir)
+
+			paths, err := findAgents(tmpDir)
+			if err != nil {
+				return fmt.Errorf("searching for agents: %w", err)
+			}
+
+			switch len(paths) {
+			case 0:
+				return fmt.Errorf("no agent.md found in repo; use --path to specify the agent directory")
+			case 1:
+				agentPath = paths[0]
+				fmt.Printf("  Found agent at: %s\n", agentPath)
+			default:
+				fmt.Println("  Multiple agents found:")
+				for _, p := range paths {
+					fmt.Printf("    %s\n", filepath.Base(p))
+				}
+				fmt.Println("  Installing all ...")
+
+				cfg, err := LoadConfig(agentsDir)
+				if err != nil {
+					return err
+				}
+
+				for _, p := range paths {
+					name := filepath.Base(p)
+					if p == "." {
+						name = repoName(repo)
+					}
+					r := Resource{
+						Name: name,
+						Repo: repo,
+						Path: p,
+						Ref:  ref,
+					}
+					cfg.AddAgent(r)
+					fmt.Printf("  Syncing agent %q ...\n", name)
+					if err := syncResourceFromDir(agentsDir, KindAgent, tmpDir, r); err != nil {
+						return fmt.Errorf("sync failed for %q: %w", name, err)
+					}
+					fmt.Printf("  ✓ %s\n", name)
+				}
+
+				return cfg.Save(agentsDir)
+			}
+		}
+
+		name := agentAddName
+		if name == "" {
+			if agentPath == "." {
+				name = repoName(repo)
+			} else {
+				name = filepath.Base(agentPath)
+			}
+		}
+
+		cfg, err := LoadConfig(agentsDir)
+		if err != nil {
+			return err
+		}
+
+		r := Resource{
+			Name: name,
+			Repo: repo,
+			Path: agentPath,
+			Ref:  ref,
+		}
+		cfg.AddAgent(r)
+
+		fmt.Printf("Syncing agent %q from %s (path: %s) ...\n", name, repo, agentPath)
+		if err := syncResource(agentsDir, KindAgent, r); err != nil {
+			return fmt.Errorf("sync failed: %w", err)
+		}
+		fmt.Printf("  ✓ %s\n", name)
+
+		return cfg.Save(agentsDir)
+	},
+}
+
+// --- list ---
+
+var agentsListCmd = &cobra.Command{
+	Use:   "list",
+	Short: "List managed agents",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := LoadConfig(agentsDir)
+		if err != nil {
+			return err
+		}
+
+		if len(cfg.Agents) == 0 {
+			fmt.Println("No agents in manifest.")
+			return nil
+		}
+
+		slices.SortFunc(cfg.Agents, func(a, b Resource) int {
+			return cmp.Compare(a.Name, b.Name)
+		})
+
+		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(w, "NAME\tREPO\tPATH\tREF")
+		for _, r := range cfg.Agents {
+			ref := r.Ref
+			if ref == "" {
+				ref = "(default)"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Name, r.Repo, r.Path, ref)
+		}
+		return w.Flush()
+	},
+}
+
+// --- remove ---
+
+var agentsRemoveCmd = &cobra.Command{
+	Use:   "remove <name>",
+	Short: "Remove an agent",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		name := args[0]
+
+		cfg, err := LoadConfig(agentsDir)
+		if err != nil {
+			return err
+		}
+
+		if !cfg.RemoveAgent(name) {
+			return fmt.Errorf("agent %q not found in manifest", name)
+		}
+
+		agentDir := filepath.Join(agentsDir, "agents", name)
+		if err := os.RemoveAll(agentDir); err != nil {
+			return fmt.Errorf("removing %s: %w", agentDir, err)
+		}
+
+		if err := cfg.Save(agentsDir); err != nil {
+			return err
+		}
+
+		fmt.Printf("Removed agent %q\n", name)
+		return nil
+	},
+}
+
+func init() {
+	agentsAddCmd.Flags().StringVar(&agentAddPath, "path", "", "path to agent directory within the repo")
+	agentsAddCmd.Flags().StringVar(&agentAddName, "name", "", "local agent name (default: derived from path)")
+	agentsAddCmd.Flags().StringVar(&agentAddRef, "ref", "", "git branch, tag, or commit to track")
+
+	agentsCmd.AddCommand(agentsAddCmd)
+	agentsCmd.AddCommand(agentsListCmd)
+	agentsCmd.AddCommand(agentsRemoveCmd)
+	rootCmd.AddCommand(agentsCmd)
+}

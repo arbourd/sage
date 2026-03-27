@@ -8,17 +8,23 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Skill represents a skill entry in the manifest.
-type Skill struct {
+// Resource represents a tracked entry in the manifest (skill, agent, task, or memory).
+type Resource struct {
 	Name string `yaml:"name"`
 	Repo string `yaml:"repo"`
 	Path string `yaml:"path"`
 	Ref  string `yaml:"ref,omitempty"`
 }
 
+// Skill is an alias for Resource, retained for backward compatibility.
+type Skill = Resource
+
 // Config represents the sage.yaml manifest.
 type Config struct {
-	Skills []Skill `yaml:"skills,omitempty"`
+	Skills   []Resource `yaml:"skills,omitempty"`
+	Agents   []Resource `yaml:"agents,omitempty"`
+	Tasks    []Resource `yaml:"tasks,omitempty"`
+	Memories []Resource `yaml:"memories,omitempty"`
 }
 
 // LoadConfig reads the manifest from the given agents directory.
@@ -54,21 +60,43 @@ func (c *Config) Save(dir string) error {
 }
 
 // AddSkill adds a skill to the config, replacing any existing entry with the same name.
-func (c *Config) AddSkill(s Skill) {
-	for i, existing := range c.Skills {
-		if existing.Name == s.Name {
-			c.Skills[i] = s
+func (c *Config) AddSkill(s Resource) { addResource(&c.Skills, s) }
+
+// AddAgent adds an agent to the config, replacing any existing entry with the same name.
+func (c *Config) AddAgent(a Resource) { addResource(&c.Agents, a) }
+
+// AddTask adds a task to the config, replacing any existing entry with the same name.
+func (c *Config) AddTask(t Resource) { addResource(&c.Tasks, t) }
+
+// AddMemory adds a memory to the config, replacing any existing entry with the same name.
+func (c *Config) AddMemory(m Resource) { addResource(&c.Memories, m) }
+
+// RemoveSkill removes a skill by name. Returns false if not found.
+func (c *Config) RemoveSkill(name string) bool { return removeResource(&c.Skills, name) }
+
+// RemoveAgent removes an agent by name. Returns false if not found.
+func (c *Config) RemoveAgent(name string) bool { return removeResource(&c.Agents, name) }
+
+// RemoveTask removes a task by name. Returns false if not found.
+func (c *Config) RemoveTask(name string) bool { return removeResource(&c.Tasks, name) }
+
+// RemoveMemory removes a memory by name. Returns false if not found.
+func (c *Config) RemoveMemory(name string) bool { return removeResource(&c.Memories, name) }
+
+func addResource(slice *[]Resource, r Resource) {
+	for i, existing := range *slice {
+		if existing.Name == r.Name {
+			(*slice)[i] = r
 			return
 		}
 	}
-	c.Skills = append(c.Skills, s)
+	*slice = append(*slice, r)
 }
 
-// RemoveSkill removes a skill by name. Returns false if not found.
-func (c *Config) RemoveSkill(name string) bool {
-	for i, s := range c.Skills {
-		if s.Name == name {
-			c.Skills = append(c.Skills[:i], c.Skills[i+1:]...)
+func removeResource(slice *[]Resource, name string) bool {
+	for i, r := range *slice {
+		if r.Name == name {
+			*slice = append((*slice)[:i], (*slice)[i+1:]...)
 			return true
 		}
 	}

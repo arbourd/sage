@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -11,6 +13,7 @@ import (
 
 var skillsCmd = &cobra.Command{
 	Use:   "skills",
+	Aliases: []string{"skill"},
 	Short: "Manage skills",
 }
 
@@ -25,22 +28,89 @@ var (
 var skillsAddCmd = &cobra.Command{
 	Use:   "add <repo>",
 	Short: "Add a skill from a git repository",
+	Long: `Add a skill from a git repository.
+
+Accepted formats for <repo>:
+
+  Full git URL:
+    sage skills add https://github.com/owner/repo.git
+
+  GitHub tree URL (sets repo, branch, and path automatically):
+    sage skills add https://github.com/owner/repo/tree/main/skill-name
+
+  GitHub shorthand owner/repo/path (uses repo's default branch):
+    sage skills add owner/repo/skill-name
+    sage skills add spf13/go-skills/go
+
+  npx install command (paste directly from a skill's README):
+    sage skills add npx skills@latest add owner/repo/skill-name
+    sage skills add npx skills@latest add spf13/go-skills/cobra-viper`,
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		repo := args[0]
+		repo, ref, skillPath := parseRepoArg(args[0], addRef, addPath)
 
-		name := addName
-		if name == "" {
-			// Derive from the last segment of --path, or the repo name.
-			if addPath != "" {
-				name = filepath.Base(addPath)
-			} else {
-				name = repoName(repo)
+		// Auto-detect skill path if not provided.
+		if skillPath == "" {
+			fmt.Printf("Cloning %s to detect skills ...\n", repo)
+			tmpDir, err := cloneRepo(repo, ref)
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(tmpDir)
+
+			paths, err := findSkills(tmpDir)
+			if err != nil {
+				return fmt.Errorf("searching for skills: %w", err)
+			}
+
+			switch len(paths) {
+			case 0:
+				return fmt.Errorf("no SKILL.md found in repo; use --path to specify the skill directory")
+			case 1:
+				skillPath = paths[0]
+				fmt.Printf("  Found skill at: %s\n", skillPath)
+			default:
+				fmt.Println("  Multiple skills found:")
+				for _, p := range paths {
+					fmt.Printf("    %s\n", filepath.Base(p))
+				}
+				fmt.Println("  Installing all ...")
+
+				cfg, err := LoadConfig(agentsDir)
+				if err != nil {
+					return err
+				}
+
+				for _, p := range paths {
+					name := filepath.Base(p)
+					if p == "." {
+						name = repoName(repo)
+					}
+					s := Resource{
+						Name: name,
+						Repo: repo,
+						Path: p,
+						Ref:  ref,
+					}
+					cfg.AddSkill(s)
+					fmt.Printf("  Syncing %q ...\n", name)
+					if err := syncSkillFromDir(agentsDir, tmpDir, s); err != nil {
+						return fmt.Errorf("sync failed for %q: %w", name, err)
+					}
+					fmt.Printf("  ✓ %s\n", name)
+				}
+
+				return cfg.Save(agentsDir)
 			}
 		}
 
-		if addPath == "" {
-			return fmt.Errorf("--path is required (path to skill directory within the repo)")
+		name := addName
+		if name == "" {
+			if skillPath == "." {
+				name = repoName(repo)
+			} else {
+				name = filepath.Base(skillPath)
+			}
 		}
 
 		cfg, err := LoadConfig(agentsDir)
@@ -48,16 +118,16 @@ var skillsAddCmd = &cobra.Command{
 			return err
 		}
 
-		s := Skill{
+		s := Resource{
 			Name: name,
 			Repo: repo,
-			Path: addPath,
-			Ref:  addRef,
+			Path: skillPath,
+			Ref:  ref,
 		}
 
 		cfg.AddSkill(s)
 
-		fmt.Printf("Syncing skill %q from %s (path: %s) ...\n", name, repo, addPath)
+		fmt.Printf("Syncing skill %q from %s (path: %s) ...\n", name, repo, skillPath)
 		if err := syncSkill(agentsDir, s); err != nil {
 			return fmt.Errorf("sync failed: %w", err)
 		}
@@ -86,6 +156,10 @@ var skillsListCmd = &cobra.Command{
 			fmt.Println("No skills in manifest.")
 			return nil
 		}
+
+		slices.SortFunc(cfg.Skills, func(a, b Skill) int {
+			return cmp.Compare(a.Name, b.Name)
+		})
 
 		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(w, "NAME\tREPO\tPATH\tREF")
