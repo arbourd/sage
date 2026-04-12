@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -44,9 +45,9 @@ Accepted formats for <repo>:
 
   npx install command (paste directly from a task's README):
     sage tasks add npx tasks@latest add owner/repo/task-name`,
-	Args: cobra.ExactArgs(1),
+	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		repo, ref, taskPath := parseRepoArg(args[0], taskAddRef, taskAddPath)
+		repo, ref, taskPath := parseRepoArg(strings.Join(args, " "), taskAddRef, taskAddPath)
 
 		if taskPath == "" {
 			fmt.Printf("Cloning %s to detect tasks ...\n", repo)

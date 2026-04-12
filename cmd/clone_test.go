@@ -171,14 +171,23 @@ func TestParseGitHubShorthand(t *testing.T) {
 			wantOK:        true,
 		},
 		{
+			name:          "two-segment owner/repo with no path",
+			input:         "sickn33/antigravity-awesome-skills",
+			wantRepoURL:   "https://github.com/sickn33/antigravity-awesome-skills",
+			wantSkillPath: "",
+			wantOK:        true,
+		},
+		{
 			name:   "full HTTPS URL rejected",
 			input:  "https://github.com/owner/repo/tree/main/tdd",
 			wantOK: false,
 		},
 		{
-			name:   "only owner/repo — no path segment",
-			input:  "owner/repo",
-			wantOK: false,
+			name:          "only owner/repo — no path segment",
+			input:         "owner/repo",
+			wantRepoURL:   "https://github.com/owner/repo",
+			wantSkillPath: "",
+			wantOK:        true,
 		},
 		{
 			name:   "empty string",
@@ -257,6 +266,20 @@ func TestParseRepoArg(t *testing.T) {
 			wantRepo: "https://github.com/spf13/go-skills",
 			wantRef:  "",
 			wantPath: "cobra-viper",
+		},
+		{
+			name:     "npx command with two-segment owner/repo (no path)",
+			arg:      "npx skills add sickn33/antigravity-awesome-skills",
+			wantRepo: "https://github.com/sickn33/antigravity-awesome-skills",
+			wantRef:  "",
+			wantPath: "",
+		},
+		{
+			name:     "shorthand owner/repo expands with no path",
+			arg:      "sickn33/antigravity-awesome-skills",
+			wantRepo: "https://github.com/sickn33/antigravity-awesome-skills",
+			wantRef:  "",
+			wantPath: "",
 		},
 		{
 			name:     "plain URL passthrough",
@@ -401,5 +424,156 @@ func TestDetectKinds(t *testing.T) {
 	}
 	if len(found[KindMemory]) != 1 || found[KindMemory][0] != "memories/prefs.md" {
 		t.Errorf("memories: got %v", found[KindMemory])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Local-path helpers
+// ---------------------------------------------------------------------------
+
+func TestIsLocalPath(t *testing.T) {
+	tests := []struct {
+		input string
+		want  bool
+	}{
+		{"~/code/skills", true},
+		{"~", true},
+		{"./skills", true},
+		{"../skills", true},
+		{"/absolute/path", true},
+		{"owner/repo", false},
+		{"owner/repo/path", false},
+		{"https://github.com/owner/repo", false},
+		{"npx skills@latest add owner/repo/path", false},
+	}
+	for _, tt := range tests {
+		if got := isLocalPath(tt.input); got != tt.want {
+			t.Errorf("isLocalPath(%q) = %v, want %v", tt.input, got, tt.want)
+		}
+	}
+}
+
+func TestExpandPath(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		input   string
+		wantSuf string // expected suffix of the result
+		wantErr bool
+	}{
+		{"~/foo/bar", "/foo/bar", false},
+		{"~", "", false}, // result == home
+		{"/abs/path", "/abs/path", false},
+	}
+	for _, tt := range tests {
+		got, err := expandPath(tt.input)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("expandPath(%q) err = %v, wantErr %v", tt.input, err, tt.wantErr)
+			continue
+		}
+		if tt.input == "~" {
+			if got != home {
+				t.Errorf("expandPath(~) = %q, want %q", got, home)
+			}
+			continue
+		}
+		want := home + tt.wantSuf
+		if tt.input == "/abs/path" {
+			want = "/abs/path"
+		}
+		if got != want {
+			t.Errorf("expandPath(%q) = %q, want %q", tt.input, got, want)
+		}
+	}
+}
+
+func TestLinkPath(t *testing.T) {
+	src := t.TempDir()
+	dst := filepath.Join(t.TempDir(), "link")
+
+	// Create symlink.
+	if err := linkPath(src, dst); err != nil {
+		t.Fatalf("linkPath: %v", err)
+	}
+	fi, err := os.Lstat(dst)
+	if err != nil {
+		t.Fatalf("Lstat after linkPath: %v", err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("expected a symlink, got a regular entry")
+	}
+	target, err := os.Readlink(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target != src {
+		t.Errorf("symlink target = %q, want %q", target, src)
+	}
+
+	// Replace existing symlink — should not error.
+	src2 := t.TempDir()
+	if err := linkPath(src2, dst); err != nil {
+		t.Fatalf("linkPath (replace): %v", err)
+	}
+	target2, _ := os.Readlink(dst)
+	if target2 != src2 {
+		t.Errorf("replaced symlink target = %q, want %q", target2, src2)
+	}
+
+	// Real directory at dst — should error.
+	realDir := t.TempDir()
+	if err := linkPath(src, realDir); err == nil {
+		t.Error("expected error when dst is a real directory, got nil")
+	}
+}
+
+func TestSyncLocalResource(t *testing.T) {
+	srcRoot := t.TempDir()
+	mkFile(t, srcRoot, "cobra-viper/SKILL.md", "")
+	mkFile(t, srcRoot, "cobra-viper/prompt.md", "prompt content")
+
+	agentsD := t.TempDir()
+	r := Resource{
+		Name:      "cobra-viper",
+		LocalPath: srcRoot,
+		Path:      "cobra-viper",
+	}
+
+	if err := syncLocalResource(agentsD, KindSkill, r); err != nil {
+		t.Fatalf("syncLocalResource: %v", err)
+	}
+
+	link := filepath.Join(agentsD, "skills", "cobra-viper")
+	fi, err := os.Lstat(link)
+	if err != nil {
+		t.Fatalf("Lstat %s: %v", link, err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("expected symlink at skills/cobra-viper")
+	}
+	target, _ := os.Readlink(link)
+	if target != filepath.Join(srcRoot, "cobra-viper") {
+		t.Errorf("symlink target = %q, want %q", target, filepath.Join(srcRoot, "cobra-viper"))
+	}
+}
+
+func TestLocalResourceKind(t *testing.T) {
+	dir := t.TempDir()
+
+	// No marker → not a resource.
+	if _, ok := localResourceKind(dir); ok {
+		t.Error("expected no kind for empty directory")
+	}
+
+	// Add SKILL.md.
+	mkFile(t, dir, "SKILL.md", "")
+	kind, ok := localResourceKind(dir)
+	if !ok {
+		t.Fatal("expected KindSkill, got nothing")
+	}
+	if kind != KindSkill {
+		t.Errorf("got %q, want KindSkill", kind)
 	}
 }

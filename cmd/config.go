@@ -9,11 +9,14 @@ import (
 )
 
 // Resource represents a tracked entry in the manifest (skill, agent, task, or memory).
+// Remote resources set Repo (and optionally Ref); local resources set LocalPath instead.
+// Path is the sub-path within the repo or local directory ("." when the root is the resource itself).
 type Resource struct {
-	Name string `yaml:"name"`
-	Repo string `yaml:"repo"`
-	Path string `yaml:"path"`
-	Ref  string `yaml:"ref,omitempty"`
+	Name      string `yaml:"name"`
+	Repo      string `yaml:"repo"`
+	Path      string `yaml:"path"`
+	Ref       string `yaml:"ref,omitempty"`
+	LocalPath string `yaml:"local_path,omitempty"`
 }
 
 // Skill is an alias for Resource, retained for backward compatibility.
@@ -25,6 +28,7 @@ type Config struct {
 	Agents   []Resource `yaml:"agents,omitempty"`
 	Tasks    []Resource `yaml:"tasks,omitempty"`
 	Memories []Resource `yaml:"memories,omitempty"`
+	Commands []Resource `yaml:"commands,omitempty"`
 }
 
 // LoadConfig reads the manifest from the given agents directory.
@@ -71,6 +75,9 @@ func (c *Config) AddTask(t Resource) { addResource(&c.Tasks, t) }
 // AddMemory adds a memory to the config, replacing any existing entry with the same name.
 func (c *Config) AddMemory(m Resource) { addResource(&c.Memories, m) }
 
+// AddCommand adds a command to the config, replacing any existing entry with the same name.
+func (c *Config) AddCommand(cmd Resource) { addResource(&c.Commands, cmd) }
+
 // RemoveSkill removes a skill by name. Returns false if not found.
 func (c *Config) RemoveSkill(name string) bool { return removeResource(&c.Skills, name) }
 
@@ -82,6 +89,9 @@ func (c *Config) RemoveTask(name string) bool { return removeResource(&c.Tasks, 
 
 // RemoveMemory removes a memory by name. Returns false if not found.
 func (c *Config) RemoveMemory(name string) bool { return removeResource(&c.Memories, name) }
+
+// RemoveCommand removes a command by name. Returns false if not found.
+func (c *Config) RemoveCommand(name string) bool { return removeResource(&c.Commands, name) }
 
 func addResource(slice *[]Resource, r Resource) {
 	for i, existing := range *slice {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -44,9 +45,9 @@ Accepted formats for <repo>:
 
   npx install command (paste directly from an agent's README):
     sage agents add npx agents@latest add owner/repo/agent-name`,
-	Args: cobra.ExactArgs(1),
+	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		repo, ref, agentPath := parseRepoArg(args[0], agentAddRef, agentAddPath)
+		repo, ref, agentPath := parseRepoArg(strings.Join(args, " "), agentAddRef, agentAddPath)
 
 		if agentPath == "" {
 			fmt.Printf("Cloning %s to detect agents ...\n", repo)

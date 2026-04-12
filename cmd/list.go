@@ -46,13 +46,17 @@ func printGroup(w *tabwriter.Writer, label string, resources []Resource) {
 	})
 
 	fmt.Fprintf(w, "\n%s:\n", label)
-	fmt.Fprintln(w, "  NAME\tREPO\tPATH\tREF")
+	fmt.Fprintln(w, "  NAME\tSOURCE\tPATH\tREF")
 	for _, r := range resources {
+		source := r.Repo
 		ref := r.Ref
-		if ref == "" {
+		if r.LocalPath != "" {
+			source = r.LocalPath
+			ref = "(local)"
+		} else if ref == "" {
 			ref = "(default)"
 		}
-		fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", r.Name, r.Repo, r.Path, ref)
+		fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", r.Name, source, r.Path, ref)
 	}
 }
 

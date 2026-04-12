@@ -10,12 +10,20 @@ import (
 )
 
 var addCmd = &cobra.Command{
-	Use:   "add <repo>",
-	Short: "Add resources from a git repository (auto-detects type)",
-	Long: `Add resources from a git repository. Automatically detects resource types
-(skills, agents, tasks, memories) and installs them all.
+	Use:   "add <repo|local-path>",
+	Short: "Add resources from a git repository or local directory (auto-detects type)",
+	Long: `Add resources from a git repository or local directory. Automatically detects
+resource types (skills, agents, tasks, memories) and installs them all.
 
-Accepted formats for <repo>:
+Local directory (symlinked — edits are live):
+  sage add ~/code/my-skills
+  sage add ./my-skill
+  sage add /absolute/path/to/skills
+
+  When the path contains multiple resources they are all linked. Run
+  'sage sync' later to pick up new resources added to the directory.
+
+Accepted formats for remote <repo>:
 
   Full git URL:
     sage add https://github.com/owner/repo.git
@@ -34,9 +42,15 @@ When --path is omitted, the entire repo is scanned and all resources found
 are installed. When --path points to a directory, the resource type is
 inferred from its marker file (SKILL.md, agent.md, task.md). When --path
 points to a .md file, it is installed as a memory.`,
-	Args: cobra.ExactArgs(1),
+	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		repo, ref, resPath := parseRepoArg(args[0], addRef, addPath)
+		arg := strings.Join(args, " ")
+
+		if isLocalPath(arg) {
+			return addLocalSource(arg)
+		}
+
+		repo, ref, resPath := parseRepoArg(arg, addRef, addPath)
 
 		fmt.Printf("Cloning %s ...\n", repo)
 		tmpDir, err := cloneRepo(repo, ref)
@@ -128,20 +142,22 @@ func addAllKinds(cfg *Config, repo, ref, tmpDir string) error {
 		path string
 	}
 	var items []entry
-	for _, p := range kinds[KindSkill]  { items = append(items, entry{KindSkill, p}) }
-	for _, p := range kinds[KindAgent]  { items = append(items, entry{KindAgent, p}) }
-	for _, p := range kinds[KindTask]   { items = append(items, entry{KindTask, p}) }
-	for _, p := range kinds[KindMemory] { items = append(items, entry{KindMemory, p}) }
+	for _, p := range kinds[KindSkill]    { items = append(items, entry{KindSkill, p}) }
+	for _, p := range kinds[KindAgent]    { items = append(items, entry{KindAgent, p}) }
+	for _, p := range kinds[KindTask]     { items = append(items, entry{KindTask, p}) }
+	for _, p := range kinds[KindMemory]   { items = append(items, entry{KindMemory, p}) }
+	for _, p := range kinds[KindCommand]  { items = append(items, entry{KindCommand, p}) }
 
 	if len(items) == 0 {
-		return fmt.Errorf("no resources (skills, agents, tasks, or memories) found in %s", repo)
+		return fmt.Errorf("no resources (skills, agents, tasks, memories, or commands) found in %s", repo)
 	}
 
 	var summary []string
-	if n := len(kinds[KindSkill]);  n > 0 { summary = append(summary, fmt.Sprintf("%d skill(s)", n)) }
-	if n := len(kinds[KindAgent]);  n > 0 { summary = append(summary, fmt.Sprintf("%d agent(s)", n)) }
-	if n := len(kinds[KindTask]);   n > 0 { summary = append(summary, fmt.Sprintf("%d task(s)", n)) }
-	if n := len(kinds[KindMemory]); n > 0 { summary = append(summary, fmt.Sprintf("%d memory file(s)", n)) }
+	if n := len(kinds[KindSkill]);   n > 0 { summary = append(summary, fmt.Sprintf("%d skill(s)", n)) }
+	if n := len(kinds[KindAgent]);   n > 0 { summary = append(summary, fmt.Sprintf("%d agent(s)", n)) }
+	if n := len(kinds[KindTask]);    n > 0 { summary = append(summary, fmt.Sprintf("%d task(s)", n)) }
+	if n := len(kinds[KindMemory]);  n > 0 { summary = append(summary, fmt.Sprintf("%d memory file(s)", n)) }
+	if n := len(kinds[KindCommand]); n > 0 { summary = append(summary, fmt.Sprintf("%d command(s)", n)) }
 	fmt.Printf("  Found %s\n", strings.Join(summary, ", "))
 	fmt.Println("  Installing all ...")
 
@@ -168,6 +184,9 @@ func resourceName(kind ResourceKind, path, repo string) string {
 		base := filepath.Base(path)
 		return strings.TrimSuffix(base, ".md")
 	}
+	if kind == KindCommand {
+		return filepath.Base(path)
+	}
 	if path == "." {
 		return repoName(repo)
 	}
@@ -185,12 +204,157 @@ func addToConfig(cfg *Config, kind ResourceKind, r Resource) {
 		cfg.AddTask(r)
 	case KindMemory:
 		cfg.AddMemory(r)
+	case KindCommand:
+		cfg.AddCommand(r)
 	}
 }
 
 func init() {
-	addCmd.Flags().StringVar(&addPath, "path", "", "path to resource within the repo")
+	addCmd.Flags().StringVar(&addPath, "path", "", "path to resource within the repo or local directory")
 	addCmd.Flags().StringVar(&addName, "name", "", "local resource name (default: derived from path)")
 	addCmd.Flags().StringVar(&addRef, "ref", "", "git branch, tag, or commit to track")
 	rootCmd.AddCommand(addCmd)
+}
+
+// addLocalSource handles `sage add <local-path>`.
+// Resources are symlinked (not copied) so edits in the source are live.
+// Running `sage sync` later will discover new resources added to the directory.
+func addLocalSource(arg string) error {
+	absDir, err := expandPath(arg)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(absDir)
+	if err != nil {
+		return fmt.Errorf("local path %q: %w", arg, err)
+	}
+
+	cfg, err := LoadConfig(agentsDir)
+	if err != nil {
+		return err
+	}
+
+	// Single .md file → memory.
+	if !info.IsDir() {
+		if !strings.EqualFold(filepath.Ext(absDir), ".md") {
+			return fmt.Errorf("local path %q is not a directory or .md file", arg)
+		}
+		name := addName
+		if name == "" {
+			name = strings.TrimSuffix(filepath.Base(absDir), filepath.Ext(absDir))
+		}
+		r := Resource{Name: name, LocalPath: filepath.Dir(absDir), Path: filepath.Base(absDir)}
+		cfg.AddMemory(r)
+		fmt.Printf("Linking memory %q → %s\n", name, absDir)
+		if err := syncLocalResource(agentsDir, KindMemory, r); err != nil {
+			return err
+		}
+		fmt.Printf("  ✓ %s\n", name)
+		return cfg.Save(agentsDir)
+	}
+
+	// --path: install a specific sub-resource within absDir.
+	if addPath != "" {
+		subAbs := filepath.Join(absDir, filepath.FromSlash(addPath))
+		subInfo, err := os.Stat(subAbs)
+		if err != nil {
+			return fmt.Errorf("local path %q: %w", subAbs, err)
+		}
+		if !subInfo.IsDir() {
+			if !strings.EqualFold(filepath.Ext(addPath), ".md") {
+				return fmt.Errorf("path %q is not a directory or .md file", addPath)
+			}
+			name := addName
+			if name == "" {
+				name = strings.TrimSuffix(filepath.Base(addPath), filepath.Ext(addPath))
+			}
+			r := Resource{Name: name, LocalPath: absDir, Path: filepath.ToSlash(addPath)}
+			cfg.AddMemory(r)
+			fmt.Printf("Linking memory %q → %s\n", name, subAbs)
+			if err := syncLocalResource(agentsDir, KindMemory, r); err != nil {
+				return err
+			}
+			fmt.Printf("  ✓ %s\n", name)
+			return cfg.Save(agentsDir)
+		}
+		kind, _ := localResourceKind(subAbs)
+		if kind == "" {
+			kind = KindSkill
+		}
+		name := addName
+		if name == "" {
+			name = filepath.Base(addPath)
+		}
+		r := Resource{Name: name, LocalPath: absDir, Path: filepath.ToSlash(addPath)}
+		addToConfig(cfg, kind, r)
+		fmt.Printf("Linking %s %q → %s\n", kind, name, subAbs)
+		if err := syncLocalResource(agentsDir, kind, r); err != nil {
+			return err
+		}
+		fmt.Printf("  ✓ %s\n", name)
+		return cfg.Save(agentsDir)
+	}
+
+	// absDir itself is a single resource (has a marker file).
+	if kind, ok := localResourceKind(absDir); ok {
+		name := addName
+		if name == "" {
+			name = filepath.Base(absDir)
+		}
+		// Use the parent as LocalPath so `sage sync` can re-scan siblings.
+		r := Resource{Name: name, LocalPath: filepath.Dir(absDir), Path: filepath.Base(absDir)}
+		addToConfig(cfg, kind, r)
+		fmt.Printf("Linking %s %q → %s\n", kind, name, absDir)
+		if err := syncLocalResource(agentsDir, kind, r); err != nil {
+			return err
+		}
+		fmt.Printf("  ✓ %s\n", name)
+		return cfg.Save(agentsDir)
+	}
+
+	// Scan absDir for all resource types.
+	fmt.Printf("Scanning %s ...\n", absDir)
+	kinds, err := detectKinds(absDir)
+	if err != nil {
+		return fmt.Errorf("detecting resources: %w", err)
+	}
+
+	type item struct {
+		kind ResourceKind
+		path string
+	}
+	var items []item
+	for _, p := range kinds[KindSkill]   { items = append(items, item{KindSkill, p}) }
+	for _, p := range kinds[KindAgent]   { items = append(items, item{KindAgent, p}) }
+	for _, p := range kinds[KindTask]    { items = append(items, item{KindTask, p}) }
+	for _, p := range kinds[KindMemory]  { items = append(items, item{KindMemory, p}) }
+	for _, p := range kinds[KindCommand] { items = append(items, item{KindCommand, p}) }
+
+	if len(items) == 0 {
+		return fmt.Errorf("no resources found in %s", absDir)
+	}
+
+	var summary []string
+	if n := len(kinds[KindSkill]);   n > 0 { summary = append(summary, fmt.Sprintf("%d skill(s)", n)) }
+	if n := len(kinds[KindAgent]);   n > 0 { summary = append(summary, fmt.Sprintf("%d agent(s)", n)) }
+	if n := len(kinds[KindTask]);    n > 0 { summary = append(summary, fmt.Sprintf("%d task(s)", n)) }
+	if n := len(kinds[KindMemory]);  n > 0 { summary = append(summary, fmt.Sprintf("%d memory file(s)", n)) }
+	if n := len(kinds[KindCommand]); n > 0 { summary = append(summary, fmt.Sprintf("%d command(s)", n)) }
+	fmt.Printf("  Found %s\n", strings.Join(summary, ", "))
+	fmt.Println("  Linking all ...")
+
+	for _, it := range items {
+		name := resourceName(it.kind, it.path, absDir)
+		if len(items) == 1 && addName != "" {
+			name = addName
+		}
+		r := Resource{Name: name, LocalPath: absDir, Path: it.path}
+		addToConfig(cfg, it.kind, r)
+		fmt.Printf("  Linking %s %q ...\n", it.kind, name)
+		if err := syncLocalResource(agentsDir, it.kind, r); err != nil {
+			return fmt.Errorf("link failed for %q: %w", name, err)
+		}
+		fmt.Printf("  ✓ %s\n", name)
+	}
+	return cfg.Save(agentsDir)
 }

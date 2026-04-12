@@ -18,6 +18,12 @@ Add anything from a git repo — sage auto-detects skills, agents, tasks, and me
 sage add spf13/go-skills/go
 ```
 
+Or add from a **local directory** (symlinked — edits are live):
+
+```
+sage add ~/code/my-skills
+```
+
 You can also use type-specific commands when you want explicit control:
 
 ```
@@ -41,7 +47,9 @@ sage --agents-dir .agents add owner/repo/resource
 
 ## `sage add` — auto-detect anything
 
-`sage add <repo>` clones the repo, scans for all resource types, and installs them all. `<repo>` accepts:
+`sage add <repo|local-path>` accepts a remote git repo or a local directory. It scans for all resource types and installs them all.
+
+### Remote repo formats
 
 | Format | Example |
 |--------|---------|
@@ -50,11 +58,30 @@ sage --agents-dir .agents add owner/repo/resource
 | GitHub shorthand | `spf13/go-skills/cobra-viper` |
 | npx install command | `npx skills@latest add spf13/go-skills/go` |
 
+### Local directory
+
+```
+sage add ~/code/my-skills            # link all resources found in the directory
+sage add ~/code/my-skills/cobra-viper  # link a single skill
+sage add ./my-skill                  # relative path works too
+```
+
+Resources are **symlinked**, not copied — edits inside the source directory are reflected immediately without re-syncing.
+
+When you add a directory, sage records the path in the manifest. Later runs of `sage sync` **re-scan** the directory and automatically link any new resources added since the last `sage add`.
+
+If a destination already exists as a real directory (e.g. previously installed from git), sage errors and tells you to remove it first:
+
+```
+sage skills remove cobra-viper
+sage add ~/code/my-skills
+```
+
 | Flag | Description |
 |------|-------------|
-| `--path` | Path to a specific resource within the repo |
+| `--path` | Path to a specific resource within the repo or local directory |
 | `--name` | Local name override |
-| `--ref` | Git branch, tag, or commit to track |
+| `--ref` | Git branch, tag, or commit to track (remote only) |
 
 ## Resource Types
 
@@ -69,19 +96,19 @@ sage supports all resource types defined by the [.agents Protocol](https://dotag
 
 Each type has its own subcommand (`sage skills`, `sage agents`, `sage tasks`, `sage memories`) with `add`, `list`, and `remove`.
 
-### `sage skills add <repo> [flags]`
+### `sage skills add <repo|local-path> [flags]`
 
 Add a skill. Searches for directories containing `SKILL.md`.
 
-### `sage agents add <repo> [flags]`
+### `sage agents add <repo|local-path> [flags]`
 
 Add a sub-agent profile. Searches for directories containing `agent.md`.
 
-### `sage tasks add <repo> [flags]`
+### `sage tasks add <repo|local-path> [flags]`
 
 Add a repeat task. Searches for directories containing `task.md`.
 
-### `sage memories add <repo> [flags]`
+### `sage memories add <repo|local-path> [flags]`
 
 Add memory files. Searches for `.md` files inside `memories/` directories.
 
@@ -95,32 +122,44 @@ Remove a resource from the manifest and delete its local files.
 
 ### `sage sync`
 
-Re-sync all resources of all types from their upstream sources.
+Re-sync all resources of all types from their upstream sources. For remote resources this re-clones the repo. For local resources this re-scans the source directory and links any newly added resources.
 
 ## How It Works
 
-sage maintains a manifest (`~/.agents/sage.yaml`) that tracks where each resource came from:
+sage maintains a manifest (`~/.agents/sage.yaml`) that tracks where each resource came from.
 
+**Remote resource:**
 ```yaml
 skills:
-  - name: go
+  - name: cobra-viper
     repo: https://github.com/spf13/go-skills
-    path: go
-agents:
-  - name: code-reviewer
-    repo: https://github.com/owner/agents
-    path: agents/code-reviewer
-tasks:
-  - name: daily-review
-    repo: https://github.com/owner/tasks
-    path: tasks/daily-review
-memories:
-  - name: arch-decisions
-    repo: https://github.com/owner/memories
-    path: memories/arch-decisions.md
+    path: cobra-viper
 ```
 
-When you `add` or `sync`, sage shallow-clones the repo, copies the resource into the appropriate `~/.agents/<type>/` directory, and cleans up. No local cache, no external `git` dependency — sage uses [go-git](https://github.com/go-git/go-git) for a single self-contained binary.
+**Local resource:**
+```yaml
+skills:
+  - name: cobra-viper
+    repo: ""
+    path: cobra-viper
+    local_path: ~/code/my-skills
+```
+
+For remote resources, `sage sync` shallow-clones the repo and copies files into `~/.agents/<type>/`. For local resources it creates (or refreshes) a symlink from `~/.agents/<type>/<name>` to the source directory. No local cache, no external `git` dependency — sage uses [go-git](https://github.com/go-git/go-git) for a single self-contained binary.
+
+## Local Development Workflow
+
+A common pattern when developing your own skills:
+
+```bash
+# One-time: register your local skills folder
+sage add ~/code/my-skills
+
+# Develop freely — changes are live immediately via symlinks
+
+# Added a new skill to ~/code/my-skills? Just sync:
+sage sync
+```
 
 ## Agent Configuration
 

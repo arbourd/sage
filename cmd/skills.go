@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -26,11 +27,19 @@ var (
 )
 
 var skillsAddCmd = &cobra.Command{
-	Use:   "add <repo>",
-	Short: "Add a skill from a git repository",
-	Long: `Add a skill from a git repository.
+	Use:   "add <repo|local-path>",
+	Short: "Add a skill from a git repository or local directory",
+	Long: `Add a skill from a git repository or local directory.
 
-Accepted formats for <repo>:
+Local directory (symlinked — edits are live):
+  sage skills add ~/code/my-skills
+  sage skills add ./my-skill
+
+  A directory containing SKILL.md is linked as a single skill.
+  A directory containing multiple skill subdirectories links them all.
+  Run 'sage sync' later to pick up new skills added to the directory.
+
+Accepted formats for remote <repo>:
 
   Full git URL:
     sage skills add https://github.com/owner/repo.git
@@ -45,9 +54,15 @@ Accepted formats for <repo>:
   npx install command (paste directly from a skill's README):
     sage skills add npx skills@latest add owner/repo/skill-name
     sage skills add npx skills@latest add spf13/go-skills/cobra-viper`,
-	Args:  cobra.ExactArgs(1),
+	Args:  cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		repo, ref, skillPath := parseRepoArg(args[0], addRef, addPath)
+		arg := strings.Join(args, " ")
+
+		if isLocalPath(arg) {
+			return addLocalSource(arg)
+		}
+
+		repo, ref, skillPath := parseRepoArg(arg, addRef, addPath)
 
 		// Auto-detect skill path if not provided.
 		if skillPath == "" {
@@ -162,13 +177,17 @@ var skillsListCmd = &cobra.Command{
 		})
 
 		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(w, "NAME\tREPO\tPATH\tREF")
+		fmt.Fprintln(w, "NAME\tSOURCE\tPATH\tREF")
 		for _, s := range cfg.Skills {
+			source := s.Repo
 			ref := s.Ref
-			if ref == "" {
+			if s.LocalPath != "" {
+				source = s.LocalPath
+				ref = "(local)"
+			} else if ref == "" {
 				ref = "(default)"
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", s.Name, s.Repo, s.Path, ref)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", s.Name, source, s.Path, ref)
 		}
 		return w.Flush()
 	},

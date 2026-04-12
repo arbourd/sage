@@ -44,9 +44,9 @@ Accepted formats for <repo>:
 
   npx install command (paste directly from a memory file's README):
     sage memories add npx memories@latest add owner/repo/memories/prefs.md`,
-	Args: cobra.ExactArgs(1),
+	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		repo, ref, memoryPath := parseRepoArg(args[0], memoryAddRef, memoryAddPath)
+		repo, ref, memoryPath := parseRepoArg(strings.Join(args, " "), memoryAddRef, memoryAddPath)
 
 		if memoryPath == "" {
 			fmt.Printf("Cloning %s to detect memories ...\n", repo)
