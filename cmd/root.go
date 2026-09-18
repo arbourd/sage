@@ -20,6 +20,7 @@ var rootCmd = &cobra.Command{
 		if localFlag && !cmd.Root().PersistentFlags().Changed("agents-dir") {
 			agentsDir = ".agents"
 		}
+		_ = recoverAbandonedInRoots(agentsDir)
 	},
 }
 

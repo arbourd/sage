@@ -44,8 +44,12 @@ inferred from its marker file (SKILL.md, agent.md, task.md). When --path
 points to a .md file, it is installed as a memory.`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if addName != "" {
+			if _, err := validateResourceName(addName); err != nil {
+				return err
+			}
+		}
 		arg := strings.Join(args, " ")
-
 		if isLocalPath(arg) {
 			return addLocalSource(arg)
 		}
@@ -117,17 +121,28 @@ func addSinglePath(cfg *Config, repo, ref, resPath, tmpDir string) error {
 	if addName != "" {
 		name = addName
 	}
+	if _, err := validateResourceName(name); err != nil {
+		return err
+	}
 
 	r := Resource{Name: name, Repo: repo, Path: resPath, Ref: ref}
-	addToConfig(cfg, kind, r)
-
+	if err := addToConfig(cfg, kind, r); err != nil {
+		return err
+	}
 	fmt.Printf("Syncing %s %q from %s (path: %s) ...\n", kind, name, repo, resPath)
-	if err := syncResourceFromDir(agentsDir, kind, tmpDir, r); err != nil {
+	txns, err := syncResourceFromDir(agentsDir, kind, tmpDir, r)
+	if err != nil {
 		return fmt.Errorf("sync failed: %w", err)
 	}
+	if err := cfg.Save(agentsDir); err != nil {
+		_ = rollbackAll(txns)
+		return err
+	}
+	if err := commitAll(txns); err != nil {
+		return err
+	}
 	fmt.Printf("  ✓ %s\n", name)
-
-	return cfg.Save(agentsDir)
+	return nil
 }
 
 // addAllKinds detects and installs every resource of every kind found in tmpDir.
@@ -166,16 +181,28 @@ func addAllKinds(cfg *Config, repo, ref, tmpDir string) error {
 		if len(items) == 1 && addName != "" {
 			name = addName
 		}
+		if _, err := validateResourceName(name); err != nil {
+			return err
+		}
 		r := Resource{Name: name, Repo: repo, Path: it.path, Ref: ref}
-		addToConfig(cfg, it.kind, r)
+		if err := addToConfig(cfg, it.kind, r); err != nil {
+			return err
+		}
 		fmt.Printf("  Syncing %s %q ...\n", it.kind, name)
-		if err := syncResourceFromDir(agentsDir, it.kind, tmpDir, r); err != nil {
+		txns, err := syncResourceFromDir(agentsDir, it.kind, tmpDir, r)
+		if err != nil {
 			return fmt.Errorf("sync failed for %q: %w", name, err)
+		}
+		if err := cfg.Save(agentsDir); err != nil {
+			_ = rollbackAll(txns)
+			return fmt.Errorf("saving manifest for %q: %w", name, err)
+		}
+		if err := commitAll(txns); err != nil {
+			return fmt.Errorf("committing %q: %w", name, err)
 		}
 		fmt.Printf("  ✓ %s\n", name)
 	}
-
-	return cfg.Save(agentsDir)
+	return nil
 }
 
 // resourceName derives the local name for a resource from its repo path and kind.
@@ -193,19 +220,20 @@ func resourceName(kind ResourceKind, path, repo string) string {
 	return filepath.Base(path)
 }
 
-// addToConfig appends a resource to the appropriate config slice.
-func addToConfig(cfg *Config, kind ResourceKind, r Resource) {
+func addToConfig(cfg *Config, kind ResourceKind, r Resource) error {
 	switch kind {
 	case KindSkill:
-		cfg.AddSkill(r)
+		return cfg.AddSkill(r)
 	case KindAgent:
-		cfg.AddAgent(r)
+		return cfg.AddAgent(r)
 	case KindTask:
-		cfg.AddTask(r)
+		return cfg.AddTask(r)
 	case KindMemory:
-		cfg.AddMemory(r)
+		return cfg.AddMemory(r)
 	case KindCommand:
-		cfg.AddCommand(r)
+		return cfg.AddCommand(r)
+	default:
+		return fmt.Errorf("unknown resource kind %q", kind)
 	}
 }
 
@@ -220,6 +248,11 @@ func init() {
 // Resources are symlinked (not copied) so edits in the source are live.
 // Running `sage sync` later will discover new resources added to the directory.
 func addLocalSource(arg string) error {
+	if addName != "" {
+		if _, err := validateResourceName(addName); err != nil {
+			return err
+		}
+	}
 	absDir, err := expandPath(arg)
 	if err != nil {
 		return err
@@ -243,14 +276,27 @@ func addLocalSource(arg string) error {
 		if name == "" {
 			name = strings.TrimSuffix(filepath.Base(absDir), filepath.Ext(absDir))
 		}
+		if _, err := validateResourceName(name); err != nil {
+			return err
+		}
 		r := Resource{Name: name, LocalPath: filepath.Dir(absDir), Path: filepath.Base(absDir)}
-		cfg.AddMemory(r)
+		if err := cfg.AddMemory(r); err != nil {
+			return err
+		}
 		fmt.Printf("Linking memory %q → %s\n", name, absDir)
-		if err := syncLocalResource(agentsDir, KindMemory, r); err != nil {
+		txns, err := syncLocalResource(agentsDir, KindMemory, r)
+		if err != nil {
+			return err
+		}
+		if err := cfg.Save(agentsDir); err != nil {
+			_ = rollbackAll(txns)
+			return err
+		}
+		if err := commitAll(txns); err != nil {
 			return err
 		}
 		fmt.Printf("  ✓ %s\n", name)
-		return cfg.Save(agentsDir)
+		return nil
 	}
 
 	// --path: install a specific sub-resource within absDir.
@@ -268,14 +314,27 @@ func addLocalSource(arg string) error {
 			if name == "" {
 				name = strings.TrimSuffix(filepath.Base(addPath), filepath.Ext(addPath))
 			}
+			if _, err := validateResourceName(name); err != nil {
+				return err
+			}
 			r := Resource{Name: name, LocalPath: absDir, Path: filepath.ToSlash(addPath)}
-			cfg.AddMemory(r)
+			if err := cfg.AddMemory(r); err != nil {
+				return err
+			}
 			fmt.Printf("Linking memory %q → %s\n", name, subAbs)
-			if err := syncLocalResource(agentsDir, KindMemory, r); err != nil {
+			txns, err := syncLocalResource(agentsDir, KindMemory, r)
+			if err != nil {
+				return err
+			}
+			if err := cfg.Save(agentsDir); err != nil {
+				_ = rollbackAll(txns)
+				return err
+			}
+			if err := commitAll(txns); err != nil {
 				return err
 			}
 			fmt.Printf("  ✓ %s\n", name)
-			return cfg.Save(agentsDir)
+			return nil
 		}
 		kind, _ := localResourceKind(subAbs)
 		if kind == "" {
@@ -285,14 +344,27 @@ func addLocalSource(arg string) error {
 		if name == "" {
 			name = filepath.Base(addPath)
 		}
+		if _, err := validateResourceName(name); err != nil {
+			return err
+		}
 		r := Resource{Name: name, LocalPath: absDir, Path: filepath.ToSlash(addPath)}
-		addToConfig(cfg, kind, r)
+		if err := addToConfig(cfg, kind, r); err != nil {
+			return err
+		}
 		fmt.Printf("Linking %s %q → %s\n", kind, name, subAbs)
-		if err := syncLocalResource(agentsDir, kind, r); err != nil {
+		txns, err := syncLocalResource(agentsDir, kind, r)
+		if err != nil {
+			return err
+		}
+		if err := cfg.Save(agentsDir); err != nil {
+			_ = rollbackAll(txns)
+			return err
+		}
+		if err := commitAll(txns); err != nil {
 			return err
 		}
 		fmt.Printf("  ✓ %s\n", name)
-		return cfg.Save(agentsDir)
+		return nil
 	}
 
 	// absDir itself is a single resource (has a marker file).
@@ -301,15 +373,28 @@ func addLocalSource(arg string) error {
 		if name == "" {
 			name = filepath.Base(absDir)
 		}
+		if _, err := validateResourceName(name); err != nil {
+			return err
+		}
 		// Use the parent as LocalPath so `sage sync` can re-scan siblings.
 		r := Resource{Name: name, LocalPath: filepath.Dir(absDir), Path: filepath.Base(absDir)}
-		addToConfig(cfg, kind, r)
+		if err := addToConfig(cfg, kind, r); err != nil {
+			return err
+		}
 		fmt.Printf("Linking %s %q → %s\n", kind, name, absDir)
-		if err := syncLocalResource(agentsDir, kind, r); err != nil {
+		txns, err := syncLocalResource(agentsDir, kind, r)
+		if err != nil {
+			return err
+		}
+		if err := cfg.Save(agentsDir); err != nil {
+			_ = rollbackAll(txns)
+			return err
+		}
+		if err := commitAll(txns); err != nil {
 			return err
 		}
 		fmt.Printf("  ✓ %s\n", name)
-		return cfg.Save(agentsDir)
+		return nil
 	}
 
 	// Scan absDir for all resource types.
@@ -348,13 +433,26 @@ func addLocalSource(arg string) error {
 		if len(items) == 1 && addName != "" {
 			name = addName
 		}
+		if _, err := validateResourceName(name); err != nil {
+			return err
+		}
 		r := Resource{Name: name, LocalPath: absDir, Path: it.path}
-		addToConfig(cfg, it.kind, r)
+		if err := addToConfig(cfg, it.kind, r); err != nil {
+			return err
+		}
 		fmt.Printf("  Linking %s %q ...\n", it.kind, name)
-		if err := syncLocalResource(agentsDir, it.kind, r); err != nil {
+		txns, err := syncLocalResource(agentsDir, it.kind, r)
+		if err != nil {
 			return fmt.Errorf("link failed for %q: %w", name, err)
+		}
+		if err := cfg.Save(agentsDir); err != nil {
+			_ = rollbackAll(txns)
+			return fmt.Errorf("saving manifest: %w", err)
+		}
+		if err := commitAll(txns); err != nil {
+			return fmt.Errorf("committing %q: %w", name, err)
 		}
 		fmt.Printf("  ✓ %s\n", name)
 	}
-	return cfg.Save(agentsDir)
+	return nil
 }

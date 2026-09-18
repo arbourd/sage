@@ -51,7 +51,6 @@ var syncCmd = &cobra.Command{
 		}
 
 		var failed int
-		configDirty := false
 
 		// --- Local resources ---
 		for _, k := range localOrder {
@@ -62,14 +61,19 @@ var syncCmd = &cobra.Command{
 			// Re-create symlinks for all known resources under this source.
 			for _, e := range entries {
 				fmt.Printf("  Linking %s %q ...\n", e.kind, e.res.Name)
-				if err := syncLocalResource(agentsDir, e.kind, e.res); err != nil {
+				txns, err := syncLocalResource(agentsDir, e.kind, e.res)
+				if err != nil {
 					fmt.Printf("    ✗ %s\n", err)
 					failed++
 				} else {
-					fmt.Printf("    ✓ %s\n", e.res.Name)
+					if err := commitAll(txns); err != nil {
+						fmt.Printf("    ✗ commit failed: %s\n", err)
+						failed++
+					} else {
+						fmt.Printf("    ✓ %s\n", e.res.Name)
+					}
 				}
 			}
-
 			// Re-scan for resources that were added since the last `sage add`.
 			// Only do this when we have "container" entries (path != "."),
 			// meaning the whole directory was originally registered.
@@ -110,12 +114,31 @@ var syncCmd = &cobra.Command{
 
 			for _, it := range newItems {
 				name := resourceName(it.kind, it.path, localDir)
+				if _, err := validateResourceName(name); err != nil {
+					fmt.Printf("  warning: skipping unportable %s directory %q: %v\n", it.kind, name, err)
+					continue
+				}
 				r := Resource{Name: name, LocalPath: localDir, Path: it.path}
-				addToConfig(cfg, it.kind, r)
-				configDirty = true
+				if err := addToConfig(cfg, it.kind, r); err != nil {
+					fmt.Printf("  ✗ %s\n", err)
+					failed++
+					continue
+				}
 				fmt.Printf("  New %s %q found, linking ...\n", it.kind, name)
-				if err := syncLocalResource(agentsDir, it.kind, r); err != nil {
+				txns, err := syncLocalResource(agentsDir, it.kind, r)
+				if err != nil {
 					fmt.Printf("    ✗ %s\n", err)
+					failed++
+					continue
+				}
+				if err := cfg.Save(agentsDir); err != nil {
+					_ = rollbackAll(txns)
+					fmt.Printf("    ✗ saving manifest: %s\n", err)
+					failed++
+					continue
+				}
+				if err := commitAll(txns); err != nil {
+					fmt.Printf("    ✗ commit failed: %s\n", err)
 					failed++
 				} else {
 					fmt.Printf("    ✓ %s\n", name)
@@ -141,11 +164,17 @@ var syncCmd = &cobra.Command{
 			if len(entries) == 1 {
 				e := entries[0]
 				fmt.Printf("Syncing %s %q from %s ...\n", e.kind, e.res.Name, e.res.Repo)
-				if err := syncResource(agentsDir, e.kind, e.res); err != nil {
+				txns, err := syncResource(agentsDir, e.kind, e.res)
+				if err != nil {
 					fmt.Printf("  ✗ %s\n", err)
 					failed++
 				} else {
-					fmt.Printf("  ✓ %s\n", e.res.Name)
+					if err := commitAll(txns); err != nil {
+						fmt.Printf("  ✗ commit failed: %s\n", err)
+						failed++
+					} else {
+						fmt.Printf("  ✓ %s\n", e.res.Name)
+					}
 				}
 				continue
 			}
@@ -160,21 +189,27 @@ var syncCmd = &cobra.Command{
 
 			for _, e := range entries {
 				fmt.Printf("  Syncing %s %q ...\n", e.kind, e.res.Name)
-				if err := syncResourceFromDir(agentsDir, e.kind, tmpDir, e.res); err != nil {
+				txns, err := syncResourceFromDir(agentsDir, e.kind, tmpDir, e.res)
+				if err != nil {
 					fmt.Printf("    ✗ %s\n", err)
 					failed++
 				} else {
-					fmt.Printf("    ✓ %s\n", e.res.Name)
+					if err := commitAll(txns); err != nil {
+						fmt.Printf("    ✗ commit failed: %s\n", err)
+						failed++
+					} else {
+						fmt.Printf("    ✓ %s\n", e.res.Name)
+					}
 				}
 			}
 			os.RemoveAll(tmpDir)
 		}
 
-		if configDirty {
-			if err := cfg.Save(agentsDir); err != nil {
-				return fmt.Errorf("saving manifest: %w", err)
-			}
+		if err := mirrorExistingSkills(agentsDir); err != nil {
+			fmt.Printf("✗ mirroring existing skills to Gemini: %s\n", err)
+			failed++
 		}
+
 
 		if failed > 0 {
 			return fmt.Errorf("%d resource(s) failed to sync", failed)

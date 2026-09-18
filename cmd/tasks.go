@@ -47,8 +47,12 @@ Accepted formats for <repo>:
     sage tasks add npx tasks@latest add owner/repo/task-name`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if taskAddName != "" {
+			if _, err := validateResourceName(taskAddName); err != nil {
+				return err
+			}
+		}
 		repo, ref, taskPath := parseRepoArg(strings.Join(args, " "), taskAddRef, taskAddPath)
-
 		if taskPath == "" {
 			fmt.Printf("Cloning %s to detect tasks ...\n", repo)
 			tmpDir, err := cloneRepo(repo, ref)
@@ -85,21 +89,34 @@ Accepted formats for <repo>:
 					if p == "." {
 						name = repoName(repo)
 					}
+					if _, err := validateResourceName(name); err != nil {
+						return err
+					}
 					r := Resource{
 						Name: name,
 						Repo: repo,
 						Path: p,
 						Ref:  ref,
 					}
-					cfg.AddTask(r)
+					if err := cfg.AddTask(r); err != nil {
+						return err
+					}
 					fmt.Printf("  Syncing task %q ...\n", name)
-					if err := syncResourceFromDir(agentsDir, KindTask, tmpDir, r); err != nil {
+					txns, err := syncResourceFromDir(agentsDir, KindTask, tmpDir, r)
+					if err != nil {
 						return fmt.Errorf("sync failed for %q: %w", name, err)
+					}
+					if err := cfg.Save(agentsDir); err != nil {
+						_ = rollbackAll(txns)
+						return fmt.Errorf("saving manifest: %w", err)
+					}
+					if err := commitAll(txns); err != nil {
+						return fmt.Errorf("committing %q: %w", name, err)
 					}
 					fmt.Printf("  ✓ %s\n", name)
 				}
 
-				return cfg.Save(agentsDir)
+				return nil
 			}
 		}
 
@@ -110,6 +127,9 @@ Accepted formats for <repo>:
 			} else {
 				name = filepath.Base(taskPath)
 			}
+		}
+		if _, err := validateResourceName(name); err != nil {
+			return err
 		}
 
 		cfg, err := LoadConfig(agentsDir)
@@ -123,15 +143,24 @@ Accepted formats for <repo>:
 			Path: taskPath,
 			Ref:  ref,
 		}
-		cfg.AddTask(r)
-
+		if err := cfg.AddTask(r); err != nil {
+			return err
+		}
 		fmt.Printf("Syncing task %q from %s (path: %s) ...\n", name, repo, taskPath)
-		if err := syncResource(agentsDir, KindTask, r); err != nil {
+		txns, err := syncResource(agentsDir, KindTask, r)
+		if err != nil {
 			return fmt.Errorf("sync failed: %w", err)
+		}
+		if err := cfg.Save(agentsDir); err != nil {
+			_ = rollbackAll(txns)
+			return err
+		}
+		if err := commitAll(txns); err != nil {
+			return err
 		}
 		fmt.Printf("  ✓ %s\n", name)
 
-		return cfg.Save(agentsDir)
+		return nil
 	},
 }
 
@@ -176,26 +205,31 @@ var tasksRemoveCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
-
-		cfg, err := LoadConfig(agentsDir)
+		cfg, err := LoadConfigForRemove(agentsDir)
 		if err != nil {
 			return err
 		}
 
-		if !cfg.RemoveTask(name) {
+		storedName, ok := cfg.RemoveTask(name)
+		if !ok {
 			return fmt.Errorf("task %q not found in manifest", name)
 		}
 
-		taskDir := filepath.Join(agentsDir, "tasks", name)
-		if err := os.RemoveAll(taskDir); err != nil {
-			return fmt.Errorf("removing %s: %w", taskDir, err)
+		if _, err := validateResourceName(storedName); err == nil {
+			taskDir, err := containedResourceDestination(agentsDir, KindTask, storedName)
+			if err != nil {
+				return err
+			}
+			if err := os.RemoveAll(taskDir); err != nil {
+				return fmt.Errorf("removing %s: %w", taskDir, err)
+			}
 		}
 
-		if err := cfg.Save(agentsDir); err != nil {
+		if err := cfg.SaveForRemove(agentsDir); err != nil {
 			return err
 		}
 
-		fmt.Printf("Removed task %q\n", name)
+		fmt.Printf("Removed task %q\n", storedName)
 		return nil
 	},
 }

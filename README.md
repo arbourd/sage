@@ -2,7 +2,7 @@
 
 A CLI tool for managing shared AI agent resources across tools — Warp/Oz, Claude Code, GitHub Copilot, VS Code, and Gemini.
 
-Follows the [.agents Protocol](https://dotagentsprotocol.com) — a vendor-neutral open standard. Resources live in various git repos; sage fetches them and syncs them into `~/.agents/` (or a local `.agents/` for per-project configs).
+Follows the [.agents Protocol](https://dotagentsprotocol.com) — a vendor-neutral open standard. Resources live in various git repos; sage fetches them and syncs them into `~/.agents/` (or a local `.agents/` for per-project configs). Global skills are also mirrored to `~/.gemini/skills/` for Gemini and Antigravity.
 
 ## Install
 
@@ -89,7 +89,7 @@ sage supports all resource types defined by the [.agents Protocol](https://dotag
 
 | Type | Marker | Installed to |
 |------|--------|-------------|
-| Skills | `SKILL.md` | `~/.agents/skills/<name>/` |
+| Skills | `SKILL.md` | `~/.agents/skills/<name>/` and `~/.gemini/skills/<name>/` for global installs |
 | Agents | `agent.md` | `~/.agents/agents/<name>/` |
 | Tasks | `task.md` | `~/.agents/tasks/<name>/` |
 | Memories | `memories/*.md` | `~/.agents/memories/<name>` |
@@ -145,7 +145,7 @@ skills:
     local_path: ~/code/my-skills
 ```
 
-For remote resources, `sage sync` shallow-clones the repo and copies files into `~/.agents/<type>/`. For local resources it creates (or refreshes) a symlink from `~/.agents/<type>/<name>` to the source directory. No local cache, no external `git` dependency — sage uses [go-git](https://github.com/go-git/go-git) for a single self-contained binary.
+For remote resources, `sage sync` shallow-clones the repo and copies files into `~/.agents/<type>/`. For local resources it creates (or refreshes) a symlink from `~/.agents/<type>/<name>` to the source directory. Global skills are also copied or linked into `~/.gemini/skills/<name>/`; local and custom `--agents-dir` installs are not mirrored. No local cache, no external `git` dependency — sage uses [go-git](https://github.com/go-git/go-git) for a single self-contained binary.
 
 ## Local Development Workflow
 
@@ -176,7 +176,7 @@ Consult ~/.agents/skills/ for reusable skill definitions.
 
 **Warp / Oz** — reference skills by path in Warp settings or project rules.
 
-**Gemini** — reference from `.gemini/settings.json` or instruction files.
+**Gemini / Antigravity** — Sage automatically installs global skills to `~/.gemini/skills/<name>/SKILL.md`.
 
 ## License
 

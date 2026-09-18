@@ -56,8 +56,12 @@ Accepted formats for remote <repo>:
     sage skills add npx skills@latest add spf13/go-skills/cobra-viper`,
 	Args:  cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if addName != "" {
+			if _, err := validateResourceName(addName); err != nil {
+				return err
+			}
+		}
 		arg := strings.Join(args, " ")
-
 		if isLocalPath(arg) {
 			return addLocalSource(arg)
 		}
@@ -101,21 +105,34 @@ Accepted formats for remote <repo>:
 					if p == "." {
 						name = repoName(repo)
 					}
+					if _, err := validateResourceName(name); err != nil {
+						return err
+					}
 					s := Resource{
 						Name: name,
 						Repo: repo,
 						Path: p,
 						Ref:  ref,
 					}
-					cfg.AddSkill(s)
+					if err := cfg.AddSkill(s); err != nil {
+						return err
+					}
 					fmt.Printf("  Syncing %q ...\n", name)
-					if err := syncSkillFromDir(agentsDir, tmpDir, s); err != nil {
+					txns, err := syncSkillFromDir(agentsDir, tmpDir, s)
+					if err != nil {
 						return fmt.Errorf("sync failed for %q: %w", name, err)
+					}
+					if err := cfg.Save(agentsDir); err != nil {
+						_ = rollbackAll(txns)
+						return fmt.Errorf("saving manifest: %w", err)
+					}
+					if err := commitAll(txns); err != nil {
+						return fmt.Errorf("committing %q: %w", name, err)
 					}
 					fmt.Printf("  ✓ %s\n", name)
 				}
 
-				return cfg.Save(agentsDir)
+				return nil
 			}
 		}
 
@@ -126,6 +143,9 @@ Accepted formats for remote <repo>:
 			} else {
 				name = filepath.Base(skillPath)
 			}
+		}
+		if _, err := validateResourceName(name); err != nil {
+			return err
 		}
 
 		cfg, err := LoadConfig(agentsDir)
@@ -140,17 +160,22 @@ Accepted formats for remote <repo>:
 			Ref:  ref,
 		}
 
-		cfg.AddSkill(s)
-
-		fmt.Printf("Syncing skill %q from %s (path: %s) ...\n", name, repo, skillPath)
-		if err := syncSkill(agentsDir, s); err != nil {
-			return fmt.Errorf("sync failed: %w", err)
-		}
-		fmt.Printf("  ✓ %s\n", name)
-
-		if err := cfg.Save(agentsDir); err != nil {
+		if err := cfg.AddSkill(s); err != nil {
 			return err
 		}
+		fmt.Printf("Syncing skill %q from %s (path: %s) ...\n", name, repo, skillPath)
+		txns, err := syncSkill(agentsDir, s)
+		if err != nil {
+			return fmt.Errorf("sync failed: %w", err)
+		}
+		if err := cfg.Save(agentsDir); err != nil {
+			_ = rollbackAll(txns)
+			return err
+		}
+		if err := commitAll(txns); err != nil {
+			return err
+		}
+		fmt.Printf("  ✓ %s\n", name)
 
 		return nil
 	},
@@ -201,27 +226,40 @@ var skillsRemoveCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
-
-		cfg, err := LoadConfig(agentsDir)
+		cfg, err := LoadConfigForRemove(agentsDir)
 		if err != nil {
 			return err
 		}
 
-		if !cfg.RemoveSkill(name) {
+		storedName, ok := cfg.RemoveSkill(name)
+		if !ok {
 			return fmt.Errorf("skill %q not found in manifest", name)
 		}
 
-		// Remove the local skill directory.
-		skillDir := filepath.Join(agentsDir, "skills", name)
-		if err := os.RemoveAll(skillDir); err != nil {
-			return fmt.Errorf("removing %s: %w", skillDir, err)
+		if _, err := validateResourceName(storedName); err == nil {
+			// Resolve every destination before deleting any, so a containment
+			// failure on a later root cannot leave earlier roots removed.
+			roots := resourceInstallRoots(agentsDir, KindSkill)
+			dests := make([]string, 0, len(roots))
+			for _, root := range roots {
+				skillDir, err := containedResourceDestination(root, KindSkill, storedName)
+				if err != nil {
+					return err
+				}
+				dests = append(dests, skillDir)
+			}
+			for _, skillDir := range dests {
+				if err := os.RemoveAll(skillDir); err != nil {
+					return fmt.Errorf("removing %s: %w", skillDir, err)
+				}
+			}
 		}
 
-		if err := cfg.Save(agentsDir); err != nil {
+		if err := cfg.SaveForRemove(agentsDir); err != nil {
 			return err
 		}
 
-		fmt.Printf("Removed skill %q\n", name)
+		fmt.Printf("Removed skill %q\n", storedName)
 		return nil
 	},
 }

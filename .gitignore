@@ -6,3 +6,8 @@ sage.exe
 Thumbs.db
 Desktop.ini
 .DS_Store
+.kata.local.toml
+# roborev snapshots
+/.roborev/
+# isolated agent worktrees
+/.worktrees/

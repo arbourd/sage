@@ -46,8 +46,12 @@ Accepted formats for <repo>:
     sage memories add npx memories@latest add owner/repo/memories/prefs.md`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if memoryAddName != "" {
+			if _, err := validateResourceName(memoryAddName); err != nil {
+				return err
+			}
+		}
 		repo, ref, memoryPath := parseRepoArg(strings.Join(args, " "), memoryAddRef, memoryAddPath)
-
 		if memoryPath == "" {
 			fmt.Printf("Cloning %s to detect memories ...\n", repo)
 			tmpDir, err := cloneRepo(repo, ref)
@@ -82,21 +86,34 @@ Accepted formats for <repo>:
 				for _, p := range paths {
 					base := filepath.Base(p)
 					name := strings.TrimSuffix(base, ".md")
+					if _, err := validateResourceName(name); err != nil {
+						return err
+					}
 					r := Resource{
 						Name: name,
 						Repo: repo,
 						Path: p,
 						Ref:  ref,
 					}
-					cfg.AddMemory(r)
+					if err := cfg.AddMemory(r); err != nil {
+						return err
+					}
 					fmt.Printf("  Syncing memory %q ...\n", name)
-					if err := syncResourceFromDir(agentsDir, KindMemory, tmpDir, r); err != nil {
+					txns, err := syncResourceFromDir(agentsDir, KindMemory, tmpDir, r)
+					if err != nil {
 						return fmt.Errorf("sync failed for %q: %w", name, err)
+					}
+					if err := cfg.Save(agentsDir); err != nil {
+						_ = rollbackAll(txns)
+						return fmt.Errorf("saving manifest: %w", err)
+					}
+					if err := commitAll(txns); err != nil {
+						return fmt.Errorf("committing %q: %w", name, err)
 					}
 					fmt.Printf("  ✓ %s\n", name)
 				}
 
-				return cfg.Save(agentsDir)
+				return nil
 			}
 		}
 
@@ -104,6 +121,9 @@ Accepted formats for <repo>:
 		if name == "" {
 			base := filepath.Base(memoryPath)
 			name = strings.TrimSuffix(base, ".md")
+		}
+		if _, err := validateResourceName(name); err != nil {
+			return err
 		}
 
 		cfg, err := LoadConfig(agentsDir)
@@ -117,15 +137,24 @@ Accepted formats for <repo>:
 			Path: memoryPath,
 			Ref:  ref,
 		}
-		cfg.AddMemory(r)
-
+		if err := cfg.AddMemory(r); err != nil {
+			return err
+		}
 		fmt.Printf("Syncing memory %q from %s (path: %s) ...\n", name, repo, memoryPath)
-		if err := syncResource(agentsDir, KindMemory, r); err != nil {
+		txns, err := syncResource(agentsDir, KindMemory, r)
+		if err != nil {
 			return fmt.Errorf("sync failed: %w", err)
+		}
+		if err := cfg.Save(agentsDir); err != nil {
+			_ = rollbackAll(txns)
+			return err
+		}
+		if err := commitAll(txns); err != nil {
+			return err
 		}
 		fmt.Printf("  ✓ %s\n", name)
 
-		return cfg.Save(agentsDir)
+		return nil
 	},
 }
 
@@ -170,29 +199,34 @@ var memoriesRemoveCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
-
-		cfg, err := LoadConfig(agentsDir)
+		cfg, err := LoadConfigForRemove(agentsDir)
 		if err != nil {
 			return err
 		}
 
-		if !cfg.RemoveMemory(name) {
+		storedName, ok := cfg.RemoveMemory(name)
+		if !ok {
 			return fmt.Errorf("memory %q not found in manifest", name)
 		}
 
 		// Remove the memory file. syncResource stores the file under r.Name, so
-		// try both <name> and <name>.md to handle both storage variants robustly.
-		memBase := filepath.Join(agentsDir, "memories", name)
-		_ = os.RemoveAll(memBase + ".md")
-		if err := os.RemoveAll(memBase); err != nil {
-			return fmt.Errorf("removing %s: %w", memBase, err)
+		// try both <storedName> and <storedName>.md to handle both storage variants robustly.
+		if _, err := validateResourceName(storedName); err == nil {
+			memBase, err := containedResourceDestination(agentsDir, KindMemory, storedName)
+			if err != nil {
+				return err
+			}
+			_ = os.RemoveAll(memBase + ".md")
+			if err := os.RemoveAll(memBase); err != nil {
+				return fmt.Errorf("removing %s: %w", memBase, err)
+			}
 		}
 
-		if err := cfg.Save(agentsDir); err != nil {
+		if err := cfg.SaveForRemove(agentsDir); err != nil {
 			return err
 		}
 
-		fmt.Printf("Removed memory %q\n", name)
+		fmt.Printf("Removed memory %q\n", storedName)
 		return nil
 	},
 }

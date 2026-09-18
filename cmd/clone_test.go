@@ -1,9 +1,12 @@
 package cmd
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -436,11 +439,19 @@ func TestIsLocalPath(t *testing.T) {
 		input string
 		want  bool
 	}{
+		{".", true},
+		{"..", true},
 		{"~/code/skills", true},
+		{`~\code\skills`, true},
 		{"~", true},
+		{".", true},
+		{"..", true},
 		{"./skills", true},
+		{`.\skills`, true},
 		{"../skills", true},
+		{`..\skills`, true},
 		{"/absolute/path", true},
+		{`\absolute\path`, true},
 		{"owner/repo", false},
 		{"owner/repo/path", false},
 		{"https://github.com/owner/repo", false},
@@ -464,6 +475,8 @@ func TestExpandPath(t *testing.T) {
 		wantErr bool
 	}{
 		{"~/foo/bar", "/foo/bar", false},
+		{`~\foo\bar`, "/foo/bar", false},
+		{`~/foo\bar`, "/foo/bar", false},
 		{"~", "", false}, // result == home
 		{"/abs/path", "/abs/path", false},
 	}
@@ -479,9 +492,9 @@ func TestExpandPath(t *testing.T) {
 			}
 			continue
 		}
-		want := home + tt.wantSuf
+		want := filepath.Join(home, filepath.FromSlash(tt.wantSuf))
 		if tt.input == "/abs/path" {
-			want = "/abs/path"
+			want, _ = filepath.Abs("/abs/path")
 		}
 		if got != want {
 			t.Errorf("expandPath(%q) = %q, want %q", tt.input, got, want)
@@ -541,8 +554,12 @@ func TestSyncLocalResource(t *testing.T) {
 		Path:      "cobra-viper",
 	}
 
-	if err := syncLocalResource(agentsD, KindSkill, r); err != nil {
+	txns, err := syncLocalResource(agentsD, KindSkill, r)
+	if err != nil {
 		t.Fatalf("syncLocalResource: %v", err)
+	}
+	if err := commitAll(txns); err != nil {
+		t.Fatalf("commitAll: %v", err)
 	}
 
 	link := filepath.Join(agentsD, "skills", "cobra-viper")
@@ -556,6 +573,59 @@ func TestSyncLocalResource(t *testing.T) {
 	target, _ := os.Readlink(link)
 	if target != filepath.Join(srcRoot, "cobra-viper") {
 		t.Errorf("symlink target = %q, want %q", target, filepath.Join(srcRoot, "cobra-viper"))
+	}
+}
+
+func TestSyncLocalResourceMirrorsToGeminiWhenAgentsSkillExists(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	srcRoot := t.TempDir()
+	mkFile(t, srcRoot, "cobra-viper/SKILL.md", "skill instructions")
+
+	agentsDir := filepath.Join(home, ".agents")
+	mkFile(t, agentsDir, "skills/cobra-viper/SKILL.md", "existing skill")
+	r := Resource{Name: "cobra-viper", LocalPath: srcRoot, Path: "cobra-viper"}
+
+	if _, err := syncLocalResource(agentsDir, KindSkill, r); err == nil {
+		t.Fatal("syncLocalResource succeeded despite the existing .agents skill directory")
+	}
+
+	geminiSkill := filepath.Join(home, ".gemini", "skills", "cobra-viper")
+	fi, err := os.Lstat(geminiSkill)
+	if err != nil {
+		t.Fatalf("Lstat mirrored Gemini skill: %v", err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("expected a symlink at the mirrored Gemini skill path")
+	}
+}
+
+func TestSyncResourceFromDirMirrorsGlobalSkillsToGemini(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	tmpDir := t.TempDir()
+	mkFile(t, tmpDir, "cobra-viper/SKILL.md", "skill instructions")
+
+	r := Resource{Name: "cobra-viper", Path: "cobra-viper"}
+	txns, err := syncResourceFromDir(filepath.Join(home, ".agents"), KindSkill, tmpDir, r)
+	if err != nil {
+		t.Fatalf("syncResourceFromDir: %v", err)
+	}
+	if err := commitAll(txns); err != nil {
+		t.Fatalf("commitAll: %v", err)
+	}
+
+	geminiSkill := filepath.Join(home, ".gemini", "skills", "cobra-viper", "SKILL.md")
+	contents, err := os.ReadFile(geminiSkill)
+	if err != nil {
+		t.Fatalf("reading mirrored Gemini skill: %v", err)
+	}
+	if string(contents) != "skill instructions" {
+		t.Errorf("Gemini skill contents = %q, want %q", contents, "skill instructions")
 	}
 }
 
@@ -575,5 +645,557 @@ func TestLocalResourceKind(t *testing.T) {
 	}
 	if kind != KindSkill {
 		t.Errorf("got %q, want KindSkill", kind)
+	}
+}
+
+func TestSyncResourceFromDirDoesNotFollowSymlinkLeaf(t *testing.T) {
+	agentsDir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "prefs.md")
+	originalContent := "SURVIVE: original sensitive user content"
+	if err := os.WriteFile(outsideFile, []byte(originalContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	memoriesDir := filepath.Join(agentsDir, "memories")
+	if err := os.MkdirAll(memoriesDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	destLink := filepath.Join(memoriesDir, "prefs")
+	if err := os.Symlink(outsideFile, destLink); err != nil {
+		t.Skipf("symlink creation not supported: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	newContent := "NEW: repo content"
+	if err := os.WriteFile(filepath.Join(tmpDir, "prefs.md"), []byte(newContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	r := Resource{Name: "prefs", Path: "prefs.md"}
+	txns, err := syncResourceFromDir(agentsDir, KindMemory, tmpDir, r)
+	if err != nil {
+		t.Fatalf("syncResourceFromDir: %v", err)
+	}
+	if err := commitAll(txns); err != nil {
+		t.Fatalf("commitAll: %v", err)
+	}
+
+	gotOutside, err := os.ReadFile(outsideFile)
+	if err != nil {
+		t.Fatalf("reading outside file: %v", err)
+	}
+	if string(gotOutside) != originalContent {
+		t.Fatalf("OUT-OF-ROOT WRITE OCCURRED! outside file was overwritten: got %q, want %q", string(gotOutside), originalContent)
+	}
+
+	destFi, err := os.Lstat(destLink)
+	if err != nil {
+		t.Fatalf("Lstat destLink: %v", err)
+	}
+	if destFi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("destLink is still a symlink; expected regular file replacement")
+	}
+	gotDest, err := os.ReadFile(destLink)
+	if err != nil {
+		t.Fatalf("reading dest: %v", err)
+	}
+	if string(gotDest) != newContent {
+		t.Fatalf("dest content = %q, want %q", string(gotDest), newContent)
+	}
+}
+
+func TestSyncResourceFromDirAllowsPathBeginningWithDots(t *testing.T) {
+	agentsDir := t.TempDir()
+	tmpDir := t.TempDir()
+
+	// Legitimate directory inside repo whose name starts with .. (e.g. ..foo)
+	dotDir := filepath.Join(tmpDir, "..foo")
+	if err := os.MkdirAll(dotDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dotDir, "SKILL.md"), []byte("skill instructions"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	r := Resource{Name: "valid-skill", Path: "..foo"}
+	txns, err := syncResourceFromDir(agentsDir, KindSkill, tmpDir, r)
+	if err != nil {
+		t.Fatalf("syncResourceFromDir failed for legitimate in-repo path %q: %v", r.Path, err)
+	}
+	if err := commitAll(txns); err != nil {
+		t.Fatalf("commitAll: %v", err)
+	}
+
+	dest := filepath.Join(agentsDir, "skills", "valid-skill", "SKILL.md")
+	content, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatalf("reading synced skill: %v", err)
+	}
+	if string(content) != "skill instructions" {
+		t.Fatalf("synced content = %q, want %q", string(content), "skill instructions")
+	}
+}
+
+func TestOpenOutputFile(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "out.txt")
+
+	// 1. Create a regular file.
+	f, err := openOutputFile(target)
+	if err != nil {
+		t.Fatalf("openOutputFile on new file: %v", err)
+	}
+	if _, err := f.WriteString("initial content"); err != nil {
+		f.Close()
+		t.Fatalf("writing to file: %v", err)
+	}
+	f.Close()
+
+	// 2. Truncate existing file.
+	f2, err := openOutputFile(target)
+	if err != nil {
+		t.Fatalf("openOutputFile on existing file: %v", err)
+	}
+	if _, err := f2.WriteString("replaced"); err != nil {
+		f2.Close()
+		t.Fatalf("writing to truncated file: %v", err)
+	}
+	f2.Close()
+
+	content, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("reading file: %v", err)
+	}
+	if string(content) != "replaced" {
+		t.Errorf("content = %q, want %q", string(content), "replaced")
+	}
+
+	// 3. On Unix, openOutputFile must refuse a symlinked leaf (O_NOFOLLOW).
+	if runtime.GOOS != "windows" {
+		outside := filepath.Join(dir, "outside.txt")
+		if err := os.WriteFile(outside, []byte("sensitive"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		symlinkTarget := filepath.Join(dir, "link.txt")
+		if err := os.Symlink(outside, symlinkTarget); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+
+		fSym, err := openOutputFile(symlinkTarget)
+		if err == nil {
+			fSym.Close()
+			t.Errorf("expected openOutputFile to fail on symlink leaf with O_NOFOLLOW on Unix, got nil")
+		}
+	}
+}
+
+func TestTransactionalUpdate_FailedCopySurvivesPreviousResource(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+	mkFile(t, agentsDir, "skills/my-skill/SKILL.md", "v1 original content")
+
+	tmpDir := t.TempDir()
+	mkFile(t, tmpDir, "my-skill/SKILL.md", "v2 updated content")
+
+	testCopyFileHook = func(src, dst string) error {
+		return errors.New("injected copy error")
+	}
+	t.Cleanup(func() { testCopyFileHook = nil })
+
+	r := Resource{Name: "my-skill", Path: "my-skill"}
+	_, err := syncResourceFromDir(agentsDir, KindSkill, tmpDir, r)
+	if err == nil {
+		t.Fatal("expected syncResourceFromDir to fail with copy error, got nil")
+	}
+	if !strings.Contains(err.Error(), "injected copy error") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+
+	// Original resource must remain intact
+	content, err := os.ReadFile(filepath.Join(agentsDir, "skills", "my-skill", "SKILL.md"))
+	if err != nil {
+		t.Fatalf("reading skill after failed copy: %v", err)
+	}
+	if string(content) != "v1 original content" {
+		t.Fatalf("content = %q, want %q", string(content), "v1 original content")
+	}
+
+	// Staging and backup paths must not remain
+	staging := filepath.Join(agentsDir, "skills", "my-skill.sage-stage")
+	if _, err := os.Lstat(staging); !os.IsNotExist(err) {
+		t.Fatalf("staging directory %s still exists", staging)
+	}
+	backup := filepath.Join(agentsDir, "skills", "my-skill.sage-backup")
+	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+		t.Fatalf("backup directory %s still exists", backup)
+	}
+}
+
+func TestTransactionalUpdate_FailedSwapSurvivesPreviousResource(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+	mkFile(t, agentsDir, "skills/my-skill/SKILL.md", "v1 original content")
+
+	tmpDir := t.TempDir()
+	mkFile(t, tmpDir, "my-skill/SKILL.md", "v2 updated content")
+
+	testSwapHook = func(stage, dest string) error {
+		return errors.New("injected swap error")
+	}
+	t.Cleanup(func() { testSwapHook = nil })
+
+	r := Resource{Name: "my-skill", Path: "my-skill"}
+	_, err := syncResourceFromDir(agentsDir, KindSkill, tmpDir, r)
+	if err == nil {
+		t.Fatal("expected syncResourceFromDir to fail with swap error, got nil")
+	}
+	if !strings.Contains(err.Error(), "injected swap error") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+
+	// Original resource must remain intact
+	content, err := os.ReadFile(filepath.Join(agentsDir, "skills", "my-skill", "SKILL.md"))
+	if err != nil {
+		t.Fatalf("reading skill after failed swap: %v", err)
+	}
+	if string(content) != "v1 original content" {
+		t.Fatalf("content = %q, want %q", string(content), "v1 original content")
+	}
+
+	// Staging and backup paths must not remain
+	staging := filepath.Join(agentsDir, "skills", "my-skill.sage-stage")
+	if _, err := os.Lstat(staging); !os.IsNotExist(err) {
+		t.Fatalf("staging directory %s still exists", staging)
+	}
+	backup := filepath.Join(agentsDir, "skills", "my-skill.sage-backup")
+	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+		t.Fatalf("backup directory %s still exists", backup)
+	}
+}
+
+func TestTransactionalUpdate_RollbackOnManifestSaveFailure(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+	mkFile(t, agentsDir, "skills/my-skill/SKILL.md", "v1 original content")
+
+	tmpDir := t.TempDir()
+	mkFile(t, tmpDir, "my-skill/SKILL.md", "v2 updated content")
+
+	r := Resource{Name: "my-skill", Path: "my-skill"}
+	txns, err := syncResourceFromDir(agentsDir, KindSkill, tmpDir, r)
+	if err != nil {
+		t.Fatalf("syncResourceFromDir: %v", err)
+	}
+
+	// Simulate manifest save failure -> rollbackAll
+	if err := rollbackAll(txns); err != nil {
+		t.Fatalf("rollbackAll: %v", err)
+	}
+
+	// Original v1 must be restored
+	content, err := os.ReadFile(filepath.Join(agentsDir, "skills", "my-skill", "SKILL.md"))
+	if err != nil {
+		t.Fatalf("reading skill after rollback: %v", err)
+	}
+	if string(content) != "v1 original content" {
+		t.Fatalf("content = %q, want %q", string(content), "v1 original content")
+	}
+
+	// Backup and staging must be cleaned
+	if _, err := os.Lstat(filepath.Join(agentsDir, "skills", "my-skill.sage-backup")); !os.IsNotExist(err) {
+		t.Fatal("backup still exists after rollback")
+	}
+	if _, err := os.Lstat(filepath.Join(agentsDir, "skills", "my-skill.sage-stage")); !os.IsNotExist(err) {
+		t.Fatal("stage still exists after rollback")
+	}
+}
+
+func TestTransactionalUpdate_InterruptedActivationRecoveredOnNextRun(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+	// Simulate an interrupted activation:
+	// 1. dest was moved to backup
+	// 2. stage was created
+	// 3. dest is missing (process died between Rename(dest, backup) and Rename(stage, dest))
+	mkFile(t, agentsDir, "skills/my-skill.sage-backup/SKILL.md", "v1 backup content")
+	mkFile(t, agentsDir, "skills/my-skill.sage-stage/SKILL.md", "v2 staging content")
+
+	dest := filepath.Join(agentsDir, "skills", "my-skill")
+	if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+		t.Fatal("dest should not exist before recovery")
+	}
+
+	// Run recovery (runs on every sage command via rootCmd.PersistentPreRun)
+	if err := recoverAbandonedInRoots(agentsDir); err != nil {
+		t.Fatalf("recoverAbandonedInRoots: %v", err)
+	}
+
+	// dest should now exist with v1 content
+	content, err := os.ReadFile(filepath.Join(dest, "SKILL.md"))
+	if err != nil {
+		t.Fatalf("reading recovered skill: %v", err)
+	}
+	if string(content) != "v1 backup content" {
+		t.Fatalf("content = %q, want %q", string(content), "v1 backup content")
+	}
+
+	// Both .sage-backup and .sage-stage must be gone
+	if _, err := os.Lstat(dest + ".sage-backup"); !os.IsNotExist(err) {
+		t.Fatal("backup still exists after recovery")
+	}
+	if _, err := os.Lstat(dest + ".sage-stage"); !os.IsNotExist(err) {
+		t.Fatal("stage still exists after recovery")
+	}
+}
+
+func TestTransactionalUpdate_AbandonedBackupAndStagingCleanedOnNextRun(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+	// Simulate process crash after activation but before commit:
+	// dest exists with v2, but backup still exists with v1, and staging leftover exists.
+	dest := filepath.Join(agentsDir, "skills", "my-skill")
+	mkFile(t, agentsDir, "skills/my-skill/SKILL.md", "v2 activated content")
+	mkFile(t, agentsDir, "skills/my-skill.sage-backup/SKILL.md", "v1 backup content")
+	mkFile(t, agentsDir, "skills/my-skill.sage-stage/SKILL.md", "v2 staging leftover")
+
+	if err := recoverAbandonedInRoots(agentsDir); err != nil {
+		t.Fatalf("recoverAbandonedInRoots: %v", err)
+	}
+
+	// dest should retain v2
+	content, err := os.ReadFile(filepath.Join(dest, "SKILL.md"))
+	if err != nil {
+		t.Fatalf("reading skill: %v", err)
+	}
+	if string(content) != "v2 activated content" {
+		t.Fatalf("content = %q, want %q", string(content), "v2 activated content")
+	}
+
+	// Backup and staging must be cleaned
+	if _, err := os.Lstat(dest + ".sage-backup"); !os.IsNotExist(err) {
+		t.Fatal("backup still exists after cleanup")
+	}
+	if _, err := os.Lstat(dest + ".sage-stage"); !os.IsNotExist(err) {
+		t.Fatal("stage still exists after cleanup")
+	}
+}
+
+func TestConflictPolicy_ExistingDirectoryUpdatedTransactionally(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+	mkFile(t, agentsDir, "skills/my-skill/SKILL.md", "v1 content")
+	mkFile(t, agentsDir, "skills/my-skill/old-file.txt", "obsolete file")
+
+	tmpDir := t.TempDir()
+	mkFile(t, tmpDir, "my-skill/SKILL.md", "v2 content")
+	mkFile(t, tmpDir, "my-skill/new-file.txt", "fresh file")
+
+	r := Resource{Name: "my-skill", Path: "my-skill"}
+	txns, err := syncResourceFromDir(agentsDir, KindSkill, tmpDir, r)
+	if err != nil {
+		t.Fatalf("syncResourceFromDir: %v", err)
+	}
+	if err := commitAll(txns); err != nil {
+		t.Fatalf("commitAll: %v", err)
+	}
+
+	dest := filepath.Join(agentsDir, "skills", "my-skill")
+	skillContent, err := os.ReadFile(filepath.Join(dest, "SKILL.md"))
+	if err != nil {
+		t.Fatalf("reading SKILL.md: %v", err)
+	}
+	if string(skillContent) != "v2 content" {
+		t.Fatalf("SKILL.md = %q, want %q", string(skillContent), "v2 content")
+	}
+	if _, err := os.Lstat(filepath.Join(dest, "new-file.txt")); err != nil {
+		t.Fatal("new-file.txt missing after update")
+	}
+	if _, err := os.Lstat(filepath.Join(dest, "old-file.txt")); !os.IsNotExist(err) {
+		t.Fatal("old-file.txt should have been replaced, but still exists")
+	}
+}
+
+func TestConflictPolicy_TypeMismatchReturnsError(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+
+	// Case 1: Destination exists as file, incoming is directory
+	mkFile(t, agentsDir, "skills/conflict-item", "i am a file")
+	tmpDir := t.TempDir()
+	mkFile(t, tmpDir, "conflict-item/SKILL.md", "i am a directory")
+
+	rDir := Resource{Name: "conflict-item", Path: "conflict-item"}
+	_, err := syncResourceFromDir(agentsDir, KindSkill, tmpDir, rDir)
+	if err == nil {
+		t.Fatal("expected error when destination is file and incoming is directory")
+	}
+	if !strings.Contains(err.Error(), "already exists as a file, but incoming resource is a directory") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+
+	// Case 2: Destination exists as directory, incoming is file
+	mkFile(t, agentsDir, "memories/conflict-mem/sub.txt", "inside dir")
+	mkFile(t, tmpDir, "conflict-mem", "incoming single file")
+
+	rFile := Resource{Name: "conflict-mem", Path: "conflict-mem"}
+	_, err = syncResourceFromDir(agentsDir, KindMemory, tmpDir, rFile)
+	if err == nil {
+		t.Fatal("expected error when destination is directory and incoming is file")
+	}
+	if !strings.Contains(err.Error(), "already exists as a directory, but incoming resource is a file") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+}
+
+func TestConflictPolicy_SymlinkRestoredOnRollback(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "outside.md")
+	if err := os.WriteFile(outsideFile, []byte("outside target"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	memoriesDir := filepath.Join(agentsDir, "memories")
+	if err := os.MkdirAll(memoriesDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	destLink := filepath.Join(memoriesDir, "link-mem")
+	if err := os.Symlink(outsideFile, destLink); err != nil {
+		t.Skipf("symlink creation not supported: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	mkFile(t, tmpDir, "link-mem.md", "new memory content")
+
+	testSwapHook = func(stage, dest string) error {
+		return errors.New("injected swap error")
+	}
+	t.Cleanup(func() { testSwapHook = nil })
+
+	r := Resource{Name: "link-mem", Path: "link-mem.md"}
+	_, err := syncResourceFromDir(agentsDir, KindMemory, tmpDir, r)
+	if err == nil {
+		t.Fatal("expected syncResourceFromDir to fail on injected swap error")
+	}
+
+	// Symlink must be restored and pointing to outsideFile
+	fi, err := os.Lstat(destLink)
+	if err != nil {
+		t.Fatalf("Lstat destLink after rollback: %v", err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("expected destLink to be restored as a symlink")
+	}
+	target, err := os.Readlink(destLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target != outsideFile {
+		t.Fatalf("symlink target = %q, want %q", target, outsideFile)
+	}
+	// Outside file content must be untouched
+	outsideContent, err := os.ReadFile(outsideFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(outsideContent) != "outside target" {
+		t.Fatalf("outside content changed: %q", string(outsideContent))
+	}
+}
+
+func TestConflictPolicy_SyncLocalResourceRefusesRealDirectory(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+	mkFile(t, agentsDir, "skills/existing-real/SKILL.md", "real dir content")
+
+	srcDir := t.TempDir()
+	mkFile(t, srcDir, "existing-real/SKILL.md", "local source")
+
+	r := Resource{Name: "existing-real", LocalPath: srcDir, Path: "existing-real"}
+	_, err := syncLocalResource(agentsDir, KindSkill, r)
+	if err == nil {
+		t.Fatal("expected syncLocalResource to refuse overwriting real directory")
+	}
+	if !strings.Contains(err.Error(), "already exists as a real file/directory") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+}
+
+func TestConflictPolicy_SyncLocalResourceReplacesSymlinkTransactionally(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+	src1 := t.TempDir()
+	mkFile(t, src1, "item/SKILL.md", "src 1")
+	src2 := t.TempDir()
+	mkFile(t, src2, "item/SKILL.md", "src 2")
+
+	r1 := Resource{Name: "item", LocalPath: src1, Path: "item"}
+	txns1, err := syncLocalResource(agentsDir, KindSkill, r1)
+	if err != nil {
+		t.Fatalf("first syncLocalResource: %v", err)
+	}
+	if err := commitAll(txns1); err != nil {
+		t.Fatalf("commitAll: %v", err)
+	}
+
+	destLink := filepath.Join(agentsDir, "skills", "item")
+	target1, _ := os.Readlink(destLink)
+	if target1 != filepath.Join(src1, "item") {
+		t.Fatalf("target = %q, want %q", target1, filepath.Join(src1, "item"))
+	}
+
+	// Second link replaces symlink transactionally
+	r2 := Resource{Name: "item", LocalPath: src2, Path: "item"}
+	txns2, err := syncLocalResource(agentsDir, KindSkill, r2)
+	if err != nil {
+		t.Fatalf("second syncLocalResource: %v", err)
+	}
+	backup := destLink + ".sage-backup"
+	if _, err := os.Lstat(backup); err != nil {
+		t.Fatalf("expected backup symlink to exist before commit: %v", err)
+	}
+	if err := commitAll(txns2); err != nil {
+		t.Fatalf("commitAll: %v", err)
+	}
+	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+		t.Fatal("backup still exists after commit")
+	}
+
+	target2, _ := os.Readlink(destLink)
+	if target2 != filepath.Join(src2, "item") {
+		t.Fatalf("target = %q, want %q", target2, filepath.Join(src2, "item"))
 	}
 }
