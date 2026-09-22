@@ -2,12 +2,19 @@ package cmd
 
 import (
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
 func TestParseGitHubTreeURL(t *testing.T) {
@@ -544,7 +551,7 @@ func TestLinkPath(t *testing.T) {
 
 func TestSyncLocalResource(t *testing.T) {
 	srcRoot := t.TempDir()
-	mkFile(t, srcRoot, "cobra-viper/SKILL.md", "")
+	mkFile(t, srcRoot, "cobra-viper/SKILL.md", "---\nname: cobra-viper\n---\n")
 	mkFile(t, srcRoot, "cobra-viper/prompt.md", "prompt content")
 
 	agentsD := t.TempDir()
@@ -582,10 +589,10 @@ func TestSyncLocalResourceMirrorsToGeminiWhenAgentsSkillExists(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	srcRoot := t.TempDir()
-	mkFile(t, srcRoot, "cobra-viper/SKILL.md", "skill instructions")
+	mkFile(t, srcRoot, "cobra-viper/SKILL.md", "---\nname: cobra-viper\n---\nskill instructions")
 
 	agentsDir := filepath.Join(home, ".agents")
-	mkFile(t, agentsDir, "skills/cobra-viper/SKILL.md", "existing skill")
+	mkFile(t, agentsDir, "skills/cobra-viper/SKILL.md", "---\nname: cobra-viper\n---\nexisting skill")
 	r := Resource{Name: "cobra-viper", LocalPath: srcRoot, Path: "cobra-viper"}
 
 	if _, err := syncLocalResource(agentsDir, KindSkill, r); err == nil {
@@ -608,7 +615,7 @@ func TestSyncResourceFromDirMirrorsGlobalSkillsToGemini(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	tmpDir := t.TempDir()
-	mkFile(t, tmpDir, "cobra-viper/SKILL.md", "skill instructions")
+	mkFile(t, tmpDir, "cobra-viper/SKILL.md", "---\nname: cobra-viper\n---\nskill instructions")
 
 	r := Resource{Name: "cobra-viper", Path: "cobra-viper"}
 	txns, err := syncResourceFromDir(filepath.Join(home, ".agents"), KindSkill, tmpDir, r)
@@ -624,8 +631,8 @@ func TestSyncResourceFromDirMirrorsGlobalSkillsToGemini(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading mirrored Gemini skill: %v", err)
 	}
-	if string(contents) != "skill instructions" {
-		t.Errorf("Gemini skill contents = %q, want %q", contents, "skill instructions")
+	if !strings.Contains(string(contents), "skill instructions") {
+		t.Errorf("Gemini skill contents = %q, want it to contain %q", contents, "skill instructions")
 	}
 }
 
@@ -715,7 +722,7 @@ func TestSyncResourceFromDirAllowsPathBeginningWithDots(t *testing.T) {
 	if err := os.MkdirAll(dotDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dotDir, "SKILL.md"), []byte("skill instructions"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dotDir, "SKILL.md"), []byte("---\nname: valid-skill\n---\nskill instructions"), 0644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -733,8 +740,8 @@ func TestSyncResourceFromDirAllowsPathBeginningWithDots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading synced skill: %v", err)
 	}
-	if string(content) != "skill instructions" {
-		t.Fatalf("synced content = %q, want %q", string(content), "skill instructions")
+	if !strings.Contains(string(content), "skill instructions") {
+		t.Fatalf("synced content = %q, want it to contain %q", string(content), "skill instructions")
 	}
 }
 
@@ -743,7 +750,7 @@ func TestOpenOutputFile(t *testing.T) {
 	target := filepath.Join(dir, "out.txt")
 
 	// 1. Create a regular file.
-	f, err := openOutputFile(target)
+	f, err := openOutputFile(target, fileMode)
 	if err != nil {
 		t.Fatalf("openOutputFile on new file: %v", err)
 	}
@@ -754,7 +761,7 @@ func TestOpenOutputFile(t *testing.T) {
 	f.Close()
 
 	// 2. Truncate existing file.
-	f2, err := openOutputFile(target)
+	f2, err := openOutputFile(target, fileMode)
 	if err != nil {
 		t.Fatalf("openOutputFile on existing file: %v", err)
 	}
@@ -783,7 +790,7 @@ func TestOpenOutputFile(t *testing.T) {
 			t.Skipf("symlinks not supported: %v", err)
 		}
 
-		fSym, err := openOutputFile(symlinkTarget)
+		fSym, err := openOutputFile(symlinkTarget, fileMode)
 		if err == nil {
 			fSym.Close()
 			t.Errorf("expected openOutputFile to fail on symlink leaf with O_NOFOLLOW on Unix, got nil")
@@ -842,10 +849,10 @@ func TestTransactionalUpdate_FailedSwapSurvivesPreviousResource(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	agentsDir := filepath.Join(home, ".agents")
-	mkFile(t, agentsDir, "skills/my-skill/SKILL.md", "v1 original content")
+	mkFile(t, agentsDir, "skills/my-skill/SKILL.md", "---\nname: my-skill\n---\nv1 original content")
 
 	tmpDir := t.TempDir()
-	mkFile(t, tmpDir, "my-skill/SKILL.md", "v2 updated content")
+	mkFile(t, tmpDir, "my-skill/SKILL.md", "---\nname: my-skill\n---\nv2 updated content")
 
 	testSwapHook = func(stage, dest string) error {
 		return errors.New("injected swap error")
@@ -866,8 +873,8 @@ func TestTransactionalUpdate_FailedSwapSurvivesPreviousResource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading skill after failed swap: %v", err)
 	}
-	if string(content) != "v1 original content" {
-		t.Fatalf("content = %q, want %q", string(content), "v1 original content")
+	if !strings.Contains(string(content), "v1 original content") {
+		t.Fatalf("content = %q, want it to contain %q", string(content), "v1 original content")
 	}
 
 	// Staging and backup paths must not remain
@@ -887,10 +894,10 @@ func TestTransactionalUpdate_RollbackOnManifestSaveFailure(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	agentsDir := filepath.Join(home, ".agents")
-	mkFile(t, agentsDir, "skills/my-skill/SKILL.md", "v1 original content")
+	mkFile(t, agentsDir, "skills/my-skill/SKILL.md", "---\nname: my-skill\n---\nv1 original content")
 
 	tmpDir := t.TempDir()
-	mkFile(t, tmpDir, "my-skill/SKILL.md", "v2 updated content")
+	mkFile(t, tmpDir, "my-skill/SKILL.md", "---\nname: my-skill\n---\nv2 updated content")
 
 	r := Resource{Name: "my-skill", Path: "my-skill"}
 	txns, err := syncResourceFromDir(agentsDir, KindSkill, tmpDir, r)
@@ -908,8 +915,8 @@ func TestTransactionalUpdate_RollbackOnManifestSaveFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading skill after rollback: %v", err)
 	}
-	if string(content) != "v1 original content" {
-		t.Fatalf("content = %q, want %q", string(content), "v1 original content")
+	if !strings.Contains(string(content), "v1 original content") {
+		t.Fatalf("content = %q, want it to contain %q", string(content), "v1 original content")
 	}
 
 	// Backup and staging must be cleaned
@@ -1003,11 +1010,11 @@ func TestConflictPolicy_ExistingDirectoryUpdatedTransactionally(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	agentsDir := filepath.Join(home, ".agents")
-	mkFile(t, agentsDir, "skills/my-skill/SKILL.md", "v1 content")
+	mkFile(t, agentsDir, "skills/my-skill/SKILL.md", "---\nname: my-skill\n---\nv1 content")
 	mkFile(t, agentsDir, "skills/my-skill/old-file.txt", "obsolete file")
 
 	tmpDir := t.TempDir()
-	mkFile(t, tmpDir, "my-skill/SKILL.md", "v2 content")
+	mkFile(t, tmpDir, "my-skill/SKILL.md", "---\nname: my-skill\n---\nv2 content")
 	mkFile(t, tmpDir, "my-skill/new-file.txt", "fresh file")
 
 	r := Resource{Name: "my-skill", Path: "my-skill"}
@@ -1024,8 +1031,8 @@ func TestConflictPolicy_ExistingDirectoryUpdatedTransactionally(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading SKILL.md: %v", err)
 	}
-	if string(skillContent) != "v2 content" {
-		t.Fatalf("SKILL.md = %q, want %q", string(skillContent), "v2 content")
+	if !strings.Contains(string(skillContent), "v2 content") {
+		t.Fatalf("SKILL.md = %q, want it to contain %q", string(skillContent), "v2 content")
 	}
 	if _, err := os.Lstat(filepath.Join(dest, "new-file.txt")); err != nil {
 		t.Fatal("new-file.txt missing after update")
@@ -1139,7 +1146,7 @@ func TestConflictPolicy_SyncLocalResourceRefusesRealDirectory(t *testing.T) {
 	mkFile(t, agentsDir, "skills/existing-real/SKILL.md", "real dir content")
 
 	srcDir := t.TempDir()
-	mkFile(t, srcDir, "existing-real/SKILL.md", "local source")
+	mkFile(t, srcDir, "existing-real/SKILL.md", "---\nname: existing-real\n---\nlocal source")
 
 	r := Resource{Name: "existing-real", LocalPath: srcDir, Path: "existing-real"}
 	_, err := syncLocalResource(agentsDir, KindSkill, r)
@@ -1158,9 +1165,9 @@ func TestConflictPolicy_SyncLocalResourceReplacesSymlinkTransactionally(t *testi
 
 	agentsDir := filepath.Join(home, ".agents")
 	src1 := t.TempDir()
-	mkFile(t, src1, "item/SKILL.md", "src 1")
+	mkFile(t, src1, "item/SKILL.md", "---\nname: item\n---\nsrc 1")
 	src2 := t.TempDir()
-	mkFile(t, src2, "item/SKILL.md", "src 2")
+	mkFile(t, src2, "item/SKILL.md", "---\nname: item\n---\nsrc 2")
 
 	r1 := Resource{Name: "item", LocalPath: src1, Path: "item"}
 	txns1, err := syncLocalResource(agentsDir, KindSkill, r1)
@@ -1197,5 +1204,732 @@ func TestConflictPolicy_SyncLocalResourceReplacesSymlinkTransactionally(t *testi
 	target2, _ := os.Readlink(destLink)
 	if target2 != filepath.Join(src2, "item") {
 		t.Fatalf("target = %q, want %q", target2, filepath.Join(src2, "item"))
+	}
+}
+
+// TestTransactionalUpdate_MultiRootFailureRestoresEarlierRoot covers the
+// cross-root atomicity that rollbackAll in syncResourceFromDir exists for: the
+// first install root swaps successfully, the second fails, and the first must be
+// restored to its previous content.
+func TestTransactionalUpdate_MultiRootFailureRestoresEarlierRoot(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+	mkFile(t, agentsDir, "skills/multi-root/SKILL.md", "v1 original")
+
+	// The second install root for skills is ~/.gemini. Make its destination a
+	// regular file so the incoming directory is a type mismatch there.
+	geminiSkills := filepath.Join(home, ".gemini", "skills")
+	if err := os.MkdirAll(geminiSkills, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(geminiSkills, "multi-root"), []byte("i am a file"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	tmpDir := t.TempDir()
+	mkFile(t, tmpDir, "multi-root/SKILL.md", "v2 updated")
+
+	r := Resource{Name: "multi-root", Path: "multi-root"}
+	if _, err := syncResourceFromDir(agentsDir, KindSkill, tmpDir, r); err == nil {
+		t.Fatal("expected failure on the second install root")
+	}
+
+	content, err := os.ReadFile(filepath.Join(agentsDir, "skills", "multi-root", "SKILL.md"))
+	if err != nil {
+		t.Fatalf("reading first-root skill after rollback: %v", err)
+	}
+	if string(content) != "v1 original" {
+		t.Fatalf("first root content = %q, want %q", string(content), "v1 original")
+	}
+
+	for _, leftover := range []string{
+		filepath.Join(agentsDir, "skills", "multi-root.sage-backup"),
+		filepath.Join(agentsDir, "skills", "multi-root.sage-stage"),
+	} {
+		if _, err := os.Lstat(leftover); !os.IsNotExist(err) {
+			t.Fatalf("leftover path %s remains after rollback", leftover)
+		}
+	}
+}
+
+// TestCloneRepoLocalPath exercises the actual go-git clone path (depth-1,
+// single-branch, optional ref) against a local repository, which the URL and
+// argument-parsing tests never reach.
+func TestCloneRepoLocalPath(t *testing.T) {
+	src := t.TempDir()
+	repo, err := git.PlainInit(src, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	commit := func(content, msg string) plumbing.Hash {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(src, "SKILL.md"), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := wt.Add("SKILL.md"); err != nil {
+			t.Fatal(err)
+		}
+		h, err := wt.Commit(msg, &git.CommitOptions{Author: &object.Signature{
+			Name: "tester", Email: "tester@example.com", When: time.Now(),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+
+	hDefault := commit("---\nname: demo-default\n---\n", "default branch content")
+
+	// Default branch.
+	dir, err := cloneRepo(src, "")
+	if err != nil {
+		t.Fatalf("cloneRepo(default): %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	data, err := os.ReadFile(filepath.Join(dir, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "demo-default") {
+		t.Fatalf("default clone content = %q", data)
+	}
+
+	// Explicit ref on a separate branch.
+	if err := wt.Checkout(&git.CheckoutOptions{
+		Branch: plumbing.NewBranchReferenceName("feature"),
+		Create: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	commit("---\nname: demo-feature\n---\n", "feature branch content")
+
+	dirRef, err := cloneRepo(src, "feature")
+	if err != nil {
+		t.Fatalf("cloneRepo(feature): %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dirRef) })
+	dataRef, err := os.ReadFile(filepath.Join(dirRef, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(dataRef), "demo-feature") {
+		t.Fatalf("ref clone content = %q", dataRef)
+	}
+
+	// Explicit ref on a tag.
+	hTag := commit("---\nname: demo-tag\n---\n", "tag content")
+	if _, err := repo.CreateTag("v1.0.0", hTag, nil); err != nil {
+		t.Fatal(err)
+	}
+	dirTag, err := cloneRepo(src, "v1.0.0")
+	if err != nil {
+		t.Fatalf("cloneRepo(tag): %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dirTag) })
+	dataTag, err := os.ReadFile(filepath.Join(dirTag, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(dataTag), "demo-tag") {
+		t.Fatalf("tag clone content = %q", dataTag)
+	}
+
+	// Explicit ref on a full commit SHA.
+	dirCommit, err := cloneRepo(src, hDefault.String())
+	if err != nil {
+		t.Fatalf("cloneRepo(commit SHA): %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dirCommit) })
+	dataCommit, err := os.ReadFile(filepath.Join(dirCommit, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(dataCommit), "demo-default") {
+		t.Fatalf("commit clone content = %q", dataCommit)
+	}
+}
+
+func TestCloneRepoNonexistentRefFailsBeforeMutation(t *testing.T) {
+	src := t.TempDir()
+	repo, err := git.PlainInit(src, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "SKILL.md"), []byte("content"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wt.Add("SKILL.md"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wt.Commit("initial", &git.CommitOptions{Author: &object.Signature{
+		Name: "tester", Email: "tester@example.com", When: time.Now(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	dir, err := cloneRepo(src, "nonexistent-branch-or-tag")
+	if err == nil {
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		t.Fatal("expected error cloning nonexistent ref, got nil")
+	}
+	if !strings.Contains(err.Error(), "nonexistent-branch-or-tag") {
+		t.Fatalf("expected error to mention ref name, got: %v", err)
+	}
+	if dir != "" {
+		t.Fatalf("expected empty dir path on error, got %q", dir)
+	}
+}
+
+func TestCloneRepoAmbiguousRefFails(t *testing.T) {
+	src := t.TempDir()
+	repo, err := git.PlainInit(src, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "SKILL.md"), []byte("content"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wt.Add("SKILL.md"); err != nil {
+		t.Fatal(err)
+	}
+	h, err := wt.Commit("initial", &git.CommitOptions{Author: &object.Signature{
+		Name: "tester", Email: "tester@example.com", When: time.Now(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create both a branch named "v1" and a tag named "v1".
+	if err := wt.Checkout(&git.CheckoutOptions{
+		Branch: plumbing.NewBranchReferenceName("v1"),
+		Create: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateTag("v1", h, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	dir, err := cloneRepo(src, "v1")
+	if err == nil {
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		t.Fatal("expected error cloning ambiguous ref, got nil")
+	}
+	if !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected error to mention 'ambiguous', got: %v", err)
+	}
+}
+
+func TestRejectCredentialBearingURL(t *testing.T) {
+	fakeToken := "ghp_fakeTokenSecretValue123456789"
+	cases := []struct {
+		name string
+		url  string
+	}{
+		{"https with token username", "https://" + fakeToken + "@github.com/owner/repo"},
+		{"https with user and token password", "https://x-access-token:" + fakeToken + "@github.com/owner/repo"},
+		{"http with credentials", "http://user:" + fakeToken + "@example.com/repo.git"},
+		{"ssh with credentials", "ssh://user:" + fakeToken + "@example.com/repo.git"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := cloneRepo(tc.url, "")
+			if err == nil {
+				t.Fatal("expected cloneRepo to reject credential-bearing URL, got nil")
+			}
+			if strings.Contains(err.Error(), fakeToken) {
+				t.Fatalf("error echoed credentials: %v", err)
+			}
+			if !strings.Contains(err.Error(), "credentials") {
+				t.Fatalf("expected error to mention credentials, got: %v", err)
+			}
+
+			// Also test addCmd.RunE
+			addErr := addCmd.RunE(addCmd, []string{tc.url})
+			if addErr == nil {
+				t.Fatal("expected addCmd to reject credential-bearing URL, got nil")
+			}
+			if strings.Contains(addErr.Error(), fakeToken) {
+				t.Fatalf("addCmd error echoed credentials: %v", addErr)
+			}
+		})
+	}
+}
+
+func TestRedactURL(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{"https://token@github.com/owner/repo", "https://github.com/owner/repo"},
+		{"https://user:password@github.com/owner/repo", "https://github.com/owner/repo"},
+		{"http://user:password@example.com/repo.git", "http://example.com/repo.git"},
+		{"ssh://user:pass@host/repo", "ssh://host/repo"},
+		{"ssh://git@github.com/owner/repo.git", "ssh://git@github.com/owner/repo.git"},
+		{"git@github.com:owner/repo.git", "git@github.com:owner/repo.git"},
+		{"https://github.com/owner/repo.git", "https://github.com/owner/repo.git"},
+		{"owner/repo", "owner/repo"},
+		{"", ""},
+		{"git+ssh://git@github.com/owner/repo.git", "git+ssh://git@github.com/owner/repo.git"},
+		{"git+ssh://user:pass@host/repo", "git+ssh://host/repo"},
+		{"git+ssh://user@host/repo", "git+ssh://user@host/repo"},
+	}
+	for _, tc := range cases {
+		got := redactURL(tc.input)
+		if got != tc.want {
+			t.Errorf("redactURL(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestRedactCredURLs(t *testing.T) {
+	fakeToken := "ghp_FAKE_SECRET_TOKEN_9876543210zyx"
+	fakePassword := "fake_secret_password_super_secret"
+
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "empty string",
+			input: "",
+			want:  "",
+		},
+		{
+			name:  "no credentials in string",
+			input: "fatal: remote repository not found at https://github.com/owner/repo",
+			want:  "fatal: remote repository not found at https://github.com/owner/repo",
+		},
+		{
+			name:  "credentialed HTTPS URL in error message",
+			input: fmt.Sprintf("fatal: clone failed for https://user:%s@github.com/owner/repo.git: connection reset by peer", fakeToken),
+			want:  "fatal: clone failed for https://github.com/owner/repo.git: connection reset by peer",
+		},
+		{
+			name:  "token-only HTTPS URL in error message",
+			input: fmt.Sprintf("unable to access 'https://%s@gitlab.com/group/project.git': HTTP 403", fakeToken),
+			want:  "unable to access 'https://gitlab.com/group/project.git': HTTP 403",
+		},
+		{
+			name:  "multiple credentialed URLs embedded in text",
+			input: fmt.Sprintf("failed syncing https://u1:%s@host1/repo1 and https://u2:%s@host2/repo2", fakeToken, fakePassword),
+			want:  "failed syncing https://host1/repo1 and https://host2/repo2",
+		},
+		{
+			name:  "ssh git user allowance in error message",
+			input: "fatal: could not read from remote repository ssh://git@github.com/owner/repo.git: please verify access rights",
+			want:  "fatal: could not read from remote repository ssh://git@github.com/owner/repo.git: please verify access rights",
+		},
+		{
+			name:  "git+ssh git user allowance in error message",
+			input: "warning: cloning git+ssh://git@github.com/owner/repo.git requires private key authentication",
+			want:  "warning: cloning git+ssh://git@github.com/owner/repo.git requires private key authentication",
+		},
+		{
+			name:  "ssh with user and password in regex fallback",
+			input: fmt.Sprintf("error: ssh://deployer:%s@internal.git.server:2222/org/repo failed", fakePassword),
+			want:  "error: ssh://internal.git.server:2222/org/repo failed",
+		},
+		{
+			name:  "git+ssh with user and password in regex fallback",
+			input: fmt.Sprintf("error: git+ssh://builder:%s@internal.git.server/org/repo.git failed", fakePassword),
+			want:  "error: git+ssh://internal.git.server/org/repo.git failed",
+		},
+		{
+			name:  "ssh with non-git username in regex fallback",
+			input: "error: ssh://customuser@ssh.example.com/repo.git connection refused",
+			want:  "error: ssh://customuser@ssh.example.com/repo.git connection refused",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactCredURLs(tc.input)
+			if got != tc.want {
+				t.Errorf("redactCredURLs(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+			if fakeToken != "" && strings.Contains(got, fakeToken) {
+				t.Errorf("redactCredURLs leaked fakeToken: %q", got)
+			}
+			if fakePassword != "" && strings.Contains(got, fakePassword) {
+				t.Errorf("redactCredURLs leaked fakePassword: %q", got)
+			}
+		})
+	}
+}
+
+func TestRedactError(t *testing.T) {
+	t.Run("nil error returns nil", func(t *testing.T) {
+		if got := redactError(nil); got != nil {
+			t.Fatalf("redactError(nil) = %v, want nil", got)
+		}
+	})
+
+	t.Run("plain error message preserved", func(t *testing.T) {
+		err := errors.New("repository not found: network unreachable")
+		got := redactError(err)
+		if got == nil || got.Error() != "repository not found: network unreachable" {
+			t.Fatalf("redactError(%v) = %v, want original message", err, got)
+		}
+	})
+
+	t.Run("credentialed URL embedded inside error message preserves context", func(t *testing.T) {
+		fakeToken := "ghp_FAKE_SECRET_TOKEN_EMBEDDED_456789"
+		err := fmt.Errorf("remote clone failure: fatal: unable to access 'https://oauth2:%s@github.com/org/repo.git/': 403 Forbidden", fakeToken)
+
+		got := redactError(err)
+		if got == nil {
+			t.Fatal("redactError returned nil for non-nil error")
+		}
+		if strings.Contains(got.Error(), fakeToken) {
+			t.Fatalf("redactError leaked secret token: %v", got)
+		}
+		if strings.Contains(got.Error(), "oauth2:") {
+			t.Fatalf("redactError leaked userinfo prefix: %v", got)
+		}
+		want := "remote clone failure: fatal: unable to access 'https://github.com/org/repo.git/': 403 Forbidden"
+		if got.Error() != want {
+			t.Errorf("redactError() =\n  %q\nwant:\n  %q", got.Error(), want)
+		}
+	})
+
+	t.Run("ssh git account preserved in error message", func(t *testing.T) {
+		err := fmt.Errorf("git checkout failed: fatal: 'ssh://git@github.com/org/repo.git' does not appear to be a git repository")
+		got := redactError(err)
+		if got == nil {
+			t.Fatal("redactError returned nil")
+		}
+		want := "git checkout failed: fatal: 'ssh://git@github.com/org/repo.git' does not appear to be a git repository"
+		if got.Error() != want {
+			t.Errorf("redactError() = %q, want %q", got.Error(), want)
+		}
+	})
+
+	t.Run("ssh with password in error message redacted", func(t *testing.T) {
+		fakePass := "fakeSecretPass777"
+		err := fmt.Errorf("ssh dial failed: ssh://deployer:%s@cluster.local/repo.git: connection refused", fakePass)
+		got := redactError(err)
+		if got == nil {
+			t.Fatal("redactError returned nil")
+		}
+		if strings.Contains(got.Error(), fakePass) {
+			t.Fatalf("redactError leaked ssh password: %v", got)
+		}
+		want := "ssh dial failed: ssh://cluster.local/repo.git: connection refused"
+		if got.Error() != want {
+			t.Errorf("redactError() = %q, want %q", got.Error(), want)
+		}
+	})
+
+	t.Run("multiline formatted error preserves structure and redacts secret", func(t *testing.T) {
+		fakeSecret := "ghp_FAKE_MULTILINE_SECRET_abc123xyz"
+		err := fmt.Errorf("sync failed:\n  endpoint: https://api-key:%s@services.internal/repo\n  code: 502 Bad Gateway", fakeSecret)
+		got := redactError(err)
+		if got == nil {
+			t.Fatal("redactError returned nil")
+		}
+		if strings.Contains(got.Error(), fakeSecret) {
+			t.Fatalf("redactError leaked secret: %v", got)
+		}
+		want := "sync failed:\n  endpoint: https://services.internal/repo\n  code: 502 Bad Gateway"
+		if got.Error() != want {
+			t.Errorf("redactError() =\n%q\nwant:\n%q", got.Error(), want)
+		}
+	})
+}
+
+func TestFormatCloneError(t *testing.T) {
+	fakeToken := "ghp_FAKE_CLONE_TOKEN_12345"
+
+	t.Run("github auth error yields the authentication guidance", func(t *testing.T) {
+		// A plain github URL (credential-bearing URLs are rejected before clone).
+		repo := "https://github.com/private/repo"
+		err := fmt.Errorf("authentication required: repository not found")
+		formatted := formatCloneError(repo, err)
+
+		got := formatted.Error()
+		if !strings.Contains(got, "authentication required") {
+			t.Errorf("expected the authentication message, got: %v", formatted)
+		}
+		for _, want := range []string{"gh auth login", "GITHUB_TOKEN", "GH_TOKEN"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("auth guidance missing %q in: %v", want, formatted)
+			}
+		}
+	})
+
+	t.Run("redacts credentials from repo and error in generic error", func(t *testing.T) {
+		repo := fmt.Sprintf("https://x-access-token:%s@example.com/repo.git", fakeToken)
+		err := fmt.Errorf("fatal: could not read from https://user:%s@example.com/repo.git: connection reset", fakeToken)
+		formatted := formatCloneError(repo, err)
+		if strings.Contains(formatted.Error(), fakeToken) {
+			t.Fatalf("formatCloneError leaked token: %v", formatted)
+		}
+		want := "cloning https://example.com/repo.git: fatal: could not read from https://example.com/repo.git: connection reset"
+		if formatted.Error() != want {
+			t.Errorf("formatCloneError() = %q, want %q", formatted.Error(), want)
+		}
+	})
+}
+
+func TestListRedactsCredentials(t *testing.T) {
+	dir := setupTestAgentsDir(t)
+
+	fakeToken := "ghp_superSecretToken9876543210"
+	manifestContent := fmt.Sprintf(`schema_version: 1
+skills:
+  - name: my-skill
+    repo: https://%s@github.com/owner/repo
+    path: .
+`, fakeToken)
+
+	if err := os.WriteFile(filepath.Join(dir, "sage.yaml"), []byte(manifestContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	output := captureStdout(t, func() {
+		if err := listCmd.RunE(listCmd, nil); err != nil {
+			t.Fatalf("listCmd failed: %v", err)
+		}
+	})
+
+	if strings.Contains(output, fakeToken) {
+		t.Fatalf("list output contains secret token: %q", output)
+	}
+	if !strings.Contains(output, "https://github.com/owner/repo") {
+		t.Fatalf("list output should contain redacted URL, got: %q", output)
+	}
+}
+
+func TestSyncResourcePreservesExecutableBit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("executable bits are not supported on Windows")
+	}
+
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+	tmpDir := t.TempDir()
+
+	skillDir := filepath.Join(tmpDir, "exec-skill")
+	if err := os.MkdirAll(skillDir, dirMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: exec-skill\n---\n\nexecutable skill test\n"), fileMode); err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(skillDir, "run.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho hello\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scriptPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	r := Resource{Name: "exec-skill", Path: "exec-skill"}
+	txns, err := syncResourceFromDir(agentsDir, KindSkill, tmpDir, r)
+	if err != nil {
+		t.Fatalf("syncResourceFromDir: %v", err)
+	}
+	if err := commitAll(txns); err != nil {
+		t.Fatalf("commitAll: %v", err)
+	}
+
+	installedScript := filepath.Join(agentsDir, "skills", "exec-skill", "run.sh")
+	info, err := os.Stat(installedScript)
+	if err != nil {
+		t.Fatalf("stat installed script: %v", err)
+	}
+	if info.Mode().Perm()&0111 == 0 {
+		t.Fatalf("expected executable bit to be preserved, got mode %o", info.Mode().Perm())
+	}
+}
+
+func TestSyncResourceRejectsRemoteSymlinks(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+	tmpDir := t.TempDir()
+
+	// Case 1: Symlink inside a directory resource (e.g. KindSkill)
+	skillDir := filepath.Join(tmpDir, "symlink-skill")
+	if err := os.MkdirAll(skillDir, dirMode); err != nil {
+		t.Fatal(err)
+	}
+	skillFile := filepath.Join(skillDir, "SKILL.md")
+	if err := os.WriteFile(skillFile, []byte("symlink skill test"), fileMode); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPath := filepath.Join(skillDir, "link.txt")
+	if err := os.Symlink(skillFile, symlinkPath); err != nil {
+		t.Skipf("symlink creation not supported on this platform: %v", err)
+	}
+
+	rSkill := Resource{Name: "symlink-skill", Path: "symlink-skill"}
+	_, err := syncResourceFromDir(agentsDir, KindSkill, tmpDir, rSkill)
+	if err == nil {
+		t.Fatal("expected syncResourceFromDir to fail when remote skill contains a symlink, got nil")
+	}
+	if !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("expected error to mention 'symlink', got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "link.txt") {
+		t.Errorf("expected error to mention path 'link.txt', got: %v", err)
+	}
+
+	// Case 2: Symlink as a single-file resource (e.g. KindMemory)
+	memDir := filepath.Join(tmpDir, "memories")
+	if err := os.MkdirAll(memDir, dirMode); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := filepath.Join(memDir, "real.md")
+	if err := os.WriteFile(targetFile, []byte("real content"), fileMode); err != nil {
+		t.Fatal(err)
+	}
+	symlinkMem := filepath.Join(memDir, "linked.md")
+	if err := os.Symlink(targetFile, symlinkMem); err != nil {
+		t.Skipf("symlink creation not supported on this platform: %v", err)
+	}
+
+	rMem := Resource{Name: "linked", Path: "memories/linked.md"}
+	_, err = syncResourceFromDir(agentsDir, KindMemory, tmpDir, rMem)
+	if err == nil {
+		t.Fatal("expected syncResourceFromDir to fail when remote memory is a symlink, got nil")
+	}
+	if !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("expected error to mention 'symlink', got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "linked.md") {
+		t.Errorf("expected error to mention path 'linked.md', got: %v", err)
+	}
+}
+
+func TestSpecialFileRejected_Socket(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+	tmpDir := t.TempDir()
+
+	skillDir := filepath.Join(tmpDir, "socket-skill")
+	if err := os.MkdirAll(skillDir, dirMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("socket skill test"), fileMode); err != nil {
+		t.Fatal(err)
+	}
+
+	sockPath := filepath.Join(skillDir, "test.sock")
+	l, err := net.Listen("unix", sockPath)
+	if err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("special files (unix sockets) not supported on this platform: %v", err)
+		}
+		t.Fatalf("creating test unix socket: %v", err)
+	}
+	defer l.Close()
+
+	// 1. Socket inside directory resource.
+	r := Resource{Name: "socket-skill", Path: "socket-skill"}
+	_, syncErr := syncResourceFromDir(agentsDir, KindSkill, tmpDir, r)
+	if syncErr == nil {
+		t.Fatal("expected syncResourceFromDir to fail on socket in skill, got nil")
+	}
+	if !strings.Contains(syncErr.Error(), "unsupported special file") && !strings.Contains(syncErr.Error(), "socket") {
+		t.Errorf("expected error to mention 'unsupported special file' or 'socket', got: %v", syncErr)
+	}
+	if !strings.Contains(syncErr.Error(), "test.sock") {
+		t.Errorf("expected error to mention path 'test.sock', got: %v", syncErr)
+	}
+
+	// 2. Socket as a single-file resource.
+	rFile := Resource{Name: "sock-file", Path: "socket-skill/test.sock"}
+	_, syncErr = syncResourceFromDir(agentsDir, KindCommand, tmpDir, rFile)
+	if syncErr == nil {
+		t.Fatal("expected syncResourceFromDir to fail on socket as single-file resource, got nil")
+	}
+	if !strings.Contains(syncErr.Error(), "unsupported special file") && !strings.Contains(syncErr.Error(), "socket") {
+		t.Errorf("expected error to mention 'unsupported special file' or 'socket', got: %v", syncErr)
+	}
+	if !strings.Contains(syncErr.Error(), "test.sock") {
+		t.Errorf("expected error to mention path 'test.sock', got: %v", syncErr)
+	}
+}
+
+// TestHasCredentialsIgnoresNonSecretAtSigns guards against refusing legitimate
+// URLs that merely contain '@' outside the userinfo position.
+func TestHasCredentialsIgnoresNonSecretAtSigns(t *testing.T) {
+	allowed := []string{
+		"https://github.com/owner/repo@2",
+		"https://git@github.com/owner/repo",
+		"https://github.com/owner/repo",
+		"git@github.com:owner/repo.git",
+		"ssh://deploy@git.example.com/team/repo",
+		"ssh://alice@github.com/owner/repo.git",
+	}
+	for _, raw := range allowed {
+		if hasCredentials(raw) {
+			t.Errorf("hasCredentials(%q) = true, want false", raw)
+		}
+	}
+
+	rejected := []string{
+		"https://user:token@github.com/owner/repo",
+		"https://ghp_secret@github.com/owner/repo",
+		"https://user@github.com/owner/repo",
+	}
+	for _, raw := range rejected {
+		if !hasCredentials(raw) {
+			t.Errorf("hasCredentials(%q) = false, want true", raw)
+		}
+	}
+}
+
+// TestIsCommitSHAAcceptsOnlySHA1 pins the hash length go-git's plumbing supports.
+func TestIsCommitSHAAcceptsOnlySHA1(t *testing.T) {
+	sha1 := strings.Repeat("a", 40)
+	if !isCommitSHA(sha1) {
+		t.Errorf("isCommitSHA(40 hex) = false, want true")
+	}
+	if isCommitSHA(strings.Repeat("a", 64)) {
+		t.Errorf("isCommitSHA(64 hex) = true, want false: plumbing.Hash is SHA-1 only")
+	}
+}
+
+// TestCloneRepoRefFailureSurfacesRealError ensures a transport/auth failure is
+// not disguised as a missing ref.
+func TestCloneRepoRefFailureSurfacesRealError(t *testing.T) {
+	_, err := cloneRepo(filepath.Join(t.TempDir(), "does-not-exist"), "somename")
+	if err == nil {
+		t.Fatal("expected cloneRepo to fail for a nonexistent source")
+	}
+	if strings.Contains(err.Error(), "no branch, tag, or commit named") {
+		t.Fatalf("a clone failure was reported as a missing ref: %v", err)
+	}
+	if !strings.Contains(err.Error(), "cloning") {
+		t.Fatalf("expected a cloning error, got: %v", err)
 	}
 }

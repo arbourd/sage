@@ -256,3 +256,60 @@ func TestSkillsRemoveValidatesAllRootsBeforeDeleting(t *testing.T) {
 		t.Fatalf("skill directory in the primary root was deleted despite the failure: %v", err)
 	}
 }
+
+// TestSkillsRemoveLeavesUnmanagedRealDirectoryInPlace guards the data-loss path
+// where a partially installed local skill is tracked while one root is occupied
+// by a real directory the user owns: removal must not delete that directory.
+func TestSkillsRemoveLeavesUnmanagedRealDirectoryInPlace(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	previousAgentsDir := agentsDir
+	agentsDir = filepath.Join(home, ".agents")
+	t.Cleanup(func() { agentsDir = previousAgentsDir })
+
+	source := t.TempDir()
+	mkFile(t, source, "partial/SKILL.md", "local source skill")
+
+	// The primary root holds a real directory the user owns, not a Sage link.
+	userDir := filepath.Join(agentsDir, "skills", "partial")
+	if err := os.MkdirAll(userDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	userFile := filepath.Join(userDir, "user-data.txt")
+	if err := os.WriteFile(userFile, []byte("do not delete"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The mirror root holds the Sage-created symlink from the partial install.
+	geminiSkills := filepath.Join(home, ".gemini", "skills")
+	if err := os.MkdirAll(geminiSkills, 0755); err != nil {
+		t.Fatal(err)
+	}
+	mirror := filepath.Join(geminiSkills, "partial")
+	if err := os.Symlink(filepath.Join(source, "partial"), mirror); err != nil {
+		t.Skipf("symlink creation not supported: %v", err)
+	}
+
+	if err := os.MkdirAll(agentsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Skills: []Resource{{Name: "partial", LocalPath: source, Path: "partial"}}}
+	if err := cfg.Save(agentsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Different case than the stored entry: the guard must still resolve the
+	// tracked record (the removal matcher is case-insensitive).
+	if err := skillsRemoveCmd.RunE(skillsRemoveCmd, []string{"PARTIAL"}); err != nil {
+		t.Fatalf("skills remove failed: %v", err)
+	}
+
+	if _, err := os.Stat(userFile); err != nil {
+		t.Fatalf("removal deleted the user's unmanaged directory content: %v", err)
+	}
+	if _, err := os.Lstat(mirror); !os.IsNotExist(err) {
+		t.Fatalf("expected the Sage-managed mirror to be removed (err=%v)", err)
+	}
+}

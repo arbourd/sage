@@ -25,6 +25,11 @@ func TestValidateResourceName(t *testing.T) {
 		{name: "valid with dots", input: "task.v1", wantErr: false},
 		{name: "valid defused reserved", input: "CON_", wantErr: false},
 
+		// In-flight transaction suffixes
+		{name: "reserved backup suffix", input: "x.sage-backup", wantErr: true, desc: "backup suffix is reserved"},
+		{name: "reserved stage suffix", input: "x.sage-stage", wantErr: true, desc: "stage suffix is reserved"},
+		{name: "reserved suffix case-insensitive", input: "x.Sage-Backup", wantErr: true, desc: "backup suffix differs only by case"},
+
 		// Empty and relative
 		{name: "empty", input: "", wantErr: true, desc: "empty name"},
 		{name: "dot", input: ".", wantErr: true, desc: "single dot"},
@@ -483,5 +488,86 @@ func TestRemoveCommandsSkipDeletionForInvalidStoredName(t *testing.T) {
 
 	if _, err := os.Stat(canary); err != nil {
 		t.Fatalf("file outside the managed root was deleted: %v", err)
+	}
+}
+
+// TestMemoriesRemoveDeletesDotMdVariant covers the legacy layout where a memory
+// is stored only as <name>.md: the managed-destination guard must still find and
+// delete it.
+func TestMemoriesRemoveDeletesDotMdVariant(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	previousAgentsDir := agentsDir
+	agentsDir = filepath.Join(home, ".agents")
+	t.Cleanup(func() { agentsDir = previousAgentsDir })
+
+	memFile := filepath.Join(agentsDir, "memories", "user-prefs.md")
+	if err := os.MkdirAll(filepath.Dir(memFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(memFile, []byte("prefs"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &Config{Memories: []Resource{{Name: "user-prefs", Repo: "https://example.com/x", Path: "prefs.md"}}}
+	if err := cfg.Save(agentsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := memoriesRemoveCmd.RunE(memoriesRemoveCmd, []string{"user-prefs"}); err != nil {
+		t.Fatalf("memory remove failed: %v", err)
+	}
+	if _, err := os.Lstat(memFile); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be removed (err=%v)", memFile, err)
+	}
+}
+
+// TestMemoriesRemoveKeepsUserAuthoredDotMdCompanion covers the inverse layout: a
+// local memory whose base path is a Sage symlink may sit beside a real,
+// user-authored <name>.md, which removal must not delete.
+func TestMemoriesRemoveKeepsUserAuthoredDotMdCompanion(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	previousAgentsDir := agentsDir
+	agentsDir = filepath.Join(home, ".agents")
+	t.Cleanup(func() { agentsDir = previousAgentsDir })
+
+	// Sage-owned symlink at memories/<name> pointing at the local source file.
+	source := t.TempDir()
+	sourceFile := filepath.Join(source, "prefs")
+	if err := os.WriteFile(sourceFile, []byte("source prefs"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(agentsDir, "memories", "user-prefs")
+	if err := os.MkdirAll(filepath.Dir(base), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sourceFile, base); err != nil {
+		t.Skipf("symlink creation not supported: %v", err)
+	}
+
+	// User-authored real file beside it, not created by Sage.
+	companion := base + ".md"
+	if err := os.WriteFile(companion, []byte("user notes"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &Config{Memories: []Resource{{Name: "user-prefs", LocalPath: source, Path: "prefs"}}}
+	if err := cfg.Save(agentsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := memoriesRemoveCmd.RunE(memoriesRemoveCmd, []string{"user-prefs"}); err != nil {
+		t.Fatalf("memory remove failed: %v", err)
+	}
+	if _, err := os.Lstat(companion); err != nil {
+		t.Fatalf("removal deleted the user-authored companion: %v", err)
+	}
+	if _, err := os.Lstat(base); !os.IsNotExist(err) {
+		t.Fatalf("expected the Sage-managed symlink to be removed (err=%v)", err)
 	}
 }

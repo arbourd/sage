@@ -70,6 +70,14 @@ func validateResourceName(name string) (string, error) {
 		return "", validationErrorf("invalid resource name %q: not in portable clean form (would sanitize to %q)", name, cleaned)
 	}
 
+	// These suffixes identify this package's in-flight transaction paths; a
+	// resource using one would be renamed or deleted by recovery.
+	for _, suffix := range []string{".sage-backup", ".sage-stage"} {
+		if strings.HasSuffix(strings.ToLower(name), suffix) {
+			return "", validationErrorf("invalid resource name %q: %q is reserved for in-flight updates", name, suffix)
+		}
+	}
+
 	return name, nil
 }
 

@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Pinned so CI results do not depend on whatever version a maintainer has
+  # installed locally.
+  GOVULNCHECK_VERSION: v1.8.0
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Go ${{ matrix.go-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      # Report every platform's result instead of stopping at the first failure.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        # go.mod pins 'toolchain go1.26.6', so under the default
+        # GOTOOLCHAIN=auto a contributor on 1.26.0 is upgraded to 1.26.6
+        # anyway. 1.26.6 is therefore the floor a build is actually tested
+        # against, not the 'go 1.26.0' directive.
+        go-version: ['1.26.6', 'stable']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go-version }}
+
+      # Each step uses the runner's native default shell (bash on macOS and
+      # Linux, PowerShell on Windows) and fails the job on a nonzero exit.
+      - name: go mod tidy
+        run: go mod tidy
+
+      - name: go fmt
+        run: go fmt ./...
+
+      # Catches module or formatting drift on every OS without shell-specific
+      # output tests.
+      - name: module and formatting drift
+        run: git diff --exit-code
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test -count=1 ./...
+
+      # -race needs cgo and a C compiler. Linux and macOS runners provide one
+      # out of the box; the Windows image's toolchain is not something this
+      # repo relies on, so that row runs the plain suite.
+      - name: go test -race
+        if: runner.os != 'Windows'
+        run: go test -race -count=1 ./...
+
+      - name: go build
+        run: go build -trimpath ./...
+
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }} ./...

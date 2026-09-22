@@ -52,11 +52,14 @@ Accepted formats for <repo>:
 			}
 		}
 		repo, ref, memoryPath := parseRepoArg(strings.Join(args, " "), memoryAddRef, memoryAddPath)
+		if hasCredentials(repo) {
+			return fmt.Errorf("source URL must not contain credentials: %s", redactURL(repo))
+		}
 		if memoryPath == "" {
-			fmt.Printf("Cloning %s to detect memories ...\n", repo)
+			fmt.Printf("Cloning %s to detect memories ...\n", redactURL(repo))
 			tmpDir, err := cloneRepo(repo, ref)
 			if err != nil {
-				return err
+				return redactError(err)
 			}
 			defer os.RemoveAll(tmpDir)
 
@@ -83,18 +86,25 @@ Accepted formats for <repo>:
 					return err
 				}
 
+				var batch []batchItem
 				for _, p := range paths {
 					base := filepath.Base(p)
 					name := strings.TrimSuffix(base, ".md")
-					if _, err := validateResourceName(name); err != nil {
-						return err
-					}
 					r := Resource{
 						Name: name,
 						Repo: repo,
 						Path: p,
 						Ref:  ref,
 					}
+					batch = append(batch, batchItem{Kind: KindMemory, Resource: r})
+				}
+				if err := validateBatch(cfg, batch); err != nil {
+					return err
+				}
+
+				for _, b := range batch {
+					r := b.Resource
+					name := r.Name
 					if err := cfg.AddMemory(r); err != nil {
 						return err
 					}
@@ -140,10 +150,10 @@ Accepted formats for <repo>:
 		if err := cfg.AddMemory(r); err != nil {
 			return err
 		}
-		fmt.Printf("Syncing memory %q from %s (path: %s) ...\n", name, repo, memoryPath)
+		fmt.Printf("Syncing memory %q from %s (path: %s) ...\n", name, redactURL(repo), memoryPath)
 		txns, err := syncResource(agentsDir, KindMemory, r)
 		if err != nil {
-			return fmt.Errorf("sync failed: %w", err)
+			return fmt.Errorf("sync failed: %w", redactError(err))
 		}
 		if err := cfg.Save(agentsDir); err != nil {
 			_ = rollbackAll(txns)
@@ -185,7 +195,7 @@ var memoriesListCmd = &cobra.Command{
 			if ref == "" {
 				ref = "(default)"
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Name, r.Repo, r.Path, ref)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Name, redactURL(r.Repo), r.Path, ref)
 		}
 		return w.Flush()
 	},
@@ -204,6 +214,7 @@ var memoriesRemoveCmd = &cobra.Command{
 			return err
 		}
 
+		tracked, _ := findConfigResource(cfg, KindMemory, name)
 		storedName, ok := cfg.RemoveMemory(name)
 		if !ok {
 			return fmt.Errorf("memory %q not found in manifest", name)
@@ -212,13 +223,18 @@ var memoriesRemoveCmd = &cobra.Command{
 		// Remove the memory file. syncResource stores the file under r.Name, so
 		// try both <storedName> and <storedName>.md to handle both storage variants robustly.
 		if _, err := validateResourceName(storedName); err == nil {
-			memBase, err := containedResourceDestination(agentsDir, KindMemory, storedName)
+			tracked.Name = storedName
+			dests, skipped, err := managedDestinations(agentsDir, KindMemory, tracked)
 			if err != nil {
 				return err
 			}
-			_ = os.RemoveAll(memBase + ".md")
-			if err := os.RemoveAll(memBase); err != nil {
-				return fmt.Errorf("removing %s: %w", memBase, err)
+			for _, skippedPath := range skipped {
+				fmt.Printf("warning: leaving %s in place (not managed by Sage)\n", skippedPath)
+			}
+			for _, memPath := range dests {
+				if err := os.RemoveAll(memPath); err != nil {
+					return fmt.Errorf("removing %s: %w", memPath, err)
+				}
 			}
 		}
 

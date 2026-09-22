@@ -1,11 +1,11 @@
 ---
 name: sage
-description: Use when managing, adding, syncing, listing, or removing shared AI agent resources (skills, agents, tasks, memories) across coding environments using the sage CLI.
+description: Use when managing, adding, syncing, listing, or removing shared AI agent resources (skills, agents, tasks, memories, commands) across coding environments using the sage CLI.
 ---
 
 # Sage CLI Reference
 
-`sage` is a Go CLI tool following the [.agents Protocol](https://dotagentsprotocol.com). It manages and synchronizes shared AI agent resources (skills, sub-agent profiles, tasks, and memories) into agent-visible locations (`~/.agents/` or local `.agents/`).
+`sage` is a Go CLI tool that implements part of the [.agents Protocol](https://dotagentsprotocol.com) — a draft specification; it does not implement `config.json`, `mcp.json`, or the global/workspace layer merge. It manages and synchronizes shared AI agent resources (skills, sub-agent profiles, tasks, memories, and commands) into one agents root at a time (`~/.agents/` or a local `.agents/`); global skills are additionally mirrored to `~/.gemini/skills/`.
 
 ## Installation
 
@@ -16,7 +16,7 @@ go install github.com/spf13/sage@latest
 ## Common Operations
 
 ### Add Resources
-Auto-detects and registers skills (`SKILL.md`), agents (`agent.md`), tasks (`task.md`), and memories (`memories/*.md`):
+Auto-detects and registers skills (`SKILL.md`), agents (`agent.md`), tasks (`task.md`), memories (`memories/*.md`), and commands (any file directly inside a `commands/` directory):
 
 ```bash
 # Add a remote GitHub repository
@@ -45,3 +45,6 @@ sage skills remove <name>
 - Agents: `~/.agents/agents/<name>/agent.md`
 - Tasks: `~/.agents/tasks/<name>/task.md`
 - Memories: `~/.agents/memories/<name>/`
+- Commands: `~/.agents/commands/<name>` (a file; `<name>` keeps its extension)
+
+Only skills, agents, tasks, and memories have their own subcommand (`sage skills|agents|tasks|memories` with `add`, `list`, `remove`). Commands are installed by `sage add`; `sage sync` picks up commands newly found in a registered local directory, but a command tracked from a remote repository is not re-fetched, and `sage list` does not show commands.

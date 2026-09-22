@@ -48,7 +48,7 @@ func printGroup(w *tabwriter.Writer, label string, resources []Resource) {
 	fmt.Fprintf(w, "\n%s:\n", label)
 	fmt.Fprintln(w, "  NAME\tSOURCE\tPATH\tREF")
 	for _, r := range resources {
-		source := r.Repo
+		source := redactURL(r.Repo)
 		ref := r.Ref
 		if r.LocalPath != "" {
 			source = r.LocalPath

@@ -53,11 +53,14 @@ Accepted formats for <repo>:
 			}
 		}
 		repo, ref, agentPath := parseRepoArg(strings.Join(args, " "), agentAddRef, agentAddPath)
+		if hasCredentials(repo) {
+			return fmt.Errorf("source URL must not contain credentials: %s", redactURL(repo))
+		}
 		if agentPath == "" {
-			fmt.Printf("Cloning %s to detect agents ...\n", repo)
+			fmt.Printf("Cloning %s to detect agents ...\n", redactURL(repo))
 			tmpDir, err := cloneRepo(repo, ref)
 			if err != nil {
-				return err
+				return redactError(err)
 			}
 			defer os.RemoveAll(tmpDir)
 
@@ -84,13 +87,11 @@ Accepted formats for <repo>:
 					return err
 				}
 
+				var batch []batchItem
 				for _, p := range paths {
 					name := filepath.Base(p)
 					if p == "." {
 						name = repoName(repo)
-					}
-					if _, err := validateResourceName(name); err != nil {
-						return err
 					}
 					r := Resource{
 						Name: name,
@@ -98,6 +99,15 @@ Accepted formats for <repo>:
 						Path: p,
 						Ref:  ref,
 					}
+					batch = append(batch, batchItem{Kind: KindAgent, Resource: r})
+				}
+				if err := validateBatch(cfg, batch); err != nil {
+					return err
+				}
+
+				for _, b := range batch {
+					r := b.Resource
+					name := r.Name
 					if err := cfg.AddAgent(r); err != nil {
 						return err
 					}
@@ -147,10 +157,10 @@ Accepted formats for <repo>:
 			return err
 		}
 
-		fmt.Printf("Syncing agent %q from %s (path: %s) ...\n", name, repo, agentPath)
+		fmt.Printf("Syncing agent %q from %s (path: %s) ...\n", name, redactURL(repo), agentPath)
 		txns, err := syncResource(agentsDir, KindAgent, r)
 		if err != nil {
-			return fmt.Errorf("sync failed: %w", err)
+			return fmt.Errorf("sync failed: %w", redactError(err))
 		}
 		if err := cfg.Save(agentsDir); err != nil {
 			_ = rollbackAll(txns)
@@ -192,7 +202,7 @@ var agentsListCmd = &cobra.Command{
 			if ref == "" {
 				ref = "(default)"
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Name, r.Repo, r.Path, ref)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Name, redactURL(r.Repo), r.Path, ref)
 		}
 		return w.Flush()
 	},
@@ -211,18 +221,25 @@ var agentsRemoveCmd = &cobra.Command{
 			return err
 		}
 
+		tracked, _ := findConfigResource(cfg, KindAgent, name)
 		storedName, ok := cfg.RemoveAgent(name)
 		if !ok {
 			return fmt.Errorf("agent %q not found in manifest", name)
 		}
 
 		if _, err := validateResourceName(storedName); err == nil {
-			agentDir, err := containedResourceDestination(agentsDir, KindAgent, storedName)
+			tracked.Name = storedName
+			dests, skipped, err := managedDestinations(agentsDir, KindAgent, tracked)
 			if err != nil {
 				return err
 			}
-			if err := os.RemoveAll(agentDir); err != nil {
-				return fmt.Errorf("removing %s: %w", agentDir, err)
+			for _, skippedPath := range skipped {
+				fmt.Printf("warning: leaving %s in place (not managed by Sage)\n", skippedPath)
+			}
+			for _, dest := range dests {
+				if err := os.RemoveAll(dest); err != nil {
+					return fmt.Errorf("removing %s: %w", dest, err)
+				}
 			}
 		}
 

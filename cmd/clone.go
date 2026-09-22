@@ -5,16 +5,21 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	securejoin "github.com/cyphar/filepath-securejoin"
 	"github.com/go-git/go-git/v5"
+	gitconfig "github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/transport"
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
+	"github.com/go-git/go-git/v5/storage/memory"
 )
 
 // ResourceKind identifies the type of a .agents resource.
@@ -27,6 +32,24 @@ const (
 	KindMemory  ResourceKind = "memory"
 	KindCommand ResourceKind = "command"
 )
+
+const (
+	dirMode  os.FileMode = 0755
+	fileMode os.FileMode = 0644
+)
+
+func specialFileType(mode os.FileMode) string {
+	switch {
+	case mode&os.ModeNamedPipe != 0:
+		return "named pipe (FIFO)"
+	case mode&os.ModeSocket != 0:
+		return "socket"
+	case mode&os.ModeDevice != 0 || mode&os.ModeCharDevice != 0:
+		return "device file"
+	default:
+		return "special file"
+	}
+}
 
 var githubTreeRe = regexp.MustCompile(`^https://github\.com/([^/]+/[^/]+)/tree/([^/]+)/(.+)$`)
 
@@ -122,6 +145,110 @@ func isAuthError(err error) bool {
 		strings.Contains(msg, "403")
 }
 
+var urlCredRegex = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@`)
+
+// redactCredURLs strips userinfo from every credentialed URL found in s, keeping
+// a bare `git` username on ssh URLs.
+func redactCredURLs(s string) string {
+	return urlCredRegex.ReplaceAllStringFunc(s, func(m string) string {
+		sub := urlCredRegex.FindStringSubmatch(m)
+		if len(sub) == 3 {
+			scheme := strings.ToLower(sub[1])
+			if scheme == "ssh://" || scheme == "git+ssh://" {
+				// A bare remote account name is not a secret; only userinfo
+				// carrying a password is. Mirrors redactURL/hasCredentials.
+				if !strings.Contains(sub[2], ":") {
+					return m
+				}
+				return sub[1]
+			}
+			return sub[1]
+		}
+		return m
+	})
+}
+
+// redactURL removes userinfo (credentials or tokens) from a URL string,
+// e.g. "https://user:token@github.com/org/repo" -> "https://github.com/org/repo".
+// If the input is not a URL with credentials, it is returned unchanged.
+func redactURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if u, err := url.Parse(raw); err == nil && u.User != nil {
+		if u.Scheme == "ssh" || u.Scheme == "git+ssh" {
+			// A bare remote account name is not a secret, but a password is.
+			if _, hasPass := u.User.Password(); hasPass {
+				u.User = nil
+			} else {
+				u.User = url.User(u.User.Username())
+			}
+		} else {
+			u.User = nil
+		}
+		return u.String()
+	}
+	// Fallback for strings containing credentialed URLs.
+	return redactCredURLs(raw)
+}
+
+// redactError wraps an error so any credential-bearing URLs in its message are redacted.
+func redactError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return errors.New(redactCredURLs(redactURL(err.Error())))
+}
+
+// hasCredentials reports whether a source URL contains user credentials or tokens.
+func hasCredentials(raw string) bool {
+	if u, err := url.Parse(raw); err == nil && u.User != nil {
+		if u.Scheme == "http" || u.Scheme == "https" {
+			if _, hasPass := u.User.Password(); hasPass {
+				return true
+			}
+			// A bare `git` username is conventional and carries no secret.
+			return u.User.Username() != "" && u.User.Username() != "git"
+		}
+		if u.Scheme == "ssh" || u.Scheme == "git+ssh" {
+			// The SSH username is the remote account (auth lives in keys), so
+			// only a password is a credential.
+			if _, hasPass := u.User.Password(); hasPass {
+				return true
+			}
+		}
+	}
+	if strings.Contains(raw, "@") {
+		lower := strings.ToLower(raw)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			// Only the authority may carry userinfo: require the '@' to appear
+			// before the first '/' after the scheme, so a path-borne '@' or a
+			// bare `git@host` username is not mistaken for a secret.
+			rest := raw[strings.Index(raw, "://")+3:]
+			if at := strings.Index(rest, "@"); at >= 0 {
+				if slash := strings.Index(rest, "/"); slash < 0 || at < slash {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// isCommitSHA reports whether s is a full SHA-1 commit hash, the only hash
+// length go-git's plumbing.Hash supports.
+func isCommitSHA(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for _, c := range s {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 // resolveGitHubToken returns a GitHub token from, in order:
 //  1. the GITHUB_TOKEN environment variable
 //  2. the GH_TOKEN environment variable
@@ -141,43 +268,222 @@ func resolveGitHubToken() string {
 	return ""
 }
 
-// cloneRepo shallow-clones a repo to a temp directory and returns the path.
-// The caller is responsible for cleaning up the temp directory.
-func cloneRepo(repo, ref string) (string, error) {
-	tmpDir, err := os.MkdirTemp("", "sage-clone-*")
-	if err != nil {
-		return "", fmt.Errorf("creating temp dir: %w", err)
-	}
-
-	cloneOpts := &git.CloneOptions{
-		URL:   repo,
-		Depth: 1,
-	}
-	if ref != "" {
-		cloneOpts.ReferenceName = plumbing.NewBranchReferenceName(ref)
-		cloneOpts.SingleBranch = true
-	}
-
-	// Inject token auth for GitHub HTTPS URLs.
+func gitAuthForRepo(repo string) transport.AuthMethod {
 	if strings.HasPrefix(repo, "https://github.com/") {
 		if token := resolveGitHubToken(); token != "" {
-			cloneOpts.Auth = &githttp.BasicAuth{
+			return &githttp.BasicAuth{
 				Username: "x-access-token",
 				Password: token,
 			}
 		}
 	}
+	return nil
+}
 
-	_, err = git.PlainClone(tmpDir, false, cloneOpts)
-	if err != nil {
-		os.RemoveAll(tmpDir)
-		if strings.HasPrefix(repo, "https://github.com/") && isAuthError(err) {
-			return "", fmt.Errorf("cloning %s: authentication required: Repository not found.\n\nTo access private GitHub repositories, authenticate via one of:\n  • gh auth login\n  • export GITHUB_TOKEN=<your-token>\n  • export GH_TOKEN=<your-token>", repo)
-		}
-		return "", fmt.Errorf("cloning %s: %w", repo, err)
+func formatCloneError(repo string, err error) error {
+	cleanRepo := redactURL(repo)
+	cleanErr := redactError(err)
+	if strings.HasPrefix(repo, "https://github.com/") && isAuthError(err) {
+		return fmt.Errorf("cloning %s: authentication required: Repository not found.\n\nTo access private GitHub repositories, authenticate via one of:\n  • gh auth login\n  • export GITHUB_TOKEN=<your-token>\n  • export GH_TOKEN=<your-token>", cleanRepo)
+	}
+	return fmt.Errorf("cloning %s: %w", cleanRepo, cleanErr)
+}
+
+// cloneRepo clones a repo to a temp directory and returns the path.
+// The caller is responsible for cleaning up the temp directory.
+func cloneRepo(repo, ref string) (string, error) {
+	if hasCredentials(repo) {
+		return "", fmt.Errorf("source URL must not contain credentials: %s", redactURL(repo))
 	}
 
-	return tmpDir, nil
+	auth := gitAuthForRepo(repo)
+
+	// If ref is empty, shallow-clone default branch.
+	if ref == "" {
+		tmpDir, err := os.MkdirTemp("", "sage-clone-*")
+		if err != nil {
+			return "", fmt.Errorf("creating temp dir: %w", err)
+		}
+		cloneOpts := &git.CloneOptions{
+			URL:   repo,
+			Depth: 1,
+			Auth:  auth,
+		}
+		_, err = git.PlainClone(tmpDir, false, cloneOpts)
+		if err != nil {
+			os.RemoveAll(tmpDir)
+			return "", formatCloneError(repo, err)
+		}
+		return tmpDir, nil
+	}
+
+	// ref != "": resolve branches, tags, and commit SHAs.
+	// Inspect remote refs first to detect branch vs tag and catch ambiguity or missing refs
+	// before any filesystem mutation.
+	rem := git.NewRemote(memory.NewStorage(), &gitconfig.RemoteConfig{
+		Name: "origin",
+		URLs: []string{repo},
+	})
+	remoteRefs, listErr := rem.List(&git.ListOptions{
+		Auth: auth,
+	})
+
+	var (
+		matchedBranch plumbing.ReferenceName
+		matchedTag    plumbing.ReferenceName
+		hasBranch     bool
+		hasTag        bool
+	)
+
+	if listErr == nil {
+		if strings.HasPrefix(ref, "refs/heads/") {
+			target := plumbing.ReferenceName(ref)
+			for _, r := range remoteRefs {
+				if r.Name() == target {
+					hasBranch = true
+					matchedBranch = target
+					break
+				}
+			}
+		} else if strings.HasPrefix(ref, "refs/tags/") {
+			target := plumbing.ReferenceName(ref)
+			for _, r := range remoteRefs {
+				if r.Name() == target || r.Name() == target+"^{}" {
+					hasTag = true
+					matchedTag = target
+					break
+				}
+			}
+		} else {
+			for _, r := range remoteRefs {
+				if r.Name().IsBranch() && r.Name().Short() == ref {
+					hasBranch = true
+					matchedBranch = r.Name()
+				} else if r.Name().IsTag() && (r.Name().Short() == ref || r.Name().Short() == ref+"^{}") {
+					hasTag = true
+					matchedTag = plumbing.NewTagReferenceName(ref)
+				}
+			}
+		}
+
+		if hasBranch && hasTag {
+			return "", fmt.Errorf("ref %q in %s is ambiguous: matches both branch and tag", ref, redactURL(repo))
+		}
+
+		if !hasBranch && !hasTag && !isCommitSHA(ref) {
+			return "", fmt.Errorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
+		}
+	}
+
+	// Now proceed with clone.
+	tmpDir, err := os.MkdirTemp("", "sage-clone-*")
+	if err != nil {
+		return "", fmt.Errorf("creating temp dir: %w", err)
+	}
+
+	if hasBranch {
+		cloneOpts := &git.CloneOptions{
+			URL:           repo,
+			ReferenceName: matchedBranch,
+			SingleBranch:  true,
+			Depth:         1,
+			Auth:          auth,
+		}
+		if _, err := git.PlainClone(tmpDir, false, cloneOpts); err != nil {
+			os.RemoveAll(tmpDir)
+			return "", formatCloneError(repo, err)
+		}
+		return tmpDir, nil
+	}
+
+	if hasTag {
+		cloneOpts := &git.CloneOptions{
+			URL:           repo,
+			ReferenceName: matchedTag,
+			SingleBranch:  true,
+			Depth:         1,
+			Auth:          auth,
+		}
+		if _, err := git.PlainClone(tmpDir, false, cloneOpts); err != nil {
+			os.RemoveAll(tmpDir)
+			return "", formatCloneError(repo, err)
+		}
+		return tmpDir, nil
+	}
+
+	// Commit SHA path
+	if isCommitSHA(ref) {
+		hash := plumbing.NewHash(ref)
+		if hash.IsZero() {
+			os.RemoveAll(tmpDir)
+			return "", fmt.Errorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
+		}
+		cloneOpts := &git.CloneOptions{
+			URL:  repo,
+			Auth: auth,
+		}
+		r, err := git.PlainClone(tmpDir, false, cloneOpts)
+		if err != nil {
+			os.RemoveAll(tmpDir)
+			return "", formatCloneError(repo, err)
+		}
+		wt, err := r.Worktree()
+		if err != nil {
+			os.RemoveAll(tmpDir)
+			return "", fmt.Errorf("opening worktree: %w", err)
+		}
+		if err := wt.Checkout(&git.CheckoutOptions{Hash: hash}); err != nil {
+			os.RemoveAll(tmpDir)
+			return "", fmt.Errorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
+		}
+		return tmpDir, nil
+	}
+
+	// Fallback if rem.List was unavailable: try branch, then tag
+	cloneOptsBranch := &git.CloneOptions{
+		URL:           repo,
+		ReferenceName: plumbing.NewBranchReferenceName(ref),
+		SingleBranch:  true,
+		Depth:         1,
+		Auth:          auth,
+	}
+	branchErr := func() error {
+		_, err := git.PlainClone(tmpDir, false, cloneOptsBranch)
+		return err
+	}()
+	if branchErr == nil {
+		return tmpDir, nil
+	}
+	os.RemoveAll(tmpDir)
+
+	tmpDir, err = os.MkdirTemp("", "sage-clone-*")
+	if err != nil {
+		return "", fmt.Errorf("creating temp dir: %w", err)
+	}
+	cloneOptsTag := &git.CloneOptions{
+		URL:           repo,
+		ReferenceName: plumbing.NewTagReferenceName(ref),
+		SingleBranch:  true,
+		Depth:         1,
+		Auth:          auth,
+	}
+	tagErr := func() error {
+		_, err := git.PlainClone(tmpDir, false, cloneOptsTag)
+		return err
+	}()
+	if tagErr == nil {
+		return tmpDir, nil
+	}
+	os.RemoveAll(tmpDir)
+
+	// Only report a missing ref when every attempt actually failed to resolve
+	// one; a transport/auth failure must not be disguised as a bad ref.
+	for _, cerr := range []error{branchErr, tagErr} {
+		if cerr != nil && !errors.Is(cerr, plumbing.ErrReferenceNotFound) {
+			return "", formatCloneError(repo, cerr)
+		}
+	}
+	return "", fmt.Errorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
 }
 
 // findSkills walks a cloned repo and returns the paths (relative to root)
@@ -356,6 +662,8 @@ type installTxn struct {
 var (
 	testCopyFileHook func(src, dst string) error
 	testSwapHook     func(stage, dest string) error
+	testRepairHook   func(stage string) error
+	symlinkFn        = os.Symlink
 )
 
 // Commit finalizes the update on this root by removing backup and staging paths.
@@ -495,34 +803,61 @@ func recoverAbandonedInRoots(agentsDir string) error {
 
 // syncResource clones the repo, copies the resource path into
 // agentsDir/<subDir(kind)>/<name>, and cleans up the temp clone.
-func syncResource(agentsDir string, kind ResourceKind, r Resource) ([]installTxn, error) {
+func syncResource(agentsDir string, kind ResourceKind, r Resource, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
 	tmpDir, err := cloneRepo(r.Repo, r.Ref)
 	if err != nil {
-		return nil, err
+		return nil, redactError(err)
 	}
 	defer os.RemoveAll(tmpDir)
-	return syncResourceFromDir(agentsDir, kind, tmpDir, r)
+	return syncResourceFromDir(agentsDir, kind, tmpDir, r, tracker...)
 }
 
 // syncResourceFromDir copies the resource from an already-cloned tmpDir.
 //
 // Conflict policy for managed destinations:
-// 1. Existing directory/file: updated transactionally by copying new content
-//    to a sibling .sage-stage path on the same filesystem, backing up the current
-//    destination to .sage-backup, and renaming staging into place. The backup is
-//    retained until the caller successfully persists the manifest.
-// 2. Existing symlink: replaced safely without traversing it. The symlink itself
-//    is moved to .sage-backup and replaced with the new resource; rollback restores
-//    the symlink, and commit removes the backup symlink. The external target is never
-//    modified.
-// 3. Type mismatch: if destination exists as a file when incoming is a directory,
-//    or vice versa, an explicit conflict error is returned.
-func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r Resource) ([]installTxn, error) {
+//  1. Existing directory/file: updated transactionally by copying new content
+//     to a sibling .sage-stage path on the same filesystem, backing up the current
+//     destination to .sage-backup, and renaming staging into place. The backup is
+//     retained until the caller successfully persists the manifest.
+//  2. Existing symlink: replaced safely without traversing it. The symlink itself
+//     is moved to .sage-backup and replaced with the new resource; rollback restores
+//     the symlink, and commit removes the backup symlink. The external target is never
+//     modified.
+//  3. Type mismatch: if destination exists as a file when incoming is a directory,
+//     or vice versa, an explicit conflict error is returned.
+func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r Resource, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
 	cleanTmp, err := filepath.Abs(tmpDir)
 	if err != nil {
 		cleanTmp = filepath.Clean(tmpDir)
 	}
-	srcPath, err := securejoin.SecureJoin(cleanTmp, filepath.FromSlash(r.Path))
+	cleanRel := filepath.Clean(filepath.FromSlash(r.Path))
+	if escapesRel(cleanRel) {
+		return nil, fmt.Errorf("path %q escapes repo root", r.Path)
+	}
+
+	// Reject any symlink or special file in the path components before securejoin.
+	curr := cleanTmp
+	for _, part := range strings.Split(cleanRel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		curr = filepath.Join(curr, part)
+		fi, lerr := os.Lstat(curr)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				break
+			}
+			return nil, fmt.Errorf("checking path %q in repo: %w", r.Path, lerr)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("unsupported symlink in remote resource: %s", curr)
+		}
+		if !fi.Mode().IsRegular() && !fi.IsDir() {
+			return nil, fmt.Errorf("unsupported special file (%s): %s", specialFileType(fi.Mode()), curr)
+		}
+	}
+
+	srcPath, err := securejoin.SecureJoin(cleanTmp, cleanRel)
 	if err != nil {
 		return nil, fmt.Errorf("invalid path %q in repo: %w", r.Path, err)
 	}
@@ -530,11 +865,19 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 	if err != nil || escapesRel(relSrc) {
 		return nil, fmt.Errorf("path %q escapes repo root", r.Path)
 	}
-
-	info, err := os.Stat(srcPath)
+	lstatInfo, err := os.Lstat(srcPath)
 	if err != nil {
 		return nil, fmt.Errorf("path %q not found in repo: %w", r.Path, err)
 	}
+	if lstatInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("unsupported symlink in remote resource: %s", srcPath)
+	}
+	if !lstatInfo.Mode().IsRegular() && !lstatInfo.IsDir() {
+		return nil, fmt.Errorf("unsupported special file (%s): %s", specialFileType(lstatInfo.Mode()), srcPath)
+	}
+	info := lstatInfo
+	var skillRepair skillManifestRepair
+	var checkedTracker bool
 
 	roots := resourceInstallRoots(agentsDir, kind)
 	var txns []installTxn
@@ -543,11 +886,17 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 		dest, err := containedResourceDestination(root, kind, r.Name)
 		if err != nil {
 			_ = rollbackAll(txns)
+			if tr := firstCollisionTracker(tracker); tr != nil {
+				tr.forget(skillRepair)
+			}
 			return nil, err
 		}
 
 		if err := recoverAbandoned(dest); err != nil {
 			_ = rollbackAll(txns)
+			if tr := firstCollisionTracker(tracker); tr != nil {
+				tr.forget(skillRepair)
+			}
 			return nil, fmt.Errorf("recovering abandoned paths for %s: %w", dest, err)
 		}
 
@@ -556,16 +905,25 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 			if fi.Mode()&os.ModeSymlink == 0 {
 				if info.IsDir() && !fi.IsDir() {
 					_ = rollbackAll(txns)
+					if tr := firstCollisionTracker(tracker); tr != nil {
+						tr.forget(skillRepair)
+					}
 					return nil, fmt.Errorf("destination %s already exists as a file, but incoming resource is a directory", dest)
 				}
 				if !info.IsDir() && fi.IsDir() {
 					_ = rollbackAll(txns)
+					if tr := firstCollisionTracker(tracker); tr != nil {
+						tr.forget(skillRepair)
+					}
 					return nil, fmt.Errorf("destination %s already exists as a directory, but incoming resource is a file", dest)
 				}
 			}
 			hadDest = true
 		} else if !os.IsNotExist(err) {
 			_ = rollbackAll(txns)
+			if tr := firstCollisionTracker(tracker); tr != nil {
+				tr.forget(skillRepair)
+			}
 			return nil, fmt.Errorf("checking destination %s: %w", dest, err)
 		}
 
@@ -574,8 +932,11 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 
 		_ = os.RemoveAll(staging)
 
-		if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(dest), dirMode); err != nil {
 			_ = rollbackAll(txns)
+			if tr := firstCollisionTracker(tracker); tr != nil {
+				tr.forget(skillRepair)
+			}
 			return nil, fmt.Errorf("creating parent dir for %s: %w", dest, err)
 		}
 
@@ -583,13 +944,52 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 			if err := copyDir(srcPath, staging); err != nil {
 				_ = os.RemoveAll(staging)
 				_ = rollbackAll(txns)
+				if tr := firstCollisionTracker(tracker); tr != nil {
+					tr.forget(skillRepair)
+				}
 				return nil, fmt.Errorf("staging %s: %w", dest, err)
 			}
 		} else {
 			if err := copyFile(srcPath, staging); err != nil {
 				_ = os.RemoveAll(staging)
 				_ = rollbackAll(txns)
+				if tr := firstCollisionTracker(tracker); tr != nil {
+					tr.forget(skillRepair)
+				}
 				return nil, fmt.Errorf("staging %s: %w", dest, err)
+			}
+		}
+
+		if kind == KindSkill && info.IsDir() {
+			had, err := hasSkillManifest(staging)
+			if err != nil {
+				_ = os.RemoveAll(staging)
+				_ = rollbackAll(txns)
+				if tr := firstCollisionTracker(tracker); tr != nil && checkedTracker {
+					tr.forget(skillRepair)
+				}
+				return nil, err
+			}
+			if had {
+				rep, err := repairCopiedSkillManifest(staging, true)
+				if err != nil {
+					_ = os.RemoveAll(staging)
+					_ = rollbackAll(txns)
+					if tr := firstCollisionTracker(tracker); tr != nil && checkedTracker {
+						tr.forget(skillRepair)
+					}
+					return nil, fmt.Errorf("repairing staged skill %s: %w", staging, err)
+				}
+				skillRepair = rep
+				tr := firstCollisionTracker(tracker)
+				if tr != nil && !checkedTracker {
+					if err := tr.check(skillRepair); err != nil {
+						_ = os.RemoveAll(staging)
+						_ = rollbackAll(txns)
+						return nil, err
+					}
+					checkedTracker = true
+				}
 			}
 		}
 
@@ -604,6 +1004,9 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 			if err := os.Rename(dest, backup); err != nil {
 				_ = os.RemoveAll(staging)
 				_ = rollbackAll(txns)
+				if tr := firstCollisionTracker(tracker); tr != nil {
+					tr.forget(skillRepair)
+				}
 				return nil, fmt.Errorf("backing up %s to %s: %w", dest, backup, err)
 			}
 		}
@@ -615,6 +1018,9 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 				}
 				_ = os.RemoveAll(staging)
 				_ = rollbackAll(txns)
+				if tr := firstCollisionTracker(tracker); tr != nil {
+					tr.forget(skillRepair)
+				}
 				return nil, fmt.Errorf("activating staged resource at %s: %w", dest, err)
 			}
 		}
@@ -625,11 +1031,18 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 			}
 			_ = os.RemoveAll(staging)
 			_ = rollbackAll(txns)
+			if tr := firstCollisionTracker(tracker); tr != nil {
+				tr.forget(skillRepair)
+			}
 			return nil, fmt.Errorf("activating staged resource at %s: %w", dest, err)
 		}
 
 		txn.swapped = true
 		txns = append(txns, txn)
+	}
+
+	if kind == KindSkill && skillRepair.Applied {
+		fmt.Printf("repaired skill manifest name %q -> %q\n", skillRepair.OriginalName, skillRepair.SanitizedName)
 	}
 
 	return txns, nil
@@ -732,13 +1145,13 @@ func samePath(left, right string) bool {
 }
 
 // syncSkill is kept for backward compat with the existing skills subcommand.
-func syncSkill(dir string, s Resource) ([]installTxn, error) {
-	return syncResource(dir, KindSkill, s)
+func syncSkill(dir string, s Resource, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
+	return syncResource(dir, KindSkill, s, tracker...)
 }
 
 // syncSkillFromDir is kept for backward compat.
-func syncSkillFromDir(dir, tmpDir string, s Resource) ([]installTxn, error) {
-	return syncResourceFromDir(dir, KindSkill, tmpDir, s)
+func syncSkillFromDir(dir, tmpDir string, s Resource, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
+	return syncResourceFromDir(dir, KindSkill, tmpDir, s, tracker...)
 }
 
 // isLocalPath reports whether s looks like a local filesystem path
@@ -790,10 +1203,10 @@ func linkPath(src, dst string) error {
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("checking %s: %w", dst, err)
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), dirMode); err != nil {
 		return fmt.Errorf("creating parent dir for %s: %w", dst, err)
 	}
-	if err := os.Symlink(src, dst); err != nil {
+	if err := symlinkFn(src, dst); err != nil {
 		return fmt.Errorf("creating symlink %s → %s: %w", dst, src, err)
 	}
 	return nil
@@ -804,80 +1217,368 @@ func linkPath(src, dst string) error {
 // The symlink source is r.LocalPath when r.Path is empty or ".", otherwise r.LocalPath/r.Path.
 //
 // Conflict policy for local (symlinked) resources:
-// 1. Existing real file or directory: refused with an explicit error to prevent
-//    accidental destruction of unmanaged or previously cloned data.
-// 2. Existing symlink: updated transactionally by backing up the existing symlink
-//    to .sage-backup, linking to the new local path, and retaining the backup
-//    until caller commits. Rollback restores the prior symlink.
-func syncLocalResource(agentsDir string, kind ResourceKind, r Resource) ([]installTxn, error) {
+//  1. Existing real file or directory: refused with an explicit error to prevent
+//     accidental destruction of unmanaged or previously cloned data.
+//  2. Existing symlink: updated transactionally by backing up the existing symlink
+//     to .sage-backup, linking to the new local path, and retaining the backup
+//     until caller commits. Rollback restores the prior symlink.
+func syncLocalResource(agentsDir string, kind ResourceKind, r Resource, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
 	src := r.LocalPath
 	if r.Path != "" && r.Path != "." {
 		src = filepath.Join(r.LocalPath, filepath.FromSlash(r.Path))
 	}
-	if _, err := os.Stat(src); err != nil {
+	info, err := os.Stat(src)
+	if err != nil {
 		return nil, fmt.Errorf("local source %q: %w", src, err)
 	}
+
+	var sourceHadManifest bool
+	var skillRepair skillManifestRepair
+	if kind == KindSkill && info.IsDir() {
+		had, err := hasSkillManifest(src)
+		if err != nil {
+			return nil, err
+		}
+		sourceHadManifest = had
+		if sourceHadManifest {
+			rep, err := inspectSkillManifestRepair(src)
+			if err != nil {
+				return nil, err
+			}
+			skillRepair = rep
+			tr := firstCollisionTracker(tracker)
+			if tr != nil {
+				if err := tr.check(skillRepair); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	needsMirror := (kind == KindSkill && info.IsDir() && sourceHadManifest && skillRepair.Applied)
+
 	var txns []installTxn
 	var firstErr error
-	for _, root := range resourceInstallRoots(agentsDir, kind) {
-		dst, err := containedResourceDestination(root, kind, r.Name)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		if err := recoverAbandoned(dst); err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("recovering abandoned paths for %s: %w", dst, err)
-			}
-			continue
-		}
-		var hadDest bool
-		backup := dst + ".sage-backup"
-		if fi, err := os.Lstat(dst); err == nil {
-			if fi.Mode()&os.ModeSymlink == 0 {
-				if firstErr == nil {
-					firstErr = fmt.Errorf(
-						"%s already exists as a real file/directory.\n"+
-							"To replace it with a local link, remove it first:\n"+
-							"  sage remove %s   (or rm -rf %s)",
-						dst, filepath.Base(dst), dst,
-					)
-				}
-				continue
-			}
-			hadDest = true
-			if err := os.Rename(dst, backup); err != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("backing up %s: %w", dst, err)
-				}
-				continue
-			}
-		} else if !os.IsNotExist(err) {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("checking %s: %w", dst, err)
-			}
-			continue
-		}
 
-		if err := linkPath(src, dst); err != nil {
+	if needsMirror {
+		for _, root := range resourceInstallRoots(agentsDir, kind) {
+			dst, err := containedResourceDestination(root, kind, r.Name)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if err := recoverAbandoned(dst); err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("recovering abandoned paths for %s: %w", dst, err)
+				}
+				continue
+			}
+
+			var hadDest bool
+			backup := dst + ".sage-backup"
+			staging := dst + ".sage-stage"
+			_ = os.RemoveAll(staging)
+
+			if fi, err := os.Lstat(dst); err == nil {
+				if fi.Mode()&os.ModeSymlink == 0 {
+					if !fi.IsDir() {
+						if firstErr == nil {
+							firstErr = fmt.Errorf(
+								"%s already exists as a real file/directory.\n"+
+									"To replace it with a local link, remove it first:\n"+
+									"  sage remove %s   (or rm -rf %s)",
+								dst, filepath.Base(dst), dst,
+							)
+						}
+						continue
+					}
+					managed, merr := isLocalMirroredSkillInstallManagedBySage(dst)
+					if merr != nil {
+						if firstErr == nil {
+							firstErr = merr
+						}
+						continue
+					}
+					if !managed {
+						if firstErr == nil {
+							firstErr = fmt.Errorf(
+								"%s already exists as a real file/directory.\n"+
+									"To replace it with a local link, remove it first:\n"+
+									"  sage remove %s   (or rm -rf %s)",
+								dst, filepath.Base(dst), dst,
+							)
+						}
+						continue
+					}
+				}
+				hadDest = true
+			} else if !os.IsNotExist(err) {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("checking %s: %w", dst, err)
+				}
+				continue
+			}
+
+			if err := os.MkdirAll(filepath.Dir(dst), dirMode); err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("creating dir for %s: %w", dst, err)
+				}
+				continue
+			}
+
+			if err := copyDir(src, staging); err != nil {
+				_ = os.RemoveAll(staging)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("staging %s: %w", dst, err)
+				}
+				continue
+			}
+
+			if _, err := repairCopiedSkillManifest(staging, true); err != nil {
+				_ = os.RemoveAll(staging)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("repairing staged skill %s: %w", dst, err)
+				}
+				continue
+			}
+
+			if err := writeLocalMirroredSkillInstallMarker(staging, src); err != nil {
+				_ = os.RemoveAll(staging)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("writing mirror marker for %s: %w", dst, err)
+				}
+				continue
+			}
+
+			txn := installTxn{
+				dest:    dst,
+				stage:   staging,
+				backup:  backup,
+				hadDest: hadDest,
+			}
+
 			if hadDest {
-				_ = os.Rename(backup, dst)
+				if err := os.Rename(dst, backup); err != nil {
+					_ = os.RemoveAll(staging)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("backing up %s to %s: %w", dst, backup, err)
+					}
+					continue
+				}
 			}
-			if firstErr == nil {
-				firstErr = err
+
+			if testSwapHook != nil {
+				if err := testSwapHook(staging, dst); err != nil {
+					if hadDest {
+						_ = os.Rename(backup, dst)
+					}
+					_ = os.RemoveAll(staging)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("activating staged resource at %s: %w", dst, err)
+					}
+					continue
+				}
 			}
-			continue
+
+			if err := os.Rename(staging, dst); err != nil {
+				if hadDest {
+					_ = os.Rename(backup, dst)
+				}
+				_ = os.RemoveAll(staging)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("activating staged resource at %s: %w", dst, err)
+				}
+				continue
+			}
+
+			txn.swapped = true
+			txns = append(txns, txn)
 		}
-		txns = append(txns, installTxn{
-			dest:    dst,
-			backup:  backup,
-			hadDest: hadDest,
-			swapped: true,
-		})
+	} else {
+		for _, root := range resourceInstallRoots(agentsDir, kind) {
+			dst, err := containedResourceDestination(root, kind, r.Name)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if err := recoverAbandoned(dst); err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("recovering abandoned paths for %s: %w", dst, err)
+				}
+				continue
+			}
+
+			var hadDest bool
+			var replacedManagedMirror bool
+			backup := dst + ".sage-backup"
+			if fi, err := os.Lstat(dst); err == nil {
+				if fi.Mode()&os.ModeSymlink == 0 {
+					if kind == KindSkill && fi.IsDir() {
+						managed, merr := hasLocalMirroredSkillInstallMarker(dst, src)
+						if merr != nil {
+							if firstErr == nil {
+								firstErr = merr
+							}
+							continue
+						}
+						if !managed {
+							managedAny, _ := isLocalMirroredSkillInstallManagedBySage(dst)
+							if managedAny {
+								managed = true
+							}
+						}
+						if managed {
+							replacedManagedMirror = true
+						}
+					}
+					if !replacedManagedMirror {
+						if firstErr == nil {
+							firstErr = fmt.Errorf(
+								"%s already exists as a real file/directory.\n"+
+									"To replace it with a local link, remove it first:\n"+
+									"  sage remove %s   (or rm -rf %s)",
+								dst, filepath.Base(dst), dst,
+							)
+						}
+						continue
+					}
+				}
+				hadDest = true
+			} else if !os.IsNotExist(err) {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("checking %s: %w", dst, err)
+				}
+				continue
+			}
+
+			if replacedManagedMirror {
+				parentDir := filepath.Dir(dst)
+				if err := os.MkdirAll(parentDir, dirMode); err != nil {
+					if firstErr == nil {
+						firstErr = fmt.Errorf("creating parent dir for %s: %w", dst, err)
+					}
+					continue
+				}
+
+				stageLink := filepath.Join(parentDir, fmt.Sprintf(".%s.link-%d", filepath.Base(dst), time.Now().UnixNano()))
+				if err := symlinkFn(src, stageLink); err != nil {
+					if firstErr == nil {
+						firstErr = fmt.Errorf("creating staged symlink %s → %s: %w", stageLink, src, err)
+					}
+					continue
+				}
+
+				if err := os.Rename(dst, backup); err != nil {
+					_ = os.Remove(stageLink)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("backing up %s to %s: %w", dst, backup, err)
+					}
+					continue
+				}
+
+				if err := os.Rename(stageLink, dst); err != nil {
+					_ = os.Rename(backup, dst)
+					_ = os.Remove(stageLink)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("activating symlink at %s: %w", dst, err)
+					}
+					continue
+				}
+
+				txns = append(txns, installTxn{
+					dest:    dst,
+					backup:  backup,
+					hadDest: true,
+					swapped: true,
+				})
+			} else {
+				if hadDest {
+					if err := os.Rename(dst, backup); err != nil {
+						if firstErr == nil {
+							firstErr = fmt.Errorf("backing up %s to %s: %w", dst, backup, err)
+						}
+						continue
+					}
+				}
+
+				if err := linkPath(src, dst); err != nil {
+					if hadDest {
+						_ = os.Rename(backup, dst)
+					}
+					if firstErr == nil {
+						firstErr = err
+					}
+					continue
+				}
+				txns = append(txns, installTxn{
+					dest:    dst,
+					backup:  backup,
+					hadDest: hadDest,
+					swapped: true,
+				})
+			}
+		}
 	}
+
+	if len(txns) == 0 && firstErr != nil {
+		if tr := firstCollisionTracker(tracker); tr != nil {
+			tr.forget(skillRepair)
+		}
+		return nil, firstErr
+	}
+
+	if skillRepair.Applied && len(txns) > 0 {
+		fmt.Printf("repaired skill manifest name %q -> %q\n", skillRepair.OriginalName, skillRepair.SanitizedName)
+	}
+
 	return txns, firstErr
+}
+
+// managedDestinations resolves the install destinations for a tracked resource
+// and splits the ones that exist into paths Sage manages (a symlink created by
+// a local install, or any destination of a repo-sourced resource) and paths it
+// must not delete. A real file or directory at a local resource's destination is
+// unmanaged: the install path deliberately refuses to overwrite it, so removal
+// must leave it alone. Absent destinations are returned in neither slice.
+func managedDestinations(agentsDir string, kind ResourceKind, r Resource) (managed, skipped []string, err error) {
+	for _, root := range resourceInstallRoots(agentsDir, kind) {
+		dest, derr := containedResourceDestination(root, kind, r.Name)
+		if derr != nil {
+			return nil, nil, derr
+		}
+		// A memory may be stored either as <name> or as <name>.md, so each
+		// variant is classified on its own.
+		candidates := []string{dest}
+		if kind == KindMemory {
+			candidates = append(candidates, dest+".md")
+		}
+		for _, candidate := range candidates {
+			fi, lerr := os.Lstat(candidate)
+			if lerr != nil {
+				if os.IsNotExist(lerr) {
+					continue
+				}
+				return nil, nil, fmt.Errorf("checking %s: %w", candidate, lerr)
+			}
+			if r.LocalPath != "" && fi.Mode()&os.ModeSymlink == 0 {
+				if kind == KindSkill && fi.IsDir() {
+					managedBySage, err := isLocalMirroredSkillInstallManagedBySage(candidate)
+					if err == nil && managedBySage {
+						managed = append(managed, candidate)
+						continue
+					}
+				}
+				skipped = append(skipped, candidate)
+				continue
+			}
+			managed = append(managed, candidate)
+		}
+	}
+	return managed, skipped, nil
 }
 
 // localResourceKind returns the ResourceKind if dir contains a recognised
@@ -914,13 +1615,14 @@ func copyDir(src, dst string) error {
 		target := filepath.Join(dst, rel)
 
 		if d.IsDir() {
-			return os.MkdirAll(target, 0755)
+			return os.MkdirAll(target, dirMode)
 		}
 
-		// Skip non-regular files (symlinks, device files, etc.) to avoid
-		// "Access is denied" on Windows when a symlink points to a directory.
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("unsupported symlink in remote resource: %s", path)
+		}
 		if !d.Type().IsRegular() {
-			return nil
+			return fmt.Errorf("unsupported special file (%s): %s", specialFileType(d.Type()), path)
 		}
 
 		return copyFile(path, target)
@@ -935,12 +1637,28 @@ func copyFile(src, dst string) error {
 		}
 	}
 
+	srcInfo, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if srcInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("unsupported symlink in remote resource: %s", src)
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return fmt.Errorf("unsupported special file (%s): %s", specialFileType(srcInfo.Mode()), src)
+	}
+
+	mode := srcInfo.Mode().Perm()
+	if mode == 0 {
+		mode = fileMode
+	}
+
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), dirMode); err != nil {
 		return err
 	}
 
@@ -956,12 +1674,25 @@ func copyFile(src, dst string) error {
 		}
 	}
 
-	out, err := openOutputFile(dst)
+	out, err := openOutputFile(dst, mode)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
+	defer func() {
+		if out != nil {
+			_ = out.Close()
+		}
+	}()
 
-	_, err = io.Copy(out, in)
-	return err
+	if _, err := io.Copy(out, in); err != nil {
+		return err
+	}
+
+	if err := out.Close(); err != nil {
+		out = nil
+		return err
+	}
+	out = nil
+
+	return os.Chmod(dst, mode)
 }

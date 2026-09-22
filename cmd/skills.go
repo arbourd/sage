@@ -13,9 +13,9 @@ import (
 )
 
 var skillsCmd = &cobra.Command{
-	Use:   "skills",
+	Use:     "skills",
 	Aliases: []string{"skill"},
-	Short: "Manage skills",
+	Short:   "Manage skills",
 }
 
 // --- add ---
@@ -54,7 +54,7 @@ Accepted formats for remote <repo>:
   npx install command (paste directly from a skill's README):
     sage skills add npx skills@latest add owner/repo/skill-name
     sage skills add npx skills@latest add spf13/go-skills/cobra-viper`,
-	Args:  cobra.MinimumNArgs(1),
+	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if addName != "" {
 			if _, err := validateResourceName(addName); err != nil {
@@ -67,13 +67,16 @@ Accepted formats for remote <repo>:
 		}
 
 		repo, ref, skillPath := parseRepoArg(arg, addRef, addPath)
+		if hasCredentials(repo) {
+			return fmt.Errorf("source URL must not contain credentials: %s", redactURL(repo))
+		}
 
 		// Auto-detect skill path if not provided.
 		if skillPath == "" {
-			fmt.Printf("Cloning %s to detect skills ...\n", repo)
+			fmt.Printf("Cloning %s to detect skills ...\n", redactURL(repo))
 			tmpDir, err := cloneRepo(repo, ref)
 			if err != nil {
-				return err
+				return redactError(err)
 			}
 			defer os.RemoveAll(tmpDir)
 
@@ -100,13 +103,11 @@ Accepted formats for remote <repo>:
 					return err
 				}
 
+				var batch []batchItem
 				for _, p := range paths {
 					name := filepath.Base(p)
 					if p == "." {
 						name = repoName(repo)
-					}
-					if _, err := validateResourceName(name); err != nil {
-						return err
 					}
 					s := Resource{
 						Name: name,
@@ -114,11 +115,20 @@ Accepted formats for remote <repo>:
 						Path: p,
 						Ref:  ref,
 					}
+					batch = append(batch, batchItem{Kind: KindSkill, Resource: s})
+				}
+				if err := validateBatch(cfg, batch); err != nil {
+					return err
+				}
+				tracker := newSkillManifestCollisionTracker()
+				for _, b := range batch {
+					s := b.Resource
+					name := s.Name
 					if err := cfg.AddSkill(s); err != nil {
 						return err
 					}
 					fmt.Printf("  Syncing %q ...\n", name)
-					txns, err := syncSkillFromDir(agentsDir, tmpDir, s)
+					txns, err := syncSkillFromDir(agentsDir, tmpDir, s, tracker)
 					if err != nil {
 						return fmt.Errorf("sync failed for %q: %w", name, err)
 					}
@@ -163,10 +173,11 @@ Accepted formats for remote <repo>:
 		if err := cfg.AddSkill(s); err != nil {
 			return err
 		}
-		fmt.Printf("Syncing skill %q from %s (path: %s) ...\n", name, repo, skillPath)
-		txns, err := syncSkill(agentsDir, s)
+		tracker := newSkillManifestCollisionTracker()
+		fmt.Printf("Syncing skill %q from %s (path: %s) ...\n", name, redactURL(repo), skillPath)
+		txns, err := syncSkill(agentsDir, s, tracker)
 		if err != nil {
-			return fmt.Errorf("sync failed: %w", err)
+			return fmt.Errorf("sync failed: %w", redactError(err))
 		}
 		if err := cfg.Save(agentsDir); err != nil {
 			_ = rollbackAll(txns)
@@ -204,7 +215,7 @@ var skillsListCmd = &cobra.Command{
 		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(w, "NAME\tSOURCE\tPATH\tREF")
 		for _, s := range cfg.Skills {
-			source := s.Repo
+			source := redactURL(s.Repo)
 			ref := s.Ref
 			if s.LocalPath != "" {
 				source = s.LocalPath
@@ -231,22 +242,22 @@ var skillsRemoveCmd = &cobra.Command{
 			return err
 		}
 
+		tracked, _ := findConfigResource(cfg, KindSkill, name)
 		storedName, ok := cfg.RemoveSkill(name)
 		if !ok {
 			return fmt.Errorf("skill %q not found in manifest", name)
 		}
 
 		if _, err := validateResourceName(storedName); err == nil {
+			tracked.Name = storedName
 			// Resolve every destination before deleting any, so a containment
 			// failure on a later root cannot leave earlier roots removed.
-			roots := resourceInstallRoots(agentsDir, KindSkill)
-			dests := make([]string, 0, len(roots))
-			for _, root := range roots {
-				skillDir, err := containedResourceDestination(root, KindSkill, storedName)
-				if err != nil {
-					return err
-				}
-				dests = append(dests, skillDir)
+			dests, skipped, err := managedDestinations(agentsDir, KindSkill, tracked)
+			if err != nil {
+				return err
+			}
+			for _, skillDir := range skipped {
+				fmt.Printf("warning: leaving %s in place (not managed by Sage)\n", skillDir)
 			}
 			for _, skillDir := range dests {
 				if err := os.RemoveAll(skillDir); err != nil {

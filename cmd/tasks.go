@@ -53,11 +53,14 @@ Accepted formats for <repo>:
 			}
 		}
 		repo, ref, taskPath := parseRepoArg(strings.Join(args, " "), taskAddRef, taskAddPath)
+		if hasCredentials(repo) {
+			return fmt.Errorf("source URL must not contain credentials: %s", redactURL(repo))
+		}
 		if taskPath == "" {
-			fmt.Printf("Cloning %s to detect tasks ...\n", repo)
+			fmt.Printf("Cloning %s to detect tasks ...\n", redactURL(repo))
 			tmpDir, err := cloneRepo(repo, ref)
 			if err != nil {
-				return err
+				return redactError(err)
 			}
 			defer os.RemoveAll(tmpDir)
 
@@ -84,13 +87,11 @@ Accepted formats for <repo>:
 					return err
 				}
 
+				var batch []batchItem
 				for _, p := range paths {
 					name := filepath.Base(p)
 					if p == "." {
 						name = repoName(repo)
-					}
-					if _, err := validateResourceName(name); err != nil {
-						return err
 					}
 					r := Resource{
 						Name: name,
@@ -98,6 +99,15 @@ Accepted formats for <repo>:
 						Path: p,
 						Ref:  ref,
 					}
+					batch = append(batch, batchItem{Kind: KindTask, Resource: r})
+				}
+				if err := validateBatch(cfg, batch); err != nil {
+					return err
+				}
+
+				for _, b := range batch {
+					r := b.Resource
+					name := r.Name
 					if err := cfg.AddTask(r); err != nil {
 						return err
 					}
@@ -146,10 +156,10 @@ Accepted formats for <repo>:
 		if err := cfg.AddTask(r); err != nil {
 			return err
 		}
-		fmt.Printf("Syncing task %q from %s (path: %s) ...\n", name, repo, taskPath)
+		fmt.Printf("Syncing task %q from %s (path: %s) ...\n", name, redactURL(repo), taskPath)
 		txns, err := syncResource(agentsDir, KindTask, r)
 		if err != nil {
-			return fmt.Errorf("sync failed: %w", err)
+			return fmt.Errorf("sync failed: %w", redactError(err))
 		}
 		if err := cfg.Save(agentsDir); err != nil {
 			_ = rollbackAll(txns)
@@ -191,7 +201,7 @@ var tasksListCmd = &cobra.Command{
 			if ref == "" {
 				ref = "(default)"
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Name, r.Repo, r.Path, ref)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Name, redactURL(r.Repo), r.Path, ref)
 		}
 		return w.Flush()
 	},
@@ -210,18 +220,25 @@ var tasksRemoveCmd = &cobra.Command{
 			return err
 		}
 
+		tracked, _ := findConfigResource(cfg, KindTask, name)
 		storedName, ok := cfg.RemoveTask(name)
 		if !ok {
 			return fmt.Errorf("task %q not found in manifest", name)
 		}
 
 		if _, err := validateResourceName(storedName); err == nil {
-			taskDir, err := containedResourceDestination(agentsDir, KindTask, storedName)
+			tracked.Name = storedName
+			dests, skipped, err := managedDestinations(agentsDir, KindTask, tracked)
 			if err != nil {
 				return err
 			}
-			if err := os.RemoveAll(taskDir); err != nil {
-				return fmt.Errorf("removing %s: %w", taskDir, err)
+			for _, skippedPath := range skipped {
+				fmt.Printf("warning: leaving %s in place (not managed by Sage)\n", skippedPath)
+			}
+			for _, dest := range dests {
+				if err := os.RemoveAll(dest); err != nil {
+					return fmt.Errorf("removing %s: %w", dest, err)
+				}
 			}
 		}
 

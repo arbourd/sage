@@ -21,16 +21,25 @@ var syncCmd = &cobra.Command{
 			fmt.Println("No resources in manifest. Use 'sage add' to add one.")
 			return nil
 		}
+		tracker := newSkillManifestCollisionTracker()
 
 		type entry struct {
 			kind ResourceKind
 			res  Resource
 		}
 		var all []entry
-		for _, r := range cfg.Skills   { all = append(all, entry{KindSkill, r}) }
-		for _, r := range cfg.Agents   { all = append(all, entry{KindAgent, r}) }
-		for _, r := range cfg.Tasks    { all = append(all, entry{KindTask, r}) }
-		for _, r := range cfg.Memories { all = append(all, entry{KindMemory, r}) }
+		for _, r := range cfg.Skills {
+			all = append(all, entry{KindSkill, r})
+		}
+		for _, r := range cfg.Agents {
+			all = append(all, entry{KindAgent, r})
+		}
+		for _, r := range cfg.Tasks {
+			all = append(all, entry{KindTask, r})
+		}
+		for _, r := range cfg.Memories {
+			all = append(all, entry{KindMemory, r})
+		}
 
 		// Separate local (symlinked) resources from remote (git) resources.
 		type localKey string
@@ -61,8 +70,10 @@ var syncCmd = &cobra.Command{
 			// Re-create symlinks for all known resources under this source.
 			for _, e := range entries {
 				fmt.Printf("  Linking %s %q ...\n", e.kind, e.res.Name)
-				txns, err := syncLocalResource(agentsDir, e.kind, e.res)
+				txns, err := syncLocalResource(agentsDir, e.kind, e.res, tracker)
 				if err != nil {
+					// Install roots are independent: keep whatever linked successfully.
+					_ = commitAll(txns)
 					fmt.Printf("    ✗ %s\n", err)
 					failed++
 				} else {
@@ -106,12 +117,33 @@ var syncCmd = &cobra.Command{
 				path string
 			}
 			var newItems []newItem
-			for _, p := range kinds[KindSkill]   { if !tracked[p] { newItems = append(newItems, newItem{KindSkill, p}) } }
-			for _, p := range kinds[KindAgent]   { if !tracked[p] { newItems = append(newItems, newItem{KindAgent, p}) } }
-			for _, p := range kinds[KindTask]    { if !tracked[p] { newItems = append(newItems, newItem{KindTask, p}) } }
-			for _, p := range kinds[KindMemory]  { if !tracked[p] { newItems = append(newItems, newItem{KindMemory, p}) } }
-			for _, p := range kinds[KindCommand] { if !tracked[p] { newItems = append(newItems, newItem{KindCommand, p}) } }
+			for _, p := range kinds[KindSkill] {
+				if !tracked[p] {
+					newItems = append(newItems, newItem{KindSkill, p})
+				}
+			}
+			for _, p := range kinds[KindAgent] {
+				if !tracked[p] {
+					newItems = append(newItems, newItem{KindAgent, p})
+				}
+			}
+			for _, p := range kinds[KindTask] {
+				if !tracked[p] {
+					newItems = append(newItems, newItem{KindTask, p})
+				}
+			}
+			for _, p := range kinds[KindMemory] {
+				if !tracked[p] {
+					newItems = append(newItems, newItem{KindMemory, p})
+				}
+			}
+			for _, p := range kinds[KindCommand] {
+				if !tracked[p] {
+					newItems = append(newItems, newItem{KindCommand, p})
+				}
+			}
 
+			var newBatch []batchItem
 			for _, it := range newItems {
 				name := resourceName(it.kind, it.path, localDir)
 				if _, err := validateResourceName(name); err != nil {
@@ -119,20 +151,63 @@ var syncCmd = &cobra.Command{
 					continue
 				}
 				r := Resource{Name: name, LocalPath: localDir, Path: it.path}
-				if err := addToConfig(cfg, it.kind, r); err != nil {
+				newBatch = append(newBatch, batchItem{Kind: it.kind, Resource: r})
+			}
+
+			// Reject colliding entries up front (both sides of a within-batch
+			// collision) while still syncing the source's unrelated new resources.
+			accepted, rejectedErrs := partitionBatch(cfg, newBatch)
+			for _, rerr := range rejectedErrs {
+				fmt.Printf("  ✗ %s\n", rerr)
+				failed++
+			}
+			for _, b := range accepted {
+				r := b.Resource
+				name := r.Name
+				previous, hadPrevious := findConfigResource(cfg, b.Kind, name)
+				if err := addToConfig(cfg, b.Kind, r); err != nil {
 					fmt.Printf("  ✗ %s\n", err)
 					failed++
 					continue
 				}
-				fmt.Printf("  New %s %q found, linking ...\n", it.kind, name)
-				txns, err := syncLocalResource(agentsDir, it.kind, r)
+				// undoInstall restores the config half of the transaction.
+				undoInstall := func() {
+					if hadPrevious {
+						_ = addToConfig(cfg, b.Kind, previous)
+						return
+					}
+					removeFromConfig(cfg, b.Kind, name)
+				}
+				fmt.Printf("  New %s %q found, linking ...\n", b.Kind, name)
+				txns, err := syncLocalResource(agentsDir, b.Kind, r, tracker)
 				if err != nil {
 					fmt.Printf("    ✗ %s\n", err)
 					failed++
+					if len(txns) == 0 {
+						// Nothing installed on any root; do not persist an entry.
+						undoInstall()
+						continue
+					}
+					// Install roots are independent: keep whatever installed and
+					// record it, so a partial install is tracked, not orphaned.
+					// Save first: a failed save must not leave a committed link.
+					if serr := cfg.Save(agentsDir); serr != nil {
+						_ = rollbackAll(txns)
+						undoInstall()
+						fmt.Printf("    ✗ saving manifest: %s\n", serr)
+						failed++
+						continue
+					}
+					if cerr := commitAll(txns); cerr != nil {
+						fmt.Printf("    ✗ commit failed: %s\n", cerr)
+						failed++
+					}
 					continue
 				}
 				if err := cfg.Save(agentsDir); err != nil {
+					// Nothing was persisted, so undo the filesystem half too.
 					_ = rollbackAll(txns)
+					undoInstall()
 					fmt.Printf("    ✗ saving manifest: %s\n", err)
 					failed++
 					continue
@@ -163,10 +238,10 @@ var syncCmd = &cobra.Command{
 			entries := groups[k]
 			if len(entries) == 1 {
 				e := entries[0]
-				fmt.Printf("Syncing %s %q from %s ...\n", e.kind, e.res.Name, e.res.Repo)
-				txns, err := syncResource(agentsDir, e.kind, e.res)
+				fmt.Printf("Syncing %s %q from %s ...\n", e.kind, e.res.Name, redactURL(e.res.Repo))
+				txns, err := syncResource(agentsDir, e.kind, e.res, tracker)
 				if err != nil {
-					fmt.Printf("  ✗ %s\n", err)
+					fmt.Printf("  ✗ %s\n", redactError(err))
 					failed++
 				} else {
 					if err := commitAll(txns); err != nil {
@@ -179,19 +254,19 @@ var syncCmd = &cobra.Command{
 				continue
 			}
 
-			fmt.Printf("Cloning %s (for %d resources) ...\n", k.repo, len(entries))
+			fmt.Printf("Cloning %s (for %d resources) ...\n", redactURL(k.repo), len(entries))
 			tmpDir, err := cloneRepo(k.repo, k.ref)
 			if err != nil {
-				fmt.Printf("  ✗ clone failed: %s\n", err)
+				fmt.Printf("  ✗ clone failed: %s\n", redactError(err))
 				failed += len(entries)
 				continue
 			}
 
 			for _, e := range entries {
 				fmt.Printf("  Syncing %s %q ...\n", e.kind, e.res.Name)
-				txns, err := syncResourceFromDir(agentsDir, e.kind, tmpDir, e.res)
+				txns, err := syncResourceFromDir(agentsDir, e.kind, tmpDir, e.res, tracker)
 				if err != nil {
-					fmt.Printf("    ✗ %s\n", err)
+					fmt.Printf("    ✗ %s\n", redactError(err))
 					failed++
 				} else {
 					if err := commitAll(txns); err != nil {
@@ -209,7 +284,6 @@ var syncCmd = &cobra.Command{
 			fmt.Printf("✗ mirroring existing skills to Gemini: %s\n", err)
 			failed++
 		}
-
 
 		if failed > 0 {
 			return fmt.Errorf("%d resource(s) failed to sync", failed)

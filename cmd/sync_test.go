@@ -17,7 +17,7 @@ func TestSyncMirrorsExistingAgentsSkillsToGemini(t *testing.T) {
 	t.Cleanup(func() { agentsDir = previousAgentsDir })
 
 	source := t.TempDir()
-	mkFile(t, source, "tracked/SKILL.md", "tracked skill")
+	mkFile(t, source, "tracked/SKILL.md", "---\nname: tracked\n---\ntracked skill")
 	if err := os.MkdirAll(agentsDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestSyncMirrorFailsOnAncestorSymlink(t *testing.T) {
 	t.Cleanup(func() { agentsDir = previousAgentsDir })
 
 	source := t.TempDir()
-	mkFile(t, source, "tracked/SKILL.md", "tracked skill")
+	mkFile(t, source, "tracked/SKILL.md", "---\nname: tracked\n---\ntracked skill")
 	if err := os.MkdirAll(agentsDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestSyncSkipsUnportableSkillWithWarningAndMirrorsValidSkills(t *testing.T) 
 	t.Cleanup(func() { agentsDir = previousAgentsDir })
 
 	source := t.TempDir()
-	mkFile(t, source, "tracked/SKILL.md", "tracked skill")
+	mkFile(t, source, "tracked/SKILL.md", "---\nname: tracked\n---\ntracked skill")
 	if err := os.MkdirAll(agentsDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestSyncSkipsUnportableLocalSourceWithWarning(t *testing.T) {
 	t.Cleanup(func() { agentsDir = previousAgentsDir })
 
 	source := t.TempDir()
-	mkFile(t, source, "tracked/SKILL.md", "tracked skill")
+	mkFile(t, source, "tracked/SKILL.md", "---\nname: tracked\n---\ntracked skill")
 	if err := os.MkdirAll(agentsDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -143,9 +143,9 @@ func TestSyncSkipsUnportableLocalSourceWithWarning(t *testing.T) {
 	}
 
 	// New valid skill in the local source directory
-	mkFile(t, source, "new-valid/SKILL.md", "new valid skill")
+	mkFile(t, source, "new-valid/SKILL.md", "---\nname: new-valid\n---\nnew valid skill")
 	// Unportable directory in the local source directory (leading space)
-	mkFile(t, source, " legacy/SKILL.md", "unportable local skill")
+	mkFile(t, source, " legacy/SKILL.md", "---\nname: legacy\n---\nunportable local skill")
 
 	if err := syncCmd.RunE(syncCmd, nil); err != nil {
 		t.Fatalf("sync failed due to unportable local skill: %v", err)
@@ -179,5 +179,59 @@ func TestSyncSkipsUnportableLocalSourceWithWarning(t *testing.T) {
 	}
 	if !foundValid {
 		t.Errorf("expected new-valid to be recorded in manifest")
+	}
+}
+
+// TestSyncLocalRescanKeepsAndTracksPartialInstall covers the install roots'
+// documented independence: when one root conflicts but another links
+// successfully, the successful install is kept, finalized, and recorded in the
+// manifest rather than being rolled back or orphaned.
+func TestSyncLocalRescanKeepsAndTracksPartialInstall(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	previousAgentsDir := agentsDir
+	agentsDir = filepath.Join(home, ".agents")
+	t.Cleanup(func() { agentsDir = previousAgentsDir })
+
+	source := t.TempDir()
+	mkFile(t, source, "tracked/SKILL.md", "---\nname: tracked\n---\ntracked skill")
+	if err := os.MkdirAll(agentsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&Config{Skills: []Resource{{Name: "tracked", LocalPath: source, Path: "tracked"}}}).Save(agentsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// The first install root (~/.agents) is occupied by a real directory, so the
+	// mirror root (~/.gemini) still installs.
+	mkFile(t, source, "partial/SKILL.md", "---\nname: partial\n---\npartial skill")
+	if err := os.MkdirAll(filepath.Join(agentsDir, "skills", "partial"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = syncCmd.RunE(syncCmd, nil)
+
+	mirror := filepath.Join(home, ".gemini", "skills", "partial")
+	if _, err := os.Lstat(mirror); err != nil {
+		t.Fatalf("expected the mirror root install to be kept: %v", err)
+	}
+	if _, err := os.Lstat(mirror + ".sage-backup"); !os.IsNotExist(err) {
+		t.Fatalf("mirror backup left behind after commit (err=%v)", err)
+	}
+
+	cfg, err := LoadConfig(agentsDir)
+	if err != nil {
+		t.Fatalf("loading config: %v", err)
+	}
+	found := false
+	for _, s := range cfg.Skills {
+		if s.Name == "partial" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("expected the partially installed resource to be tracked in the manifest")
 	}
 }
