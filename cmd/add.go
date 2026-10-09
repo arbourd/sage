@@ -51,12 +51,29 @@ points to a .md file, it is installed as a memory.`,
 		}
 		arg := strings.Join(args, " ")
 		if isLocalPath(arg) {
+			if addLatestTag {
+				return fmt.Errorf("--latest-tag requires a remote repository, not a local path")
+			}
 			return addLocalSource(arg)
 		}
 
-		repo, ref, resPath := parseRepoArg(arg, addRef, addPath)
+		repo, ref, resPath, err := parseRepoArg(arg, addRef, addPath)
+		if err != nil {
+			return err
+		}
 		if hasCredentials(repo) {
 			return fmt.Errorf("source URL must not contain credentials: %s", redactURL(repo))
+		}
+
+		if addLatestTag {
+			if ref != "" {
+				return fmt.Errorf("cannot combine --latest-tag with an explicit ref")
+			}
+			latest, err := resolveLatestTag(repo)
+			if err != nil {
+				return err
+			}
+			ref = latest
 		}
 
 		fmt.Printf("Cloning %s ...\n", redactURL(repo))
@@ -72,115 +89,68 @@ points to a .md file, it is installed as a memory.`,
 		}
 
 		if resPath != "" {
+			if addPreview {
+				plans, err := planSingleRepo(repo, resPath, tmpDir)
+				if err != nil {
+					return err
+				}
+				printAddPreview(cfg, plans, repo, ref)
+				return nil
+			}
 			return addSinglePath(cfg, repo, ref, resPath, tmpDir)
+		}
+
+		if addPreview {
+			_, plans, err := planAllRepo(repo, tmpDir)
+			if err != nil {
+				return err
+			}
+			printAddPreview(cfg, plans, repo, ref)
+			return nil
 		}
 
 		return addAllKinds(cfg, repo, ref, tmpDir)
 	},
 }
 
-// addSinglePath installs one resource from a known path within a cloned repo,
-// auto-detecting its kind from markers found at that path.
-func addSinglePath(cfg *Config, repo, ref, resPath, tmpDir string) error {
-	fullPath := filepath.Join(tmpDir, filepath.FromSlash(resPath))
-	info, err := os.Stat(fullPath)
-	if err != nil {
-		return fmt.Errorf("path %q not found in repo: %w", resPath, err)
-	}
+// addPreview is set by --preview to resolve and print an install plan without
+// mutating the filesystem or manifest.
+var addPreview bool
 
-	var kind ResourceKind
-	var name string
+// addLatestTag is set by --latest-tag to pin the newest remote tag instead of
+// the default branch.
+var addLatestTag bool
 
-	if !info.IsDir() {
-		if !strings.EqualFold(filepath.Ext(resPath), ".md") {
-			return fmt.Errorf("path %q is not a directory or .md file", resPath)
-		}
-		kind = KindMemory
-		base := filepath.Base(resPath)
-		name = strings.TrimSuffix(base, ".md")
-	} else {
-		entries, err := os.ReadDir(fullPath)
-		if err != nil {
-			return fmt.Errorf("reading directory %q: %w", resPath, err)
-		}
-		kind = KindSkill // default when no recognised marker is found
-		for _, e := range entries {
-			switch strings.ToLower(e.Name()) {
-			case "agent.md":
-				kind = KindAgent
-			case "task.md":
-				kind = KindTask
-			case "skill.md":
-				kind = KindSkill
-			}
-		}
-		if resPath == "." {
-			name = repoName(repo)
-		} else {
-			name = filepath.Base(resPath)
-		}
-	}
-
-	if addName != "" {
-		name = addName
-	}
-	if _, err := validateResourceName(name); err != nil {
-		return err
-	}
-
-	r := Resource{Name: name, Repo: repo, Path: resPath, Ref: ref}
-	if err := addToConfig(cfg, kind, r); err != nil {
-		return err
-	}
-	tracker := newSkillManifestCollisionTracker()
-	fmt.Printf("Syncing %s %q from %s (path: %s) ...\n", kind, name, redactURL(repo), resPath)
-	txns, err := syncResourceFromDir(agentsDir, kind, tmpDir, r, tracker)
-	if err != nil {
-		return fmt.Errorf("sync failed: %w", err)
-	}
-	if err := cfg.Save(agentsDir); err != nil {
-		_ = rollbackAll(txns)
-		return err
-	}
-	if err := commitAll(txns); err != nil {
-		return err
-	}
-	fmt.Printf("  ✓ %s\n", name)
-	return nil
+// kindPathItem is a detected resource: its kind and repo- or local-relative path.
+type kindPathItem struct {
+	kind ResourceKind
+	path string
 }
 
-// addAllKinds detects and installs every resource of every kind found in tmpDir.
-func addAllKinds(cfg *Config, repo, ref, tmpDir string) error {
-	kinds, err := detectKinds(tmpDir)
-	if err != nil {
-		return fmt.Errorf("detecting resources: %w", err)
-	}
-
-	type entry struct {
-		kind ResourceKind
-		path string
-	}
-	var items []entry
+// kindPathItems flattens a detectKinds result into the canonical kind order
+// used for install summaries and batch validation.
+func kindPathItems(kinds map[ResourceKind][]string) []kindPathItem {
+	var items []kindPathItem
 	for _, p := range kinds[KindSkill] {
-		items = append(items, entry{KindSkill, p})
+		items = append(items, kindPathItem{KindSkill, p})
 	}
 	for _, p := range kinds[KindAgent] {
-		items = append(items, entry{KindAgent, p})
+		items = append(items, kindPathItem{KindAgent, p})
 	}
 	for _, p := range kinds[KindTask] {
-		items = append(items, entry{KindTask, p})
+		items = append(items, kindPathItem{KindTask, p})
 	}
 	for _, p := range kinds[KindMemory] {
-		items = append(items, entry{KindMemory, p})
+		items = append(items, kindPathItem{KindMemory, p})
 	}
 	for _, p := range kinds[KindCommand] {
-		items = append(items, entry{KindCommand, p})
+		items = append(items, kindPathItem{KindCommand, p})
 	}
+	return items
+}
 
-	if len(items) == 0 {
-		return fmt.Errorf("no resources (skills, agents, tasks, memories, or commands) found in %s", redactURL(repo))
-	}
-
+// kindSummary renders the "N skill(s), M agent(s)" summary for detected kinds.
+func kindSummary(kinds map[ResourceKind][]string) string {
 	var summary []string
 	if n := len(kinds[KindSkill]); n > 0 {
 		summary = append(summary, fmt.Sprintf("%d skill(s)", n))
@@ -197,17 +167,202 @@ func addAllKinds(cfg *Config, repo, ref, tmpDir string) error {
 	if n := len(kinds[KindCommand]); n > 0 {
 		summary = append(summary, fmt.Sprintf("%d command(s)", n))
 	}
-	fmt.Printf("  Found %s\n", strings.Join(summary, ", "))
-	fmt.Println("  Installing all ...")
+	return strings.Join(summary, ", ")
+}
 
-	var batch []batchItem
+// resourcePlan is one resource an `add` invocation has resolved to install: its
+// kind, local name, source sub-path, and primary destination under agentsDir.
+// The install path and --preview both build plans through planItems so kind
+// detection, naming, and destination resolution cannot drift between them.
+type resourcePlan struct {
+	Kind      ResourceKind
+	Name      string
+	Path      string // repo-relative or local-relative sub-path
+	LocalPath string // local source directory; empty for remote resources
+	Dest      string // primary destination under agentsDir
+}
+
+// planItems names and locates each detected item. base is the repo URL or local
+// directory resourceName derives root-level names from; the --name override
+// applies only when exactly one item is detected, matching install behaviour.
+func planItems(base string, items []kindPathItem) ([]resourcePlan, error) {
+	plans := make([]resourcePlan, 0, len(items))
 	for _, it := range items {
-		name := resourceName(it.kind, it.path, repo)
+		name := resourceName(it.kind, it.path, base)
 		if len(items) == 1 && addName != "" {
 			name = addName
 		}
-		r := Resource{Name: name, Repo: repo, Path: it.path, Ref: ref}
-		batch = append(batch, batchItem{Kind: it.kind, Resource: r})
+		dest, err := containedResourceDestination(agentsDir, it.kind, name)
+		if err != nil {
+			return nil, err
+		}
+		plans = append(plans, resourcePlan{Kind: it.kind, Name: name, Path: it.path, Dest: dest})
+	}
+	return plans, nil
+}
+
+// detectRepoResource resolves the single resource at resPath inside a cloned
+// repo to a kind/path item, applying the same Lstat, symlink, and special-file
+// refusals the install path makes so preview and install reject identically.
+func detectRepoResource(resPath, tmpDir string) (kindPathItem, error) {
+	cleanRel, err := repoRelPath(resPath)
+	if err != nil {
+		return kindPathItem{}, err
+	}
+	fullPath, err := containedRepoPath(tmpDir, cleanRel)
+	if err != nil {
+		return kindPathItem{}, err
+	}
+	info, err := os.Lstat(fullPath)
+	if err != nil {
+		return kindPathItem{}, fmt.Errorf("path %q not found in repo: %w", resPath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return kindPathItem{}, fmt.Errorf("unsupported symlink in remote resource: %s", fullPath)
+	}
+	if !info.Mode().IsRegular() && !info.IsDir() {
+		return kindPathItem{}, fmt.Errorf("unsupported special file (%s): %s", specialFileType(info.Mode()), fullPath)
+	}
+
+	if !info.IsDir() {
+		if !strings.EqualFold(filepath.Ext(resPath), ".md") {
+			return kindPathItem{}, fmt.Errorf("path %q is not a directory or .md file", resPath)
+		}
+		return kindPathItem{KindMemory, resPath}, nil
+	}
+
+	entries, err := os.ReadDir(fullPath)
+	if err != nil {
+		return kindPathItem{}, fmt.Errorf("reading directory %q: %w", resPath, err)
+	}
+	kind := KindSkill // default when no recognised marker is found
+	for _, e := range entries {
+		switch strings.ToLower(e.Name()) {
+		case "agent.md":
+			kind = KindAgent
+		case "task.md":
+			kind = KindTask
+		case "skill.md":
+			kind = KindSkill
+		}
+	}
+	return kindPathItem{kind, resPath}, nil
+}
+
+// planSingleRepo resolves the resource at resPath within a cloned repo to an
+// install plan, without mutating anything.
+func planSingleRepo(repo, resPath, tmpDir string) ([]resourcePlan, error) {
+	item, err := detectRepoResource(resPath, tmpDir)
+	if err != nil {
+		return nil, err
+	}
+	return planItems(repo, []kindPathItem{item})
+}
+
+// planAllRepo detects every resource in a cloned repo and resolves each to an
+// install plan, in the canonical kind order. kinds is returned for summary
+// rendering.
+func planAllRepo(repo, tmpDir string) (map[ResourceKind][]string, []resourcePlan, error) {
+	kinds, err := detectKinds(tmpDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("detecting resources: %w", err)
+	}
+	items := kindPathItems(kinds)
+	if len(items) == 0 {
+		return kinds, nil, fmt.Errorf("no resources (skills, agents, tasks, memories, or commands) found in %s", redactURL(repo))
+	}
+	plans, err := planItems(repo, items)
+	if err != nil {
+		return nil, nil, err
+	}
+	return kinds, plans, nil
+}
+
+// localResourcePlan resolves a single local resource to an install plan.
+func localResourcePlan(kind ResourceKind, name, localPath, path string) (resourcePlan, error) {
+	dest, err := containedResourceDestination(agentsDir, kind, name)
+	if err != nil {
+		return resourcePlan{}, err
+	}
+	return resourcePlan{Kind: kind, Name: name, Path: path, LocalPath: localPath, Dest: dest}, nil
+}
+
+// printAddPreview renders the resolved plan and returns without touching disk.
+// A non-empty remoteRepo describes a remote source; an empty one means the
+// resources come from a local directory (symlinked). Resources already in the
+// manifest are annotated rather than treated as errors.
+func printAddPreview(cfg *Config, plans []resourcePlan, remoteRepo, ref string) {
+	for _, p := range plans {
+		var src string
+		if p.LocalPath != "" {
+			src = "symlink → " + localSourcePath(p.LocalPath, p.Path)
+		} else {
+			refDisplay := ref
+			if refDisplay == "" {
+				refDisplay = "default"
+			}
+			src = fmt.Sprintf("copy from %s (path: %s, ref: %s)", redactURL(remoteRepo), p.Path, refDisplay)
+		}
+		status := ""
+		if _, ok := findConfigResource(cfg, p.Kind, p.Name); ok {
+			status = " (already tracked)"
+		}
+		fmt.Printf("  %s %q → %s [%s]%s\n", p.Kind, p.Name, p.Dest, src, status)
+	}
+	fmt.Printf("%d resource(s) would be installed. Preview only - nothing changed.\n", len(plans))
+}
+
+// localSourcePath is the link target a local resource installs from, matching
+// syncLocalResource's source resolution.
+func localSourcePath(localPath, path string) string {
+	if path != "" && path != "." {
+		return filepath.Join(localPath, filepath.FromSlash(path))
+	}
+	return localPath
+}
+
+// addSinglePath installs one resource from a known path within a cloned repo,
+// auto-detecting its kind from markers found at that path.
+func addSinglePath(cfg *Config, repo, ref, resPath, tmpDir string) error {
+	plans, err := planSingleRepo(repo, resPath, tmpDir)
+	if err != nil {
+		return err
+	}
+	p := plans[0]
+	r := Resource{Name: p.Name, Repo: repo, Path: p.Path, Ref: ref}
+	if err := addToConfig(cfg, p.Kind, r); err != nil {
+		return err
+	}
+	tracker := newSkillManifestCollisionTracker()
+	fmt.Printf("Syncing %s %q from %s (path: %s) ...\n", p.Kind, p.Name, redactURL(repo), p.Path)
+	txns, err := syncResourceFromDir(agentsDir, p.Kind, tmpDir, r, tracker)
+	if err != nil {
+		return fmt.Errorf("sync failed: %w", err)
+	}
+	if err := cfg.Save(agentsDir); err != nil {
+		_ = rollbackAll(txns)
+		return err
+	}
+	if err := commitAll(txns); err != nil {
+		return err
+	}
+	fmt.Printf("  ✓ %s\n", p.Name)
+	return nil
+}
+
+// addAllKinds detects and installs every resource of every kind found in tmpDir.
+func addAllKinds(cfg *Config, repo, ref, tmpDir string) error {
+	kinds, plans, err := planAllRepo(repo, tmpDir)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("  Found %s\n", kindSummary(kinds))
+	fmt.Println("  Installing all ...")
+
+	var batch []batchItem
+	for _, p := range plans {
+		r := Resource{Name: p.Name, Repo: repo, Path: p.Path, Ref: ref}
+		batch = append(batch, batchItem{Kind: p.Kind, Resource: r})
 	}
 	if err := validateBatch(cfg, batch); err != nil {
 		return err
@@ -321,6 +476,8 @@ func init() {
 	addCmd.Flags().StringVar(&addPath, "path", "", "path to resource within the repo or local directory")
 	addCmd.Flags().StringVar(&addName, "name", "", "local resource name (default: derived from path)")
 	addCmd.Flags().StringVar(&addRef, "ref", "", "git branch, tag, or commit to track")
+	addCmd.Flags().BoolVar(&addLatestTag, "latest-tag", false, "track the newest remote tag (semver-aware)")
+	addCmd.Flags().BoolVar(&addPreview, "preview", false, "show what would be installed without changing anything")
 	rootCmd.AddCommand(addCmd)
 }
 
@@ -359,6 +516,14 @@ func addLocalSource(arg string) error {
 		}
 		if _, err := validateResourceName(name); err != nil {
 			return err
+		}
+		if addPreview {
+			plan, err := localResourcePlan(KindMemory, name, filepath.Dir(absDir), filepath.Base(absDir))
+			if err != nil {
+				return err
+			}
+			printAddPreview(cfg, []resourcePlan{plan}, "", "")
+			return nil
 		}
 		r := Resource{Name: name, LocalPath: filepath.Dir(absDir), Path: filepath.Base(absDir)}
 		if err := cfg.AddMemory(r); err != nil {
@@ -413,6 +578,14 @@ func addLocalSource(arg string) error {
 			if _, err := validateResourceName(name); err != nil {
 				return err
 			}
+			if addPreview {
+				plan, err := localResourcePlan(KindMemory, name, absDir, filepath.ToSlash(addPath))
+				if err != nil {
+					return err
+				}
+				printAddPreview(cfg, []resourcePlan{plan}, "", "")
+				return nil
+			}
 			r := Resource{Name: name, LocalPath: absDir, Path: filepath.ToSlash(addPath)}
 			if err := cfg.AddMemory(r); err != nil {
 				return err
@@ -457,6 +630,14 @@ func addLocalSource(arg string) error {
 		}
 		if _, err := validateResourceName(name); err != nil {
 			return err
+		}
+		if addPreview {
+			plan, err := localResourcePlan(kind, name, absDir, filepath.ToSlash(addPath))
+			if err != nil {
+				return err
+			}
+			printAddPreview(cfg, []resourcePlan{plan}, "", "")
+			return nil
 		}
 		r := Resource{Name: name, LocalPath: absDir, Path: filepath.ToSlash(addPath)}
 		if err := addToConfig(cfg, kind, r); err != nil {
@@ -503,6 +684,14 @@ func addLocalSource(arg string) error {
 			return err
 		}
 		// Use the parent as LocalPath so `sage sync` can re-scan siblings.
+		if addPreview {
+			plan, err := localResourcePlan(kind, name, filepath.Dir(absDir), filepath.Base(absDir))
+			if err != nil {
+				return err
+			}
+			printAddPreview(cfg, []resourcePlan{plan}, "", "")
+			return nil
+		}
 		r := Resource{Name: name, LocalPath: filepath.Dir(absDir), Path: filepath.Base(absDir)}
 		if err := addToConfig(cfg, kind, r); err != nil {
 			return err
@@ -545,58 +734,33 @@ func addLocalSource(arg string) error {
 		return fmt.Errorf("detecting resources: %w", err)
 	}
 
-	type item struct {
-		kind ResourceKind
-		path string
-	}
-	var items []item
-	for _, p := range kinds[KindSkill] {
-		items = append(items, item{KindSkill, p})
-	}
-	for _, p := range kinds[KindAgent] {
-		items = append(items, item{KindAgent, p})
-	}
-	for _, p := range kinds[KindTask] {
-		items = append(items, item{KindTask, p})
-	}
-	for _, p := range kinds[KindMemory] {
-		items = append(items, item{KindMemory, p})
-	}
-	for _, p := range kinds[KindCommand] {
-		items = append(items, item{KindCommand, p})
-	}
-
+	items := kindPathItems(kinds)
 	if len(items) == 0 {
 		return fmt.Errorf("no resources found in %s", absDir)
 	}
 
-	var summary []string
-	if n := len(kinds[KindSkill]); n > 0 {
-		summary = append(summary, fmt.Sprintf("%d skill(s)", n))
+	fmt.Printf("  Found %s\n", kindSummary(kinds))
+
+	plans, err := planItems(absDir, items)
+	if err != nil {
+		return err
 	}
-	if n := len(kinds[KindAgent]); n > 0 {
-		summary = append(summary, fmt.Sprintf("%d agent(s)", n))
+	for i := range plans {
+		plans[i].LocalPath = absDir
 	}
-	if n := len(kinds[KindTask]); n > 0 {
-		summary = append(summary, fmt.Sprintf("%d task(s)", n))
+	// Preview reports the plan and exits before any mutation-adjacent
+	// validation (validateBatch/collision checks) or install progress output.
+	if addPreview {
+		printAddPreview(cfg, plans, "", "")
+		return nil
 	}
-	if n := len(kinds[KindMemory]); n > 0 {
-		summary = append(summary, fmt.Sprintf("%d memory file(s)", n))
-	}
-	if n := len(kinds[KindCommand]); n > 0 {
-		summary = append(summary, fmt.Sprintf("%d command(s)", n))
-	}
-	fmt.Printf("  Found %s\n", strings.Join(summary, ", "))
+
 	fmt.Println("  Linking all ...")
 
 	var batch []batchItem
-	for _, it := range items {
-		name := resourceName(it.kind, it.path, absDir)
-		if len(items) == 1 && addName != "" {
-			name = addName
-		}
-		r := Resource{Name: name, LocalPath: absDir, Path: it.path}
-		batch = append(batch, batchItem{Kind: it.kind, Resource: r})
+	for _, p := range plans {
+		r := Resource{Name: p.Name, LocalPath: absDir, Path: p.Path}
+		batch = append(batch, batchItem{Kind: p.Kind, Resource: r})
 	}
 	if err := validateBatch(cfg, batch); err != nil {
 		return err

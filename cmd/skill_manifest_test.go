@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestSanitizeSkillManifestName(t *testing.T) {
@@ -1686,6 +1688,56 @@ func TestStagedRepairFailureSurvivesPreviousInstall(t *testing.T) {
 	if !bytes.Equal(v1Data, afterData) {
 		t.Fatalf("previous install corrupted! got %q, want %q", string(afterData), string(v1Data))
 	}
+}
+
+func TestParseSkillFrontmatter(t *testing.T) {
+	t.Run("mapping exposes arbitrary keys", func(t *testing.T) {
+		fm, err := parseSkillFrontmatter([]byte("---\nname: alpha\ndescription: d\nallowed-tools: Read\n---\nbody\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fm["name"].Value; got != "alpha" {
+			t.Errorf("name = %q, want alpha", got)
+		}
+		if got := fm["description"].Value; got != "d" {
+			t.Errorf("description = %q, want d", got)
+		}
+		if fm["allowed-tools"].Value != "Read" {
+			t.Errorf("allowed-tools = %q, want Read", fm["allowed-tools"].Value)
+		}
+	})
+
+	t.Run("list value keeps its kind", func(t *testing.T) {
+		fm, err := parseSkillFrontmatter([]byte("---\nname: alpha\nallowed-tools:\n  - Read\n  - Grep\n---\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fm["allowed-tools"].Kind == yaml.ScalarNode {
+			t.Error("allowed-tools decoded as a scalar, want a sequence")
+		}
+	})
+
+	t.Run("CRLF delimiters accepted", func(t *testing.T) {
+		fm, err := parseSkillFrontmatter([]byte("---\r\nname: alpha\r\n---\r\nbody\r\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fm["name"].Value != "alpha" {
+			t.Errorf("name = %q, want alpha", fm["name"].Value)
+		}
+	})
+
+	t.Run("missing delimiters", func(t *testing.T) {
+		if _, err := parseSkillFrontmatter([]byte("name: alpha\n")); err == nil {
+			t.Error("parseSkillFrontmatter accepted a document without frontmatter")
+		}
+	})
+
+	t.Run("non-mapping frontmatter", func(t *testing.T) {
+		if _, err := parseSkillFrontmatter([]byte("---\n- a\n- b\n---\n")); err == nil {
+			t.Error("parseSkillFrontmatter accepted a sequence frontmatter")
+		}
+	})
 }
 
 func captureStdout(t *testing.T, fn func()) string {

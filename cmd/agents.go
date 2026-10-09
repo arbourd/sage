@@ -52,7 +52,10 @@ Accepted formats for <repo>:
 				return err
 			}
 		}
-		repo, ref, agentPath := parseRepoArg(strings.Join(args, " "), agentAddRef, agentAddPath)
+		repo, ref, agentPath, err := parseRepoArg(strings.Join(args, " "), agentAddRef, agentAddPath)
+		if err != nil {
+			return err
+		}
 		if hasCredentials(repo) {
 			return fmt.Errorf("source URL must not contain credentials: %s", redactURL(repo))
 		}

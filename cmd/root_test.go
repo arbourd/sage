@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -185,5 +187,64 @@ func TestRootLongDescribesInstalledResourceTypes(t *testing.T) {
 		if !regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(kind) + `\b`).MatchString(claims) {
 			t.Errorf("root command Long description does not mention the %s it installs: %q", kind, rootCmd.Long)
 		}
+	}
+}
+
+// TestRemovalHintsNameRealCommands fails if a hint sends the user to a command
+// the CLI does not implement. Each hint is resolved against the live command
+// tree, so renaming a subcommand breaks this test instead of shipping a dead end.
+func TestRemovalHintsNameRealCommands(t *testing.T) {
+	for _, kind := range allResourceKinds {
+		hint := removalHint(kind, "example")
+		if kind == KindCommand {
+			// Commands have no subcommand, so the hint must not pretend they do.
+			if strings.HasPrefix(hint, "sage ") {
+				t.Errorf("removal hint for %s promises a command that does not exist: %q", kind, hint)
+			}
+			// Commands are installed as real files, so the hint has to cover the
+			// manifest entry and the installed copy.
+			if !strings.Contains(hint, "sage.yaml") || !strings.Contains(hint, "file") {
+				t.Errorf("removal hint for %s does not say what to delete instead: %q", kind, hint)
+			}
+			continue
+		}
+		parts := strings.Fields(hint) // sage <group> remove <name>
+		if len(parts) != 4 || parts[0] != "sage" || parts[2] != "remove" {
+			t.Fatalf("unexpected removal hint shape for %s: %q", kind, hint)
+		}
+		cmd, _, err := rootCmd.Find([]string{parts[1], parts[2]})
+		if err != nil || cmd == nil || cmd == rootCmd {
+			t.Errorf("removal hint for %s names a command that does not exist: %q", kind, hint)
+		}
+	}
+}
+
+// TestExistingDestinationErrorCarriesAWorkingHint exercises the error a user
+// actually sees when a destination is occupied, for a kind whose remove command
+// exists and for the one that has none.
+func TestExistingDestinationErrorCarriesAWorkingHint(t *testing.T) {
+	dir := t.TempDir()
+	src := t.TempDir()
+	dst := filepath.Join(dir, "my-skill")
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	err := linkPath(src, dst, KindSkill)
+	if err == nil {
+		t.Fatal("expected an error when the destination is a real directory")
+	}
+	if got := err.Error(); !strings.Contains(got, "sage skills remove my-skill") {
+		t.Errorf("error does not name the real remove command: %q", got)
+	} else if strings.Contains(got, "sage remove ") {
+		t.Errorf("error still points at a command that does not exist: %q", got)
+	}
+
+	cmdErr := linkPath(src, dst, KindCommand)
+	if cmdErr == nil {
+		t.Fatal("expected an error when the destination is a real directory")
+	}
+	if got := cmdErr.Error(); !strings.Contains(got, "sage.yaml") {
+		t.Errorf("command hint does not say what to edit instead: %q", got)
 	}
 }

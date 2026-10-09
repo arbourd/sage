@@ -1,0 +1,59 @@
+name: Feature proposal
+description: Propose a change to what sage does — not a bug report.
+title: "[Proposal]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        sage installs and synchronizes files. It does not verify that any tool
+        consumes what it installs, and adding product capability needs a
+        deliberate decision rather than a drive-by patch. Scope the problem
+        first; see CONTRIBUTING.md for what is already in and out of scope.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: |
+        What are you unable to do today, and what do you do instead right now?
+        Describe the situation, not the API.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+      description: |
+        The behavior you want, in terms of what a user types and what ends up on
+        disk. Note whether it fits the supported scope in CONTRIBUTING.md.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: |
+        Including doing nothing, changing your own workflow, or handling it
+        outside sage.
+    validations:
+      required: true
+  - type: textarea
+    id: invariants
+    attributes:
+      label: Effect on the existing invariants
+      description: |
+        CONTRIBUTING.md lists what must not regress (path containment,
+        transactional activation, credential redaction, repaired-in-the-copy-only
+        skill manifests, rejected commands mutating nothing). Say how the
+        proposal interacts with them, or say that you do not know.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues for this proposal.
+          required: true
+        - label: This is a proposal, not a bug report or a security report.
+          required: true

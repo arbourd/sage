@@ -16,7 +16,7 @@ go install github.com/spf13/sage@latest
 ## Common Operations
 
 ### Add Resources
-Auto-detects and registers skills (`SKILL.md`), agents (`agent.md`), tasks (`task.md`), memories (`memories/*.md`), and commands (any file directly inside a `commands/` directory):
+Auto-detects and registers skills (`SKILL.md`), agents (`agent.md`), tasks (`task.md`), memories (`memories/*.md`), and commands (any file directly inside a `commands/` directory). Discovery prunes `.git`, `templates`, `testdata`, `vendor`, and `node_modules`, so scaffolding and fixtures are never registered as resources:
 
 ```bash
 # Add a remote GitHub repository

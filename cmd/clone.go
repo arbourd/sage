@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	gitconfig "github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
+	gitobject "github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	"github.com/go-git/go-git/v5/storage/memory"
@@ -106,12 +108,34 @@ func parseNpxInstallCommand(s string) (shorthand string, ok bool) {
 // It accepts any supported input format (full URL, GitHub tree URL, GitHub shorthand,
 // or npx install command) together with the current flag values for ref and path,
 // and returns the canonical repo URL, resolved ref, and resolved resource path.
-func parseRepoArg(arg, flagRef, flagPath string) (repo, ref, path string) {
-	repo = arg
-	ref = flagRef
-	path = flagPath
+//
+// A trailing "@<ref>" version selector is accepted on GitHub shorthand, full git
+// URLs, and tree URLs. The resolved ref follows the precedence --ref, then the
+// tree-URL ref, then the "@ref" selector. Local paths are resolved verbatim:
+// "@" sugar is refused there, and an empty selector ("owner/repo@") is an error.
+func parseRepoArg(arg, flagRef, flagPath string) (repo, ref, path string, err error) {
+	repo, ref, path = arg, flagRef, flagPath
 
-	if repoURL, treeRef, treePath, ok := parseGitHubTreeURL(arg); ok {
+	// Local paths are symlinked verbatim, so a version selector has no meaning.
+	if isLocalPath(arg) {
+		if strings.Contains(arg, "@") {
+			return "", "", "", fmt.Errorf(`"@" ref sugar is not supported on local paths: %s`, arg)
+		}
+		return repo, ref, path, nil
+	}
+
+	base, sugarRef, hasSugar, err := splitRefSugar(arg)
+	if err != nil {
+		return "", "", "", err
+	}
+	withSugar := func(cur string) string {
+		if cur == "" && hasSugar {
+			return sugarRef
+		}
+		return cur
+	}
+
+	if repoURL, treeRef, treePath, ok := parseGitHubTreeURL(base); ok {
 		repo = repoURL
 		if ref == "" {
 			ref = treeRef
@@ -119,12 +143,14 @@ func parseRepoArg(arg, flagRef, flagPath string) (repo, ref, path string) {
 		if path == "" {
 			path = treePath
 		}
-		return
+		ref = withSugar(ref)
+		return repo, ref, path, nil
 	}
 
-	// Try npx command first, then fall through to shorthand resolution.
-	shorthand := arg
-	if sh, ok := parseNpxInstallCommand(arg); ok {
+	// Resolve an npx command before the shorthand: its package spec
+	// ("skills@latest") carries an "@" that is not a version selector.
+	shorthand := base
+	if sh, ok := parseNpxInstallCommand(base); ok {
 		shorthand = sh
 	}
 	if repoURL, shortPath, ok := parseGitHubShorthand(shorthand); ok {
@@ -132,8 +158,40 @@ func parseRepoArg(arg, flagRef, flagPath string) (repo, ref, path string) {
 		if path == "" {
 			path = shortPath
 		}
+		ref = withSugar(ref)
+		return repo, ref, path, nil
 	}
-	return
+
+	repo = base
+	ref = withSugar(ref)
+	return repo, ref, path, nil
+}
+
+// splitRefSugar separates a trailing "@<ref>" version selector from a remote
+// argument. The "@" in URL userinfo ("scheme://user@host") is not a selector and
+// is left in place. It returns the base argument, the selector, and whether one
+// was present; a selector is required to be non-empty.
+func splitRefSugar(arg string) (base, ref string, has bool, err error) {
+	at := strings.LastIndex(arg, "@")
+	if at < 0 {
+		return arg, "", false, nil
+	}
+	if i := strings.Index(arg, "://"); i >= 0 {
+		// In a URL the selector follows the authority, so require the "@" to
+		// come after the first slash past the scheme ("://").
+		rest := arg[i+3:]
+		if slash := strings.IndexByte(rest, '/'); slash < 0 || at < i+3+slash {
+			return arg, "", false, nil
+		}
+	} else if !strings.Contains(arg[:at], "/") {
+		// A shorthand selector always follows a path; a bare "user@host" is not one.
+		return arg, "", false, nil
+	}
+	ref = arg[at+1:]
+	if ref == "" {
+		return "", "", false, fmt.Errorf(`empty ref after "@"`)
+	}
+	return arg[:at], ref, true, nil
 }
 
 // isAuthError reports whether a git error is an authentication/authorization failure.
@@ -146,6 +204,33 @@ func isAuthError(err error) bool {
 }
 
 var urlCredRegex = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@`)
+
+// credentialQueryRe matches a query parameter whose name identifies a credential,
+// written as `?name=value`, `&name=value` or `;name=value`. Hosts such as GitLab
+// accept a token in the query string, so a value named like this is a credential
+// and not ordinary data: it is refused on input and redacted wherever a URL is
+// rendered.
+var credentialQueryRe = regexp.MustCompile(`(?i)(?:^|[&;])(access_?token|private_?token|token|api_?key|apikey|auth|authorization|password|passwd|secret|client_secret|signature|sig|credential|credentials)=([^&;]*)`)
+
+// hasCredentialQueryParam reports whether a raw query string carries a
+// credential. A parameter present with an empty value carries nothing.
+func hasCredentialQueryParam(rawQuery string) bool {
+	for _, m := range credentialQueryRe.FindAllStringSubmatch(rawQuery, -1) {
+		if strings.TrimSpace(m[2]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// redactCredentialQuery replaces the value of every credential-carrying query
+// parameter, leaving the rest of the query as it was.
+func redactCredentialQuery(rawQuery string) string {
+	return credentialQueryRe.ReplaceAllStringFunc(rawQuery, func(m string) string {
+		i := strings.IndexByte(m, '=')
+		return m[:i+1] + "REDACTED"
+	})
+}
 
 // redactCredURLs strips userinfo from every credentialed URL found in s, keeping
 // a bare `git` username on ssh URLs.
@@ -175,18 +260,28 @@ func redactURL(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	if u, err := url.Parse(raw); err == nil && u.User != nil {
-		if u.Scheme == "ssh" || u.Scheme == "git+ssh" {
-			// A bare remote account name is not a secret, but a password is.
-			if _, hasPass := u.User.Password(); hasPass {
-				u.User = nil
-			} else {
-				u.User = url.User(u.User.Username())
-			}
-		} else {
-			u.User = nil
+	if u, err := url.Parse(raw); err == nil {
+		redacted := false
+		if hasCredentialQueryParam(u.RawQuery) {
+			u.RawQuery = redactCredentialQuery(u.RawQuery)
+			redacted = true
 		}
-		return u.String()
+		if u.User != nil {
+			if u.Scheme == "ssh" || u.Scheme == "git+ssh" {
+				// A bare remote account name is not a secret, but a password is.
+				if _, hasPass := u.User.Password(); hasPass {
+					u.User = nil
+				} else {
+					u.User = url.User(u.User.Username())
+				}
+			} else {
+				u.User = nil
+			}
+			redacted = true
+		}
+		if redacted {
+			return u.String()
+		}
 	}
 	// Fallback for strings containing credentialed URLs.
 	return redactCredURLs(raw)
@@ -202,6 +297,13 @@ func redactError(err error) error {
 
 // hasCredentials reports whether a source URL contains user credentials or tokens.
 func hasCredentials(raw string) bool {
+	if u, err := url.Parse(raw); err == nil {
+		// A credential in the query string carries a secret exactly as userinfo
+		// does, and nothing else in this function would notice it.
+		if hasCredentialQueryParam(u.RawQuery) {
+			return true
+		}
+	}
 	if u, err := url.Parse(raw); err == nil && u.User != nil {
 		if u.Scheme == "http" || u.Scheme == "https" {
 			if _, hasPass := u.User.Password(); hasPass {
@@ -486,6 +588,227 @@ func cloneRepo(repo, ref string) (string, error) {
 	return "", fmt.Errorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
 }
 
+// resolveLatestTag lists a remote's tags and returns the newest by semver-aware
+// comparison: the highest valid semver tag wins, and when no tag is a valid
+// semver the tag whose commit is newest wins. Listing is read-only; the selected
+// tag is later cloned through the existing cloneRepo ref path.
+func resolveLatestTag(repo string) (string, error) {
+	auth := gitAuthForRepo(repo)
+	names, err := listRemoteTags(repo, auth)
+	if err != nil {
+		return "", err
+	}
+	if len(names) == 0 {
+		return "", fmt.Errorf("no tags found in %s", redactURL(repo))
+	}
+	if best, ok := newestSemverTag(names); ok {
+		return best, nil
+	}
+	return newestTagByCommitDate(repo, auth, names)
+}
+
+// listRemoteTags returns the short names of every tag advertised by the remote,
+// folding peeled ("^{}") duplicates away.
+func listRemoteTags(repo string, auth transport.AuthMethod) ([]string, error) {
+	rem := git.NewRemote(memory.NewStorage(), &gitconfig.RemoteConfig{
+		Name: "origin",
+		URLs: []string{repo},
+	})
+	refs, err := rem.List(&git.ListOptions{Auth: auth})
+	if err != nil {
+		return nil, formatCloneError(repo, err)
+	}
+	seen := make(map[string]bool)
+	var names []string
+	for _, r := range refs {
+		if !r.Name().IsTag() {
+			continue
+		}
+		name := strings.TrimSuffix(r.Name().Short(), "^{}")
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	return names, nil
+}
+
+// newestSemverTag returns the highest valid semver tag, comparing numeric
+// components (so v10 outranks v2) rather than lexically.
+func newestSemverTag(names []string) (string, bool) {
+	var best string
+	var bestV semver
+	found := false
+	for _, name := range names {
+		v, ok := parseSemver(name)
+		if !ok {
+			continue
+		}
+		if !found || v.compare(bestV) > 0 {
+			best, bestV, found = name, v, true
+		}
+	}
+	return best, found
+}
+
+// semver is a loose semantic version: the leading "v" is optional and missing
+// minor or patch components default to zero.
+type semver struct {
+	major, minor, patch int
+	pre                 string
+}
+
+var semverRe = regexp.MustCompile(`^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+](.*))?$`)
+
+// parseSemver parses a loose semantic version, returning false for tags that are
+// not version-numbered.
+func parseSemver(s string) (semver, bool) {
+	m := semverRe.FindStringSubmatch(s)
+	if m == nil {
+		return semver{}, false
+	}
+	var v semver
+	var err error
+	if v.major, err = strconv.Atoi(m[1]); err != nil {
+		return semver{}, false
+	}
+	if m[2] != "" {
+		if v.minor, err = strconv.Atoi(m[2]); err != nil {
+			return semver{}, false
+		}
+	}
+	if m[3] != "" {
+		if v.patch, err = strconv.Atoi(m[3]); err != nil {
+			return semver{}, false
+		}
+	}
+	v.pre = m[4]
+	return v, true
+}
+
+// compare orders two versions negative, zero, or positive. A release outranks
+// any pre-release of the same numeric version.
+func (a semver) compare(b semver) int {
+	for _, d := range [][2]int{{a.major, b.major}, {a.minor, b.minor}, {a.patch, b.patch}} {
+		if d[0] != d[1] {
+			if d[0] < d[1] {
+				return -1
+			}
+			return 1
+		}
+	}
+	switch {
+	case a.pre == b.pre:
+		return 0
+	case a.pre == "":
+		return 1
+	case b.pre == "":
+		return -1
+	default:
+		return strings.Compare(a.pre, b.pre)
+	}
+}
+
+// newestTagByCommitDate is the fallback ordering for repositories whose tags are
+// not semantic versions: it fetches the tags into memory and returns the one
+// pointing at the most recent commit.
+func newestTagByCommitDate(repo string, auth transport.AuthMethod, names []string) (string, error) {
+	want := make(map[string]bool, len(names))
+	for _, n := range names {
+		want[n] = true
+	}
+
+	storer := memory.NewStorage()
+	rem := git.NewRemote(storer, &gitconfig.RemoteConfig{
+		Name: "origin",
+		URLs: []string{repo},
+	})
+	err := rem.Fetch(&git.FetchOptions{
+		Auth:     auth,
+		RefSpecs: []gitconfig.RefSpec{"+refs/tags/*:refs/tags/*"},
+	})
+	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
+		return "", formatCloneError(repo, err)
+	}
+
+	iter, err := storer.IterReferences()
+	if err != nil {
+		return "", fmt.Errorf("reading fetched tags: %w", err)
+	}
+	defer iter.Close()
+
+	best := ""
+	var bestWhen time.Time
+	err = iter.ForEach(func(r *plumbing.Reference) error {
+		if !r.Name().IsTag() {
+			return nil
+		}
+		name := strings.TrimSuffix(r.Name().Short(), "^{}")
+		if !want[name] {
+			return nil
+		}
+		when, ok := tagCommitTime(storer, r.Hash())
+		if !ok {
+			return nil
+		}
+		if best == "" || when.After(bestWhen) {
+			best, bestWhen = name, when
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if best == "" {
+		return "", fmt.Errorf("no tags found in %s", redactURL(repo))
+	}
+	return best, nil
+}
+
+// tagCommitTime returns the commit time a tag ultimately points at, peeling an
+// annotated tag object when necessary.
+func tagCommitTime(storer *memory.Storage, hash plumbing.Hash) (time.Time, bool) {
+	obj, err := storer.EncodedObject(plumbing.AnyObject, hash)
+	if err != nil {
+		return time.Time{}, false
+	}
+	switch obj.Type() {
+	case plumbing.CommitObject:
+		c, err := gitobject.GetCommit(storer, hash)
+		if err != nil {
+			return time.Time{}, false
+		}
+		return c.Committer.When, true
+	case plumbing.TagObject:
+		t, err := gitobject.GetTag(storer, hash)
+		if err != nil {
+			return time.Time{}, false
+		}
+		return tagCommitTime(storer, t.Target)
+	default:
+		return time.Time{}, false
+	}
+}
+
+// ignoredDirNames lists directory names that never hold sage resources.
+// Discovery prunes these with filepath.SkipDir: version-control metadata plus
+// scaffolding, fixture, vendored, and dependency trees that may happen to
+// contain marker files without being installable resources. The names are
+// matched exactly; the walk root itself is never pruned.
+var ignoredDirNames = map[string]bool{
+	".git":         true,
+	"templates":    true,
+	"testdata":     true,
+	"vendor":       true,
+	"node_modules": true,
+}
+
+// shouldSkipDir reports whether discovery must prune a directory with this name.
+func shouldSkipDir(name string) bool {
+	return ignoredDirNames[name]
+}
+
 // findSkills walks a cloned repo and returns the paths (relative to root)
 // of all directories containing a SKILL.md file.
 func findSkills(repoDir string) ([]string, error) {
@@ -518,7 +841,7 @@ func findCommands(repoDir string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && d.Name() == ".git" {
+		if d.IsDir() && path != repoDir && shouldSkipDir(d.Name()) {
 			return filepath.SkipDir
 		}
 		if d.IsDir() {
@@ -545,7 +868,7 @@ func findMemories(repoDir string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && d.Name() == ".git" {
+		if d.IsDir() && path != repoDir && shouldSkipDir(d.Name()) {
 			return filepath.SkipDir
 		}
 		if d.IsDir() {
@@ -575,7 +898,7 @@ func findByMarker(repoDir string, markerFn func(string) bool, returnDir bool) ([
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && d.Name() == ".git" {
+		if d.IsDir() && path != repoDir && shouldSkipDir(d.Name()) {
 			return filepath.SkipDir
 		}
 		if !d.IsDir() && markerFn(d.Name()) {
@@ -758,13 +1081,16 @@ func recoverAbandoned(dest string) error {
 	return nil
 }
 
+// allResourceKinds lists every resource kind sage manages. Recovery walks it so
+// no kind is silently left out.
+var allResourceKinds = []ResourceKind{KindSkill, KindAgent, KindTask, KindMemory, KindCommand}
+
 // recoverAbandonedInRoots scans all managed resource subdirectories under agentsDir
 // (and Gemini mirror roots) and recovers any abandoned staging or backup files.
 func recoverAbandonedInRoots(agentsDir string) error {
-	allKinds := []ResourceKind{KindSkill, KindAgent, KindTask, KindMemory, KindCommand}
 	seenDirs := make(map[string]bool)
 
-	for _, kind := range allKinds {
+	for _, kind := range allResourceKinds {
 		for _, root := range resourceInstallRoots(agentsDir, kind) {
 			kindDir := filepath.Join(root, subDir(kind))
 			if seenDirs[kindDir] {
@@ -782,18 +1108,25 @@ func recoverAbandonedInRoots(agentsDir string) error {
 
 			for _, entry := range entries {
 				name := entry.Name()
-				if strings.HasSuffix(name, ".sage-backup") {
-					targetName := strings.TrimSuffix(name, ".sage-backup")
-					dest := filepath.Join(kindDir, targetName)
-					if err := recoverAbandoned(dest); err != nil {
-						return err
-					}
-				} else if strings.HasSuffix(name, ".sage-stage") {
-					targetName := strings.TrimSuffix(name, ".sage-stage")
-					dest := filepath.Join(kindDir, targetName)
-					if err := recoverAbandoned(dest); err != nil {
-						return err
-					}
+				suffix := ""
+				switch {
+				case strings.HasSuffix(name, ".sage-backup"):
+					suffix = ".sage-backup"
+				case strings.HasSuffix(name, ".sage-stage"):
+					suffix = ".sage-stage"
+				default:
+					continue
+				}
+				// An entry named exactly ".sage-backup" or ".sage-stage" carries
+				// no resource name. Recovering it would take the kind directory
+				// itself as the destination and act on its sibling paths, which
+				// belong to no resource: skip it instead of deleting them.
+				targetName := strings.TrimSuffix(name, suffix)
+				if targetName == "" {
+					continue
+				}
+				if err := recoverAbandoned(filepath.Join(kindDir, targetName)); err != nil {
+					return err
 				}
 			}
 		}
@@ -830,12 +1163,12 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 	if err != nil {
 		cleanTmp = filepath.Clean(tmpDir)
 	}
-	cleanRel := filepath.Clean(filepath.FromSlash(r.Path))
-	if escapesRel(cleanRel) {
-		return nil, fmt.Errorf("path %q escapes repo root", r.Path)
+	cleanRel, err := repoRelPath(r.Path)
+	if err != nil {
+		return nil, err
 	}
 
-	// Reject any symlink or special file in the path components before securejoin.
+	// Reject any symlink or special file in the path components before resolving.
 	curr := cleanTmp
 	for _, part := range strings.Split(cleanRel, string(filepath.Separator)) {
 		if part == "" || part == "." {
@@ -857,13 +1190,9 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 		}
 	}
 
-	srcPath, err := securejoin.SecureJoin(cleanTmp, cleanRel)
+	srcPath, err := containedRepoPath(cleanTmp, cleanRel)
 	if err != nil {
-		return nil, fmt.Errorf("invalid path %q in repo: %w", r.Path, err)
-	}
-	relSrc, err := filepath.Rel(cleanTmp, srcPath)
-	if err != nil || escapesRel(relSrc) {
-		return nil, fmt.Errorf("path %q escapes repo root", r.Path)
+		return nil, err
 	}
 	lstatInfo, err := os.Lstat(srcPath)
 	if err != nil {
@@ -1120,7 +1449,7 @@ func mirrorExistingSkills(agentsDir string) error {
 			if err != nil {
 				return fmt.Errorf("resolving %s: %w", source, err)
 			}
-			if err := linkPath(target, dest); err != nil {
+			if err := linkPath(target, dest, KindSkill); err != nil {
 				return err
 			}
 			continue
@@ -1156,6 +1485,33 @@ func syncSkillFromDir(dir, tmpDir string, s Resource, tracker ...*skillManifestC
 
 // isLocalPath reports whether s looks like a local filesystem path
 // (absolute, home-relative ~/…, explicitly relative ./… / ../…, or bare . / ..).
+// repoRelPath cleans a repository-relative resource path and rejects one that
+// leaves the repository. Callers that also reject symlinked components walk the
+// returned cleaned path themselves, before resolving it.
+func repoRelPath(resPath string) (string, error) {
+	cleanRel := filepath.Clean(filepath.FromSlash(resPath))
+	if escapesRel(cleanRel) {
+		return "", fmt.Errorf("path %q escapes repo root", resPath)
+	}
+	return cleanRel, nil
+}
+
+// containedRepoPath resolves an already-cleaned repository-relative path inside
+// repoDir and rejects anything that lands outside it. The install path and the
+// path used to inspect a resource before installing both go through this, so the
+// rule cannot drift between them.
+func containedRepoPath(repoDir, cleanRel string) (string, error) {
+	abs, err := securejoin.SecureJoin(repoDir, cleanRel)
+	if err != nil {
+		return "", fmt.Errorf("invalid path %q in repo: %w", cleanRel, err)
+	}
+	rel, err := filepath.Rel(repoDir, abs)
+	if err != nil || escapesRel(rel) {
+		return "", fmt.Errorf("path %q escapes repo root", cleanRel)
+	}
+	return abs, nil
+}
+
 func isLocalPath(s string) bool {
 	return s == "." || s == ".." ||
 		s == "~" ||
@@ -1183,19 +1539,47 @@ func expandPath(p string) (string, error) {
 	return filepath.Abs(p)
 }
 
+// removalHint names the command that removes a resource of this kind. Every hint
+// must name a command the CLI actually implements - pointing a stuck user at a
+// command that does not exist is worse than saying nothing - and
+// cmd/root_test.go fails the build if one ever drifts.
+func removalHint(kind ResourceKind, name string) string {
+	switch kind {
+	case KindSkill:
+		return fmt.Sprintf("sage skills remove %s", name)
+	case KindAgent:
+		return fmt.Sprintf("sage agents remove %s", name)
+	case KindTask:
+		return fmt.Sprintf("sage tasks remove %s", name)
+	case KindMemory:
+		return fmt.Sprintf("sage memories remove %s", name)
+	default:
+		// Commands have no subcommand of their own, so removing one means
+		// deleting both the manifest entry and the installed file.
+		return fmt.Sprintf("delete the %q entry from sage.yaml and the installed file", name)
+	}
+}
+
+// existingDestinationError reports a destination sage refuses to overwrite,
+// together with the exact command that clears it.
+func existingDestinationError(kind ResourceKind, dst string) error {
+	return fmt.Errorf(
+		"%s already exists as a real file/directory.\n"+
+			"To replace it with a local link, remove it first:\n"+
+			"  %s\n"+
+			"  (or rm -rf %s)",
+		dst, removalHint(kind, filepath.Base(dst)), dst,
+	)
+}
+
 // linkPath creates a symlink at dst pointing to src.
 // An existing symlink at dst is silently replaced.
 // A regular file or directory at dst causes an error so the user can decide.
-func linkPath(src, dst string) error {
+func linkPath(src, dst string, kind ResourceKind) error {
 	fi, err := os.Lstat(dst)
 	if err == nil {
 		if fi.Mode()&os.ModeSymlink == 0 {
-			return fmt.Errorf(
-				"%s already exists as a real file/directory.\n"+
-					"To replace it with a local link, remove it first:\n"+
-					"  sage remove %s   (or rm -rf %s)",
-				dst, filepath.Base(dst), dst,
-			)
+			return existingDestinationError(kind, dst)
 		}
 		if err := os.Remove(dst); err != nil {
 			return fmt.Errorf("removing existing symlink %s: %w", dst, err)
@@ -1285,12 +1669,7 @@ func syncLocalResource(agentsDir string, kind ResourceKind, r Resource, tracker 
 				if fi.Mode()&os.ModeSymlink == 0 {
 					if !fi.IsDir() {
 						if firstErr == nil {
-							firstErr = fmt.Errorf(
-								"%s already exists as a real file/directory.\n"+
-									"To replace it with a local link, remove it first:\n"+
-									"  sage remove %s   (or rm -rf %s)",
-								dst, filepath.Base(dst), dst,
-							)
+							firstErr = existingDestinationError(kind, dst)
 						}
 						continue
 					}
@@ -1303,12 +1682,7 @@ func syncLocalResource(agentsDir string, kind ResourceKind, r Resource, tracker 
 					}
 					if !managed {
 						if firstErr == nil {
-							firstErr = fmt.Errorf(
-								"%s already exists as a real file/directory.\n"+
-									"To replace it with a local link, remove it first:\n"+
-									"  sage remove %s   (or rm -rf %s)",
-								dst, filepath.Base(dst), dst,
-							)
+							firstErr = existingDestinationError(kind, dst)
 						}
 						continue
 					}
@@ -1437,12 +1811,7 @@ func syncLocalResource(agentsDir string, kind ResourceKind, r Resource, tracker 
 					}
 					if !replacedManagedMirror {
 						if firstErr == nil {
-							firstErr = fmt.Errorf(
-								"%s already exists as a real file/directory.\n"+
-									"To replace it with a local link, remove it first:\n"+
-									"  sage remove %s   (or rm -rf %s)",
-								dst, filepath.Base(dst), dst,
-							)
+							firstErr = existingDestinationError(kind, dst)
 						}
 						continue
 					}
@@ -1505,7 +1874,7 @@ func syncLocalResource(agentsDir string, kind ResourceKind, r Resource, tracker 
 					}
 				}
 
-				if err := linkPath(src, dst); err != nil {
+				if err := linkPath(src, dst, kind); err != nil {
 					if hadDest {
 						_ = os.Rename(backup, dst)
 					}

@@ -1,0 +1,91 @@
+# GoReleaser configuration for sage.
+#
+# Releases are published only by .github/workflows/release.yml, only from a
+# pushed `v*` tag. GoReleaser itself is pinned there (see the `version:` input
+# of goreleaser/goreleaser-action); this file targets the GoReleaser v2 schema
+# and is validated by `goreleaser check`.
+version: 2
+
+project_name: sage
+
+builds:
+  - id: sage
+    main: .
+    binary: sage
+    # A release archive must not depend on a C toolchain on the build host, or
+    # the same tag could produce different bytes on different machines.
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    # Stamp the archive from the commit rather than the release machine's clock
+    # so rebuilding the same tag reproduces the same bytes.
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      # These three names are documented in cmd/version.go, which
+      # `sage version` and `sage --version` both print.
+      - -s -w
+      - -X github.com/spf13/sage/cmd.version=v{{ .Version }}
+      - -X github.com/spf13/sage/cmd.commit={{ .Commit }}
+      # {{ .CommitDate }} is the tag commit's timestamp. Using the wall clock
+      # ({{ .Date }}) here would make every rebuild of a tag differ, so the
+      # reproducible choice wins even though it is the commit's date.
+      - -X github.com/spf13/sage/cmd.date={{ .CommitDate }}
+    # No Homebrew tap, Scoop bucket, nfpm/apt/rpm package, signing, or
+    # attestation: v0.1.0 ships archives and checksums only.
+
+archives:
+  - id: sage
+    # A conventional name: sage_<version>_<os>_<arch>.<ext>
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+changelog:
+  use: git
+  sort: asc
+  filters:
+    exclude:
+      - "^chore"
+      - "^ci"
+      - "^docs"
+      - "^test"
+      - "^Merge "
+
+release:
+  draft: false
+  prerelease: false
+  # The curated notes for a release are written by hand and pasted in; this
+  # header/footer is the standing warning that must appear on every release.
+  header: |
+    sage installs and synchronizes files. It does not verify that any tool
+    discovers, activates, or consumes what it installs.
+
+    Every archive ships a binary; verify it against `checksums.txt` before
+    running it:
+
+    ```
+    go run github.com/spf13/sage/hack/verify-checksums@{{ .Tag }} .
+    ```
+  footer: |
+    Installing a resource from someone else's repository installs their
+    instructions into your home directory. Read the source first.
+
+    Supported platforms and Go versions are listed in the README; the CI matrix
+    in .github/workflows/ci.yml is the authoritative list.

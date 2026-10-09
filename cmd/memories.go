@@ -51,7 +51,10 @@ Accepted formats for <repo>:
 				return err
 			}
 		}
-		repo, ref, memoryPath := parseRepoArg(strings.Join(args, " "), memoryAddRef, memoryAddPath)
+		repo, ref, memoryPath, err := parseRepoArg(strings.Join(args, " "), memoryAddRef, memoryAddPath)
+		if err != nil {
+			return err
+		}
 		if hasCredentials(repo) {
 			return fmt.Errorf("source URL must not contain credentials: %s", redactURL(repo))
 		}

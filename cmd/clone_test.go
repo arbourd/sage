@@ -239,6 +239,7 @@ func TestParseRepoArg(t *testing.T) {
 		wantRepo string
 		wantRef  string
 		wantPath string
+		wantErr  string
 	}{
 		{
 			name:     "tree URL expands all three",
@@ -306,11 +307,98 @@ func TestParseRepoArg(t *testing.T) {
 			wantRef:  "",
 			wantPath: "my-skill",
 		},
+		{
+			name:     "@ref on shorthand with path",
+			arg:      "spf13/go-skills/go@v1.2.0",
+			wantRepo: "https://github.com/spf13/go-skills",
+			wantRef:  "v1.2.0",
+			wantPath: "go",
+		},
+		{
+			name:     "@ref on two-segment shorthand",
+			arg:      "sickn33/antigravity-awesome-skills@v2",
+			wantRepo: "https://github.com/sickn33/antigravity-awesome-skills",
+			wantRef:  "v2",
+			wantPath: "",
+		},
+		{
+			name:     "@ref on a full git URL",
+			arg:      "https://github.com/owner/repo.git@v1.2.0",
+			wantRepo: "https://github.com/owner/repo.git",
+			wantRef:  "v1.2.0",
+			wantPath: "",
+		},
+		{
+			name:     "npx command carries @ref on the shorthand",
+			arg:      "npx skills@latest add spf13/go-skills/cobra-viper@v1.0.0",
+			wantRepo: "https://github.com/spf13/go-skills",
+			wantRef:  "v1.0.0",
+			wantPath: "cobra-viper",
+		},
+		{
+			name:     "npx package version is not a ref",
+			arg:      "npx skills@latest add spf13/go-skills/cobra-viper",
+			wantRepo: "https://github.com/spf13/go-skills",
+			wantRef:  "",
+			wantPath: "cobra-viper",
+		},
+		{
+			name:     "tree URL ref beats @ref",
+			arg:      "https://github.com/owner/repo/tree/main/skill-name@v2",
+			wantRepo: "https://github.com/owner/repo",
+			wantRef:  "main",
+			wantPath: "skill-name",
+		},
+		{
+			name:     "--ref beats @ref on shorthand",
+			arg:      "spf13/go-skills/go@v1.2.0",
+			flagRef:  "dev",
+			wantRepo: "https://github.com/spf13/go-skills",
+			wantRef:  "dev",
+			wantPath: "go",
+		},
+		{
+			name:     "URL userinfo @ is not a ref selector",
+			arg:      "https://user@github.com/owner/repo.git",
+			wantRepo: "https://user@github.com/owner/repo.git",
+			wantRef:  "",
+			wantPath: "",
+		},
+		{
+			name:     "local path is returned verbatim",
+			arg:      "./my-skills",
+			flagPath: "sub",
+			wantRepo: "./my-skills",
+			wantRef:  "",
+			wantPath: "sub",
+		},
+		{
+			name:    "@ref on a local path is refused",
+			arg:     "./my-skills@v1",
+			wantErr: "@\" ref sugar is not supported on local paths",
+		},
+		{
+			name:    "empty ref after @",
+			arg:     "spf13/go-skills/go@",
+			wantErr: `empty ref after "@"`,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			repo, ref, path := parseRepoArg(tt.arg, tt.flagRef, tt.flagPath)
+			repo, ref, path, err := parseRepoArg(tt.arg, tt.flagRef, tt.flagPath)
+			if tt.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tt.wantErr)
+				}
+				if !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %q, want it to contain %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 			if repo != tt.wantRepo {
 				t.Errorf("repo = %q, want %q", repo, tt.wantRepo)
 			}
@@ -324,8 +412,92 @@ func TestParseRepoArg(t *testing.T) {
 	}
 }
 
-// helpers for finder tests ---------------------------------------------------
+// initTaggedRepo initializes a bare-worktree git repository for tag fixtures.
+func initTaggedRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if _, err := git.PlainInit(dir, false); err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
+	return dir
+}
 
+// tagFixtureCommit commits a file at the given author time and returns its hash.
+func tagFixtureCommit(t *testing.T, dir, rel, content string, when time.Time) plumbing.Hash {
+	t.Helper()
+	repo, err := git.PlainOpen(dir)
+	if err != nil {
+		t.Fatalf("PlainOpen: %v", err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree: %v", err)
+	}
+	full := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.WriteFile(full, []byte(content), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := wt.Add(rel); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	h, err := wt.Commit("commit", &git.CommitOptions{Author: &object.Signature{
+		Name: "tester", Email: "tester@example.com", When: when,
+	}})
+	if err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	return h
+}
+
+// tagFixtureTag creates a lightweight tag at h.
+func tagFixtureTag(t *testing.T, dir, name string, h plumbing.Hash) {
+	t.Helper()
+	repo, err := git.PlainOpen(dir)
+	if err != nil {
+		t.Fatalf("PlainOpen: %v", err)
+	}
+	if _, err := repo.CreateTag(name, h, nil); err != nil {
+		t.Fatalf("CreateTag(%s): %v", name, err)
+	}
+}
+
+// TestResolveLatestTag exercises tag selection against real go-git fixtures:
+// semver tags pick the numerically newest, and non-semver tags fall back to the
+// most recent commit.
+func TestResolveLatestTag(t *testing.T) {
+	t.Run("semver prefers numeric ordering", func(t *testing.T) {
+		dir := initTaggedRepo(t)
+		h := tagFixtureCommit(t, dir, "SKILL.md", "content", time.Now())
+		for _, tag := range []string{"v1.0.0", "v2.0.0", "v10.0.0", "v9.1"} {
+			tagFixtureTag(t, dir, tag, h)
+		}
+		got, err := resolveLatestTag(previewFileURL(t, dir))
+		if err != nil {
+			t.Fatalf("resolveLatestTag: %v", err)
+		}
+		if got != "v10.0.0" {
+			t.Fatalf("resolveLatestTag = %q, want v10.0.0", got)
+		}
+	})
+
+	t.Run("non-semver falls back to commit date", func(t *testing.T) {
+		dir := initTaggedRepo(t)
+		old := tagFixtureCommit(t, dir, "SKILL.md", "old", time.Now().Add(-2*time.Hour))
+		tagFixtureTag(t, dir, "release-alpha", old)
+		newer := tagFixtureCommit(t, dir, "SKILL.md", "new", time.Now())
+		tagFixtureTag(t, dir, "release-beta", newer)
+
+		got, err := resolveLatestTag(previewFileURL(t, dir))
+		if err != nil {
+			t.Fatalf("resolveLatestTag: %v", err)
+		}
+		if got != "release-beta" {
+			t.Fatalf("resolveLatestTag = %q, want release-beta", got)
+		}
+	})
+}
+
+// helpers for finder tests ---------------------------------------------------
 func mkFile(t *testing.T, dir, rel, content string) {
 	t.Helper()
 	full := filepath.Join(dir, filepath.FromSlash(rel))
@@ -412,9 +584,121 @@ func TestFindMemories(t *testing.T) {
 	}
 }
 
+// scaffoldDirs are the directory names discovery must prune. They must not be
+// mistaken for real resource directories even when they contain marker files.
+var scaffoldDirs = []string{"templates", "testdata", "vendor", "node_modules"}
+
+// TestFindSkillsSkipsScaffoldDirs is the regression test for the go-skills
+// scaffold: a repo holding a real skill plus templates/skill/SKILL.md must
+// discover exactly the real skill, named "skill" never being registered.
+func TestFindSkillsSkipsScaffoldDirs(t *testing.T) {
+	dir := t.TempDir()
+	mkFile(t, dir, "go/SKILL.md", "")
+	for _, skip := range scaffoldDirs {
+		mkFile(t, dir, skip+"/skill/SKILL.md", "scaffold")
+		mkFile(t, dir, "nested/"+skip+"/x/SKILL.md", "scaffold")
+	}
+	mkFile(t, dir, ".git/skill/SKILL.md", "metadata")
+
+	paths, err := findSkills(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := sortedStrings(paths)
+	want := []string{"go"}
+	if len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestFindAgentsSkipsScaffoldDirs(t *testing.T) {
+	dir := t.TempDir()
+	mkFile(t, dir, "agents/reviewer/agent.md", "")
+	for _, skip := range scaffoldDirs {
+		mkFile(t, dir, skip+"/reviewer/agent.md", "scaffold")
+	}
+	mkFile(t, dir, ".git/reviewer/agent.md", "metadata")
+
+	paths, err := findAgents(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := sortedStrings(paths)
+	if len(got) != 1 || got[0] != "agents/reviewer" {
+		t.Fatalf("got %v, want [agents/reviewer]", got)
+	}
+}
+
+func TestFindMemoriesSkipsScaffoldDirs(t *testing.T) {
+	dir := t.TempDir()
+	mkFile(t, dir, "memories/arch.md", "")
+	for _, skip := range scaffoldDirs {
+		mkFile(t, dir, skip+"/memories/notes.md", "scaffold")
+	}
+	mkFile(t, dir, ".git/memories/notes.md", "metadata")
+
+	paths, err := findMemories(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := sortedStrings(paths)
+	if len(got) != 1 || got[0] != "memories/arch.md" {
+		t.Fatalf("got %v, want [memories/arch.md]", got)
+	}
+}
+
+func TestFindCommandsSkipsScaffoldDirs(t *testing.T) {
+	dir := t.TempDir()
+	mkFile(t, dir, "commands/deploy.md", "")
+	for _, skip := range scaffoldDirs {
+		mkFile(t, dir, skip+"/commands/x.md", "scaffold")
+	}
+	mkFile(t, dir, ".git/commands/x.md", "metadata")
+
+	paths, err := findCommands(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := sortedStrings(paths)
+	if len(got) != 1 || got[0] != "commands/deploy.md" {
+		t.Fatalf("got %v, want [commands/deploy.md]", got)
+	}
+}
+
+// TestFindSkillsKeepsWalkRootNamedScaffold pins the guard that only prunes
+// directories below the walk root: a user may legitimately point sage at a
+// directory that itself is named after one of the pruned names.
+func TestFindSkillsKeepsWalkRootNamedScaffold(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "templates")
+	mkFile(t, root, "go/SKILL.md", "")
+
+	paths, err := findSkills(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := sortedStrings(paths)
+	if len(got) != 1 || got[0] != "go" {
+		t.Fatalf("got %v, want [go]", got)
+	}
+}
+
+func TestShouldSkipDir(t *testing.T) {
+	for _, name := range append([]string{".git"}, scaffoldDirs...) {
+		if !shouldSkipDir(name) {
+			t.Errorf("shouldSkipDir(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"skills", "agents", "tasks", "memories", "commands", "go", "templates2"} {
+		if shouldSkipDir(name) {
+			t.Errorf("shouldSkipDir(%q) = true, want false", name)
+		}
+	}
+}
+
 func TestDetectKinds(t *testing.T) {
 	dir := t.TempDir()
 	mkFile(t, dir, "skills/go/SKILL.md", "")
+	mkFile(t, dir, "templates/scaffold/SKILL.md", "scaffold, not a skill")
 	mkFile(t, dir, "agents/reviewer/agent.md", "")
 	mkFile(t, dir, "tasks/daily/task.md", "")
 	mkFile(t, dir, "memories/prefs.md", "")
@@ -514,7 +798,7 @@ func TestLinkPath(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "link")
 
 	// Create symlink.
-	if err := linkPath(src, dst); err != nil {
+	if err := linkPath(src, dst, KindSkill); err != nil {
 		t.Fatalf("linkPath: %v", err)
 	}
 	fi, err := os.Lstat(dst)
@@ -534,7 +818,7 @@ func TestLinkPath(t *testing.T) {
 
 	// Replace existing symlink — should not error.
 	src2 := t.TempDir()
-	if err := linkPath(src2, dst); err != nil {
+	if err := linkPath(src2, dst, KindSkill); err != nil {
 		t.Fatalf("linkPath (replace): %v", err)
 	}
 	target2, _ := os.Readlink(dst)
@@ -544,7 +828,7 @@ func TestLinkPath(t *testing.T) {
 
 	// Real directory at dst — should error.
 	realDir := t.TempDir()
-	if err := linkPath(src, realDir); err == nil {
+	if err := linkPath(src, realDir, KindSkill); err == nil {
 		t.Error("expected error when dst is a real directory, got nil")
 	}
 }
@@ -1826,13 +2110,28 @@ func TestSyncResourceRejectsRemoteSymlinks(t *testing.T) {
 	}
 }
 
+// maxDarwinSocketPath is macOS's sun_path capacity in bytes, including the
+// terminator. Binding fails with EINVAL when the path is longer.
+const maxDarwinSocketPath = 103
+
 func TestSpecialFileRejected_Socket(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("HOME", home)
 
 	agentsDir := filepath.Join(home, ".agents")
-	tmpDir := t.TempDir()
+
+	// A unix socket path is capped at 104 bytes on macOS (sun_path, including
+	// the terminator), and t.TempDir() spends most of that budget on the test
+	// name: the resulting path is longer than the cap, so binding failed with
+	// EINVAL and this case never ran on macOS. A short directory keeps the
+	// socket inside the limit, so the refusal stays tested on every platform
+	// that has unix sockets.
+	tmpDir, err := os.MkdirTemp("", "sage-sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
 
 	skillDir := filepath.Join(tmpDir, "socket-skill")
 	if err := os.MkdirAll(skillDir, dirMode); err != nil {
@@ -1843,6 +2142,12 @@ func TestSpecialFileRejected_Socket(t *testing.T) {
 	}
 
 	sockPath := filepath.Join(skillDir, "test.sock")
+	// macOS caps sun_path at 104 bytes including the terminator; elsewhere the
+	// cap is larger. Report the reason here rather than letting net.Listen
+	// return an unexplained EINVAL if this path ever grows past the cap again.
+	if runtime.GOOS == "darwin" && len(sockPath) > maxDarwinSocketPath {
+		t.Fatalf("socket path is %d bytes; macOS sun_path holds at most %d: %s", len(sockPath), maxDarwinSocketPath, sockPath)
+	}
 	l, err := net.Listen("unix", sockPath)
 	if err != nil {
 		if runtime.GOOS == "windows" {
@@ -1876,6 +2181,67 @@ func TestSpecialFileRejected_Socket(t *testing.T) {
 	}
 	if !strings.Contains(syncErr.Error(), "test.sock") {
 		t.Errorf("expected error to mention path 'test.sock', got: %v", syncErr)
+	}
+}
+
+// TestHasCredentialsRejectsCredentialQueryParameters covers a credential that
+// arrives as a query parameter instead of as userinfo. Hosts such as GitLab
+// accept one there, so it must be refused on input and redacted when a URL is
+// rendered, exactly like a credential in the userinfo position.
+func TestHasCredentialsRejectsCredentialQueryParameters(t *testing.T) {
+	rejected := []string{
+		"https://github.com/owner/repo?private_token=SECRET",
+		"https://github.com/owner/repo?access_token=SECRET&ref=main",
+		"https://gitlab.example.com/group/repo.git?private_token=SECRET",
+		"https://github.com/owner/repo?a=1;api_key=SECRET",
+		"https://github.com/owner/repo?client_secret=SECRET#frag",
+		"ssh://host/repo?token=SECRET",
+	}
+	for _, raw := range rejected {
+		if !hasCredentials(raw) {
+			t.Errorf("hasCredentials(%q) = false, want true", raw)
+		}
+	}
+
+	allowed := []string{
+		"https://github.com/owner/repo",
+		"https://github.com/owner/repo?ref=main",
+		"https://github.com/owner/repo?depth=1&filter=blob:none",
+		"https://github.com/owner/repo?token=",
+		"https://github.com/owner/repo?monkey=banana",
+	}
+	for _, raw := range allowed {
+		if hasCredentials(raw) {
+			t.Errorf("hasCredentials(%q) = true, want false", raw)
+		}
+	}
+}
+
+// TestRedactURLRedactsCredentialQueryParameters asserts the value is hidden while
+// the rest of the URL survives, so a reader can still tell what was requested.
+func TestRedactURLRedactsCredentialQueryParameters(t *testing.T) {
+	cases := []struct{ input, want string }{
+		{
+			"https://github.com/owner/repo?private_token=SECRET",
+			"https://github.com/owner/repo?private_token=REDACTED",
+		},
+		{
+			"https://github.com/owner/repo?ref=main&private_token=SECRET",
+			"https://github.com/owner/repo?ref=main&private_token=REDACTED",
+		},
+		{
+			"https://user:password@github.com/owner/repo?access_token=SECRET",
+			"https://github.com/owner/repo?access_token=REDACTED",
+		},
+		{
+			"https://github.com/owner/repo?depth=1",
+			"https://github.com/owner/repo?depth=1",
+		},
+	}
+	for _, tc := range cases {
+		if got := redactURL(tc.input); got != tc.want {
+			t.Errorf("redactURL(%q) = %q, want %q", tc.input, got, tc.want)
+		}
 	}
 }
 

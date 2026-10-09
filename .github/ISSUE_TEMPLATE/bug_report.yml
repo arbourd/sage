@@ -1,0 +1,93 @@
+name: Bug report
+description: Something sage did wrong — an install, a sync, a removal, or the manifest.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security vulnerabilities here. Use the private channel in
+        [SECURITY.md](https://github.com/spf13/sage/blob/master/SECURITY.md)
+        or open a private advisory:
+        https://github.com/spf13/sage/security/advisories/new
+  - type: textarea
+    id: version
+    attributes:
+      label: Output of `sage version`
+      description: |
+        Run `sage version` (identical to `sage --version`) and paste the whole
+        output. It reports the version, commit, build date, Go version, and
+        whether the build had uncommitted changes.
+      render: text
+      placeholder: |
+        sage version v0.1.0
+          commit:      ...
+          commit date: ...
+          built:       ...
+          go:          ...
+          dirty:       ...
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and architecture
+      description: e.g. Windows 11 x86_64, macOS 15 arm64, Ubuntu 24.04 x86_64.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: The exact command you ran
+      description: Copy it verbatim, including flags such as --agents-dir and --ref.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected to happen
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What actually happened
+      description: Paste the complete output, including any error message.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: manifest
+    attributes:
+      label: The relevant entry from your manifest
+      description: |
+        From `<agents-dir>/sage.yaml`. Remove anything you do not want to share.
+        **Never paste a token, password, or credential-bearing URL** — a URL of
+        the form `https://user:token@host/...` is one. sage refuses those and
+        redacts them in its own output; keep the same discipline here.
+      render: yaml
+    validations:
+      required: false
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: |
+        The smallest sequence that shows the problem. A scratch
+        `--agents-dir` in a temporary directory is usually enough, and keeps
+        your real agents directory out of it.
+      render: shell
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: This is not a security vulnerability (those go through SECURITY.md).
+          required: true
+        - label: I pasted the output of `sage version`.
+          required: true
+        - label: I removed credentials and private paths from anything I pasted.
+          required: true

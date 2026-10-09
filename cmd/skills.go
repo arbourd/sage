@@ -66,7 +66,10 @@ Accepted formats for remote <repo>:
 			return addLocalSource(arg)
 		}
 
-		repo, ref, skillPath := parseRepoArg(arg, addRef, addPath)
+		repo, ref, skillPath, err := parseRepoArg(arg, addRef, addPath)
+		if err != nil {
+			return err
+		}
 		if hasCredentials(repo) {
 			return fmt.Errorf("source URL must not contain credentials: %s", redactURL(repo))
 		}

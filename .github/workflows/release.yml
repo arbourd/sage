@@ -1,0 +1,144 @@
+name: Release
+
+# Snapshot builds run alongside CI on every push and pull request so the
+# release configuration is exercised before a tag exists. Publishing happens
+# only from a pushed `v*` tag: never from a local worktree, and never by hand.
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+
+# Read-only by default; the publish job grants itself the one extra scope it
+# needs.
+permissions:
+  contents: read
+
+env:
+  # Pinned so a release never depends on whatever a maintainer has installed.
+  GORELEASER_VERSION: v2.18.2
+
+jobs:
+  snapshot:
+    name: snapshot / ${{ matrix.os }}
+    # A tag push does not need a snapshot; the publish job covers it.
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # GoReleaser reads the changelog and the commit metadata from git.
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: GoReleaser snapshot
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          # Exact pinned version: no `latest`, no floating range.
+          version: ${{ env.GORELEASER_VERSION }}
+          args: release --snapshot --clean
+
+      # Checksums are only worth publishing if they verify, and they have to
+      # verify on every platform a user might download to.
+      - name: Verify checksums
+        run: go run ./hack/verify-checksums dist
+
+      # Proves the archives report what the release pipeline injected, and that
+      # `sage version` and `sage --version` cannot disagree.
+      # Runs the archive built for this runner, chosen by the toolchain's own
+      # GOOS/GOARCH rather than by the first match under dist: the first match is
+      # likely to be another platform's binary, which cannot be executed here.
+      - name: Report archive build identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          goos=$(go env GOOS)
+          goarch=$(go env GOARCH)
+          case "$goos" in
+            windows) binary=sage.exe ;;
+            *)       binary=sage ;;
+          esac
+          shopt -s nullglob
+          # GoReleaser writes the binary to dist/<name>_<os>_<arch>[_<variant>]/.
+          # A tight pattern rather than a loose one: a loose glob can match an
+          # archive file whose name merely contains the os and arch, and then this
+          # step tries to execute another platform's binary. A pattern with no glob
+          # metacharacter would survive as a literal, so the variant-less form is
+          # checked for existence explicitly instead.
+          matches=(dist/sage_"$goos"_"$goarch"_*/"$binary")
+          if [ "${#matches[@]}" -eq 0 ] && [ -f "dist/sage_${goos}_${goarch}/${binary}" ]; then
+            matches=("dist/sage_${goos}_${goarch}/${binary}")
+          fi
+          if [ "${#matches[@]}" -eq 0 ]; then
+            echo "no $binary built for $goos/$goarch:" >&2
+            find dist -type f >&2
+            exit 1
+          fi
+          bin="${matches[0]}"
+          echo "archive binary: $bin"
+          from_version=$("$bin" version)
+          from_flag=$("$bin" --version)
+          printf '%s\n' "$from_version"
+          if [ "$from_version" != "$from_flag" ]; then
+            echo "sage version and sage --version disagree:" >&2
+            printf '%s\n' "$from_flag" >&2
+            exit 1
+          fi
+
+      - name: Upload snapshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapshot-${{ matrix.os }}
+          path: dist/*
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: publish ${{ github.ref_name }}
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      # The minimum required: create the release and upload its assets.
+      # No id-token, no packages, no attestation.
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Validate release configuration
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: ${{ env.GORELEASER_VERSION }}
+          args: check
+
+      - name: GoReleaser release
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: ${{ env.GORELEASER_VERSION }}
+          # Publishes the archives and checksums.txt to the GitHub release for
+          # this tag.
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # The published assets are verified after upload, so a bad archive is
+      # caught here rather than by a user.
+      - name: Verify published checksums
+        run: go run ./hack/verify-checksums dist

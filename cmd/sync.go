@@ -7,6 +7,11 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// syncPreview is set by `sage sync --preview`: report drift without changing
+// anything. That is the one and only dry-run spelling; no hyphenated "dry"
+// flag is registered anywhere.
+var syncPreview bool
+
 var syncCmd = &cobra.Command{
 	Use:   "sync",
 	Short: "Sync all resources from the manifest",
@@ -21,6 +26,11 @@ var syncCmd = &cobra.Command{
 			fmt.Println("No resources in manifest. Use 'sage add' to add one.")
 			return nil
 		}
+
+		if syncPreview {
+			return runSyncPreview(agentsDir, cfg)
+		}
+
 		tracker := newSkillManifestCollisionTracker()
 
 		type entry struct {
@@ -293,5 +303,6 @@ var syncCmd = &cobra.Command{
 }
 
 func init() {
+	syncCmd.Flags().BoolVar(&syncPreview, "preview", false, "report drift without changing anything (read-only; exits 1 when drift is found)")
 	rootCmd.AddCommand(syncCmd)
 }

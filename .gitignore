@@ -2,12 +2,18 @@
 sage
 sage.exe
 
+# GoReleaser output
+/dist/
+
 # OS files
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Local agent tooling used while working on this repository. None of it is part
+# of the product: `kata init` recreates .kata.toml, RoboRev writes .roborev/,
+# and `git worktree add .worktrees/<ref>` creates .worktrees/.
+.kata.toml
 .kata.local.toml
-# roborev snapshots
 /.roborev/
-# isolated agent worktrees
 /.worktrees/

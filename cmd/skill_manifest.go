@@ -104,54 +104,12 @@ func sanitizeSkillManifestName(name string) (string, bool) {
 }
 
 func rewriteSkillManifestName(data []byte) ([]byte, skillManifestRepair, error) {
-	text := string(data)
-	bom := ""
-	if strings.HasPrefix(text, utf8BOM) {
-		bom = utf8BOM
-		text = strings.TrimPrefix(text, utf8BOM)
-	}
-	newline := ""
-	switch {
-	case strings.HasPrefix(text, "---\r\n"):
-		newline = "\r\n"
-	case strings.HasPrefix(text, "---\n"):
-		newline = "\n"
-	default:
-		return nil, skillManifestRepair{}, fmt.Errorf("SKILL.md is missing YAML frontmatter")
+	bom, block, err := splitSkillFrontmatter(data)
+	if err != nil {
+		return nil, skillManifestRepair{}, err
 	}
 
-	prefix := "---" + newline
-	terminator := newline + "---"
-	search := text[len(prefix):]
-	end := -1
-	terminatorLen := 0
-	for offset := 0; offset < len(search); {
-		idx := strings.Index(search[offset:], terminator)
-		if idx < 0 {
-			break
-		}
-		idx += offset
-		next := idx + len(terminator)
-		switch {
-		case next == len(search):
-			end = len(prefix) + idx
-			terminatorLen = len(terminator)
-		case strings.HasPrefix(search[next:], newline):
-			end = len(prefix) + idx
-			terminatorLen = len(terminator) + len(newline)
-		}
-		if end >= 0 {
-			break
-		}
-		offset = next
-	}
-	if end < 0 {
-		return nil, skillManifestRepair{}, fmt.Errorf("SKILL.md frontmatter is not terminated")
-	}
-
-	frontmatter := text[:end+terminatorLen]
-	body := text[end+terminatorLen:]
-	original, lineIndex, style, err := parseSkillManifestName(text[len(prefix):end])
+	original, lineIndex, style, err := parseSkillManifestName(block.yamlText)
 	if err != nil {
 		return nil, skillManifestRepair{}, err
 	}
@@ -167,7 +125,7 @@ func rewriteSkillManifestName(data []byte) ([]byte, skillManifestRepair, error) 
 		}, nil
 	}
 
-	lines := strings.Split(frontmatter, newline)
+	lines := strings.Split(block.raw, block.newline)
 	if lineIndex <= 0 || lineIndex >= len(lines) {
 		return nil, skillManifestRepair{}, fmt.Errorf("skill manifest name line %d is out of range", lineIndex)
 	}
@@ -176,12 +134,101 @@ func rewriteSkillManifestName(data []byte) ([]byte, skillManifestRepair, error) 
 		return nil, skillManifestRepair{}, err
 	}
 	lines[lineIndex] = rewrittenLine
-	rewritten := bom + strings.Join(lines, newline) + body
+	rewritten := bom + strings.Join(lines, block.newline) + block.body
 	return []byte(rewritten), skillManifestRepair{
 		Applied:       true,
 		OriginalName:  original,
 		SanitizedName: sanitized,
 	}, nil
+}
+
+// skillFrontmatterBlock is a located YAML frontmatter block. raw is the whole
+// block including both delimiter lines; yamlText is just the YAML between them;
+// body is everything after the closing delimiter.
+type skillFrontmatterBlock struct {
+	raw      string
+	yamlText string
+	body     string
+	newline  string
+}
+
+// splitSkillFrontmatter locates the YAML frontmatter block in SKILL.md data and
+// returns it together with any leading byte-order mark. It is the single place
+// that recognises the --- delimiters, so name repair and read-only validation
+// cannot drift apart. A document without delimiters, or with an unterminated
+// block, is an error.
+func splitSkillFrontmatter(data []byte) (bom string, block skillFrontmatterBlock, err error) {
+	text := string(data)
+	if strings.HasPrefix(text, utf8BOM) {
+		bom = utf8BOM
+		text = strings.TrimPrefix(text, utf8BOM)
+	}
+	switch {
+	case strings.HasPrefix(text, "---\r\n"):
+		block.newline = "\r\n"
+	case strings.HasPrefix(text, "---\n"):
+		block.newline = "\n"
+	default:
+		return bom, skillFrontmatterBlock{}, fmt.Errorf("SKILL.md is missing YAML frontmatter")
+	}
+
+	prefix := "---" + block.newline
+	terminator := block.newline + "---"
+	search := text[len(prefix):]
+	end := -1
+	terminatorLen := 0
+	for offset := 0; offset < len(search); {
+		idx := strings.Index(search[offset:], terminator)
+		if idx < 0 {
+			break
+		}
+		idx += offset
+		next := idx + len(terminator)
+		switch {
+		case next == len(search):
+			end = len(prefix) + idx
+			terminatorLen = len(terminator)
+		case strings.HasPrefix(search[next:], block.newline):
+			end = len(prefix) + idx
+			terminatorLen = len(terminator) + len(block.newline)
+		}
+		if end >= 0 {
+			break
+		}
+		offset = next
+	}
+	if end < 0 {
+		return bom, skillFrontmatterBlock{}, fmt.Errorf("SKILL.md frontmatter is not terminated")
+	}
+
+	block.raw = text[:end+terminatorLen]
+	block.yamlText = text[len(prefix):end]
+	block.body = text[end+terminatorLen:]
+	return bom, block, nil
+}
+
+// parseSkillFrontmatter parses the YAML frontmatter of a SKILL.md into a map
+// from top-level key to its value node, so a caller can inspect arbitrary keys
+// (allowed-tools, for example) without adding a second frontmatter parser. It
+// errors when the delimiters are missing or the frontmatter is not a mapping.
+func parseSkillFrontmatter(data []byte) (map[string]*yaml.Node, error) {
+	_, block, err := splitSkillFrontmatter(data)
+	if err != nil {
+		return nil, err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(block.yamlText), &doc); err != nil {
+		return nil, fmt.Errorf("SKILL.md frontmatter is invalid YAML: %w", err)
+	}
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("SKILL.md frontmatter is not a mapping")
+	}
+	root := doc.Content[0]
+	m := make(map[string]*yaml.Node, len(root.Content)/2)
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		m[root.Content[i].Value] = root.Content[i+1]
+	}
+	return m, nil
 }
 
 func parseSkillManifestName(frontmatter string) (string, int, yaml.Style, error) {

@@ -1,0 +1,451 @@
+package cmd
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing/object"
+)
+
+// --- fixtures ---------------------------------------------------------------
+
+// previewGitFixture is a real (file-path) git repository the preview tests
+// clone through cloneRepo, matching the fixture pattern used by clone_test.go.
+type previewGitFixture struct {
+	t    *testing.T
+	dir  string
+	repo *git.Repository
+	wt   *git.Worktree
+}
+
+func newPreviewGitFixture(t *testing.T) *previewGitFixture {
+	t.Helper()
+	dir := t.TempDir()
+	repo, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &previewGitFixture{t: t, dir: dir, repo: repo, wt: wt}
+}
+
+// write creates or overwrites a file relative to the repo root and commits it.
+func (g *previewGitFixture) write(rel, content string) {
+	g.t.Helper()
+	full := filepath.Join(g.dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		g.t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		g.t.Fatal(err)
+	}
+	g.commit(rel)
+}
+
+// remove deletes a tracked file and commits the deletion.
+func (g *previewGitFixture) remove(rel string) {
+	g.t.Helper()
+	if _, err := g.wt.Remove(rel); err != nil {
+		g.t.Fatal(err)
+	}
+	g.commit("")
+}
+
+func (g *previewGitFixture) commit(rel string) {
+	g.t.Helper()
+	if rel != "" {
+		if _, err := g.wt.Add(rel); err != nil {
+			g.t.Fatal(err)
+		}
+	}
+	sig := &object.Signature{Name: "tester", Email: "tester@example.com", When: time.Now()}
+	if _, err := g.wt.Commit("update "+rel, &git.CommitOptions{Author: sig, Committer: sig}); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+// previewInstall installs a remote resource exactly the way `sage add` does,
+// using a real clone plus the production install path.
+func previewInstall(t *testing.T, agentsDir, repo, name, path string, kind ResourceKind) {
+	t.Helper()
+	tmp, err := cloneRepo(repo, "")
+	if err != nil {
+		t.Fatalf("clone %s: %v", repo, err)
+	}
+	defer os.RemoveAll(tmp)
+
+	txns, err := syncResourceFromDir(agentsDir, kind, tmp, Resource{Name: name, Repo: repo, Path: path})
+	if err != nil {
+		t.Fatalf("install %s: %v", name, err)
+	}
+	if err := commitAll(txns); err != nil {
+		t.Fatalf("commit %s: %v", name, err)
+	}
+}
+
+const previewSkillManifest = "---\nname: %s\ndescription: a skill for preview tests\n---\nbody of %s\n"
+
+// --- truth table ------------------------------------------------------------
+
+// TestSyncPreviewTruthTable pins every per-resource verdict against a real
+// go-git fixture, asserted as typed data rather than scraped stdout.
+func TestSyncPreviewTruthTable(t *testing.T) {
+	t.Run("identical", func(t *testing.T) {
+		agentsDir := t.TempDir()
+		fx := newPreviewGitFixture(t)
+		fx.write("skill-a/SKILL.md", fmt.Sprintf(previewSkillManifest, "skill-a", "skill-a"))
+		previewInstall(t, agentsDir, fx.dir, "skill-a", "skill-a", KindSkill)
+
+		cfg := &Config{Skills: []Resource{{Name: "skill-a", Repo: fx.dir, Path: "skill-a"}}}
+		entries, summary := buildSyncPlan(agentsDir, cfg)
+
+		requireSingleStatus(t, entries, syncPlanIdentical)
+		if summary.Identical != 1 || summary.Drift() {
+			t.Fatalf("summary = %+v, want one identical and no drift", summary)
+		}
+	})
+
+	t.Run("changed", func(t *testing.T) {
+		agentsDir := t.TempDir()
+		fx := newPreviewGitFixture(t)
+		fx.write("skill-a/SKILL.md", fmt.Sprintf(previewSkillManifest, "skill-a", "one"))
+		previewInstall(t, agentsDir, fx.dir, "skill-a", "skill-a", KindSkill)
+
+		fx.write("skill-a/SKILL.md", fmt.Sprintf(previewSkillManifest, "skill-a", "two"))
+
+		cfg := &Config{Skills: []Resource{{Name: "skill-a", Repo: fx.dir, Path: "skill-a"}}}
+		entries, summary := buildSyncPlan(agentsDir, cfg)
+
+		requireSingleStatus(t, entries, syncPlanChanged)
+		if summary.Changed != 1 || !summary.Drift() {
+			t.Fatalf("summary = %+v, want one changed and drift", summary)
+		}
+	})
+
+	t.Run("new", func(t *testing.T) {
+		agentsDir := t.TempDir()
+		fx := newPreviewGitFixture(t)
+		fx.write("skill-a/SKILL.md", fmt.Sprintf(previewSkillManifest, "skill-a", "skill-a"))
+		// Deliberately not installed.
+
+		cfg := &Config{Skills: []Resource{{Name: "skill-a", Repo: fx.dir, Path: "skill-a"}}}
+		entries, summary := buildSyncPlan(agentsDir, cfg)
+
+		requireSingleStatus(t, entries, syncPlanNew)
+		if summary.New != 1 || !summary.Drift() {
+			t.Fatalf("summary = %+v, want one new and drift", summary)
+		}
+	})
+
+	t.Run("removed", func(t *testing.T) {
+		agentsDir := t.TempDir()
+		fx := newPreviewGitFixture(t)
+		fx.write("skill-a/SKILL.md", fmt.Sprintf(previewSkillManifest, "skill-a", "skill-a"))
+		fx.write("skill-a/extra.txt", "extra file\n")
+		previewInstall(t, agentsDir, fx.dir, "skill-a", "skill-a", KindSkill)
+
+		// The installed copy keeps extra.txt; the source dropped it.
+		fx.remove("skill-a/extra.txt")
+
+		cfg := &Config{Skills: []Resource{{Name: "skill-a", Repo: fx.dir, Path: "skill-a"}}}
+		entries, summary := buildSyncPlan(agentsDir, cfg)
+
+		requireSingleStatus(t, entries, syncPlanRemoved)
+		if summary.Removed != 1 || !summary.Drift() {
+			t.Fatalf("summary = %+v, want one removed and drift", summary)
+		}
+	})
+
+	t.Run("live", func(t *testing.T) {
+		agentsDir := t.TempDir()
+		local := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(local, "live"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := &Config{Skills: []Resource{{Name: "live", LocalPath: local, Path: "live"}}}
+		entries, summary := buildSyncPlan(agentsDir, cfg)
+
+		requireSingleStatus(t, entries, syncPlanLive)
+		if summary.Live != 1 || summary.Drift() {
+			t.Fatalf("summary = %+v, want one live and no drift", summary)
+		}
+	})
+}
+
+func requireSingleStatus(t *testing.T, entries []syncPlanEntry, want syncPlanStatus) {
+	t.Helper()
+	if len(entries) != 1 {
+		t.Fatalf("got %d plan entries, want 1: %+v", len(entries), entries)
+	}
+	e := entries[0]
+	if e.Err != nil {
+		t.Fatalf("entry has an unexpected error: %v", e.Err)
+	}
+	if e.Status != want {
+		t.Fatalf("status = %q, want %q (entry %+v)", e.Status, want, e)
+	}
+}
+
+// --- output -----------------------------------------------------------------
+
+func TestPrintSyncPlanShowsEveryStatusAndTrailer(t *testing.T) {
+	entries := []syncPlanEntry{
+		{Kind: KindSkill, Name: "a", Source: "repo-a", Status: syncPlanChanged},
+		{Kind: KindAgent, Name: "b", Source: "repo-b", Status: syncPlanIdentical},
+		{Kind: KindTask, Name: "c", Source: "repo-c", Status: syncPlanNew},
+		{Kind: KindMemory, Name: "d", Source: "repo-d", Status: syncPlanRemoved},
+		{Kind: KindSkill, Name: "e", Source: "/local/e", Status: syncPlanLive},
+	}
+	summary := syncPlanSummary{Changed: 1, Identical: 1, New: 1, Removed: 1, Live: 1}
+
+	out := captureStdout(t, func() { printSyncPlan(entries, summary) })
+
+	for _, want := range []string{
+		"changed skill a (repo-a)",
+		"identical agent b (repo-b)",
+		"new task c (repo-c)",
+		"removed memory d (repo-d)",
+		"live skill e (/local/e)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+	trailer := "Summary: 1 changed, 1 identical, 1 new, 1 removed, 1 live. Preview only - nothing changed."
+	if !strings.Contains(out, trailer) {
+		t.Errorf("output missing trailer %q:\n%s", trailer, out)
+	}
+}
+
+// --- exit codes (return value) ----------------------------------------------
+
+func TestSyncPreviewExitCodes(t *testing.T) {
+	t.Run("clean returns nil", func(t *testing.T) {
+		agentsDir := t.TempDir()
+		fx := newPreviewGitFixture(t)
+		fx.write("skill-a/SKILL.md", fmt.Sprintf(previewSkillManifest, "skill-a", "skill-a"))
+		previewInstall(t, agentsDir, fx.dir, "skill-a", "skill-a", KindSkill)
+
+		cfg := &Config{Skills: []Resource{{Name: "skill-a", Repo: fx.dir, Path: "skill-a"}}}
+		captureStdout(t, func() {
+			if err := runSyncPreview(agentsDir, cfg); err != nil {
+				t.Fatalf("clean preview returned an error: %v", err)
+			}
+		})
+	})
+
+	t.Run("drift returns an error", func(t *testing.T) {
+		agentsDir := t.TempDir()
+		fx := newPreviewGitFixture(t)
+		fx.write("skill-a/SKILL.md", fmt.Sprintf(previewSkillManifest, "skill-a", "one"))
+		previewInstall(t, agentsDir, fx.dir, "skill-a", "skill-a", KindSkill)
+		fx.write("skill-a/SKILL.md", fmt.Sprintf(previewSkillManifest, "skill-a", "two"))
+
+		cfg := &Config{Skills: []Resource{{Name: "skill-a", Repo: fx.dir, Path: "skill-a"}}}
+		captureStdout(t, func() {
+			if err := runSyncPreview(agentsDir, cfg); err == nil {
+				t.Fatal("drifted preview returned nil, want an error")
+			}
+		})
+	})
+
+	t.Run("clone failure returns an error", func(t *testing.T) {
+		agentsDir := t.TempDir()
+		missing := filepath.Join(t.TempDir(), "no-such-repo")
+		cfg := &Config{Skills: []Resource{{Name: "ghost", Repo: missing, Path: "ghost"}}}
+
+		entries, summary := buildSyncPlan(agentsDir, cfg)
+		if len(entries) != 1 || entries[0].Err == nil {
+			t.Fatalf("expected one errored entry, got %+v", entries)
+		}
+		if entries[0].Status != "" {
+			t.Fatalf("an errored entry must carry no status, got %q", entries[0].Status)
+		}
+		if summary.Failed != 1 {
+			t.Fatalf("summary.Failed = %d, want 1", summary.Failed)
+		}
+		captureStdout(t, func() {
+			if err := runSyncPreview(agentsDir, cfg); err == nil {
+				t.Fatal("clone failure returned nil, want an error")
+			}
+		})
+	})
+}
+
+func TestSyncPreviewEmptyManifestExitsZero(t *testing.T) {
+	dir := t.TempDir()
+	prevAgents, prevPreview := agentsDir, syncPreview
+	agentsDir = dir
+	syncPreview = true
+	t.Cleanup(func() { agentsDir = prevAgents; syncPreview = prevPreview })
+
+	out := captureStdout(t, func() {
+		if err := syncCmd.RunE(syncCmd, nil); err != nil {
+			t.Fatalf("sync --preview on an empty manifest returned an error: %v", err)
+		}
+	})
+	if !strings.Contains(out, "No resources") {
+		t.Errorf("empty-manifest output = %q, want the existing 'No resources' notice", out)
+	}
+}
+
+// --- mutation guarantee -----------------------------------------------------
+
+// TestSyncPreviewDoesNotMutate asserts the strongest promise of --preview: a
+// drifted fixture is reported, yet the installed tree, the manifest, and the
+// temporary clone all end exactly as they began.
+func TestSyncPreviewDoesNotMutate(t *testing.T) {
+	agentsDir := t.TempDir()
+	fx := newPreviewGitFixture(t)
+	fx.write("skill-a/SKILL.md", fmt.Sprintf(previewSkillManifest, "skill-a", "one"))
+	previewInstall(t, agentsDir, fx.dir, "skill-a", "skill-a", KindSkill)
+
+	// Record the manifest the way `sage add` would have.
+	cfg := &Config{Skills: []Resource{{Name: "skill-a", Repo: fx.dir, Path: "skill-a"}}}
+	if err := cfg.Save(agentsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drift: upstream moves on.
+	fx.write("skill-a/SKILL.md", fmt.Sprintf(previewSkillManifest, "skill-a", "two"))
+
+	treeBefore := previewTreeHash(t, agentsDir)
+	manifestBefore, err := os.ReadFile(filepath.Join(agentsDir, "sage.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var cloneDirs []string
+	prevHook := testPreviewClone
+	testPreviewClone = func(repo, ref string) (string, error) {
+		dir, err := cloneRepo(repo, ref)
+		cloneDirs = append(cloneDirs, dir)
+		return dir, err
+	}
+	t.Cleanup(func() { testPreviewClone = prevHook })
+
+	captureStdout(t, func() {
+		if err := runSyncPreview(agentsDir, cfg); err == nil {
+			t.Fatal("drifted preview returned nil, want an error")
+		}
+	})
+
+	if treeAfter := previewTreeHash(t, agentsDir); treeAfter != treeBefore {
+		t.Errorf("preview mutated the agents tree:\n%s -> %s", treeBefore, treeAfter)
+	}
+	manifestAfter, err := os.ReadFile(filepath.Join(agentsDir, "sage.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(manifestBefore, manifestAfter) {
+		t.Errorf("preview rewrote sage.yaml:\n%s\n->\n%s", manifestBefore, manifestAfter)
+	}
+	if len(cloneDirs) == 0 {
+		t.Fatal("no clone was observed; the fixture is not exercising the remote path")
+	}
+	for _, dir := range cloneDirs {
+		if _, err := os.Lstat(dir); err == nil {
+			t.Errorf("preview left its clone behind: %s", dir)
+		}
+	}
+}
+
+// --- flag safety ------------------------------------------------------------
+
+func TestSyncPreviewFlagRegisteredAndNoDryRun(t *testing.T) {
+	if f := syncCmd.Flags().Lookup("preview"); f == nil {
+		t.Fatal("sync does not register --preview")
+	}
+	// Build the forbidden name from parts so this source file never contains
+	// the literal flag spelling, while still failing if any flag matches it.
+	forbidden := "dry" + "-" + "run"
+	if f := syncCmd.Flags().Lookup(forbidden); f != nil {
+		t.Fatalf("sync exposes the %q flag; the only dry-run spelling is --preview", forbidden)
+	}
+}
+
+// --- helpers ----------------------------------------------------------------
+
+// previewTreeHash digests a directory the same way the e2e tests do, so a
+// preview run can be shown to leave links, directories, file modes, and file
+// contents byte-for-byte unchanged.
+func previewTreeHash(t *testing.T, root string) string {
+	t.Helper()
+
+	var lines []string
+	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, rerr := filepath.Rel(root, path)
+		if rerr != nil {
+			return rerr
+		}
+		rel = filepath.ToSlash(rel)
+
+		info, lerr := os.Lstat(path)
+		if lerr != nil {
+			return lerr
+		}
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			target, terr := os.Readlink(path)
+			if terr != nil {
+				return terr
+			}
+			lines = append(lines, fmt.Sprintf("link %s -> %s", rel, filepath.ToSlash(target)))
+		case d.IsDir():
+			lines = append(lines, fmt.Sprintf("dir  %s %o", rel, info.Mode().Perm()))
+		default:
+			sum, herr := previewHashFile(path)
+			if herr != nil {
+				return herr
+			}
+			lines = append(lines, fmt.Sprintf("file %s %o %s", rel, info.Mode().Perm(), sum))
+		}
+		return nil
+	})
+	if walkErr != nil {
+		if os.IsNotExist(walkErr) {
+			return "absent"
+		}
+		t.Fatalf("hashing %s: %v", root, walkErr)
+	}
+	sort.Strings(lines)
+
+	h := sha256.New()
+	for _, line := range lines {
+		io.WriteString(h, line)
+		io.WriteString(h, "\n")
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func previewHashFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}

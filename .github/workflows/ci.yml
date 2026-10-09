@@ -51,6 +51,13 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      # Named separately from `go test` below so a regression in the real CLI
+      # cycle is obvious in the log. The same tests also run as part of
+      # `go test ./...`; they build the binary and drive it against a temporary
+      # HOME, so they never touch the runner's own ~/.agents or ~/.gemini.
+      - name: end-to-end CLI cycle
+        run: go test -count=1 ./e2e/...
+
       - name: go test
         run: go test -count=1 ./...
 
