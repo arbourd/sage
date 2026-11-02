@@ -2,11 +2,13 @@ package cmd
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // syncPlanStatus is the drift verdict for one tracked resource under
@@ -80,10 +82,82 @@ var testPreviewClone func(repo, ref string) (string, error)
 // buildSyncPlan computes the drift report for every tracked resource without
 // writing anything. Local (symlinked) resources are live; remote resources are
 // cloned at their tracked ref and compared against the installed subtree, with
-// each (repo, ref) cloned at most once.
-func buildSyncPlan(agentsDir string, cfg *Config) ([]syncPlanEntry, syncPlanSummary) {
+// each (repo, ref) cloned at most once. Optional filters narrow the input set
+// (used by `sage sync <selector> --preview`); a resource must pass every
+// filter to appear in the report.
+func localPreviewSource(r Resource) (string, string, error) {
+	resolved, err := resolveLocalPath(r.LocalPath)
+	if err != nil {
+		return "", "", err
+	}
+	src := resolved
+	if r.Path != "" && r.Path != "." {
+		src = filepath.Join(resolved, filepath.FromSlash(r.Path))
+	}
+	return resolved, src, nil
+}
+
+func localPreviewStatus(agentsDir string, kind ResourceKind, r Resource, src string) (syncPlanStatus, error) {
+	if _, err := os.Stat(src); err != nil {
+		return "", fmt.Errorf("local source not found: %w", err)
+	}
+	dest, err := containedResourceDestination(agentsDir, kind, r.Name)
+	if err != nil {
+		return "", err
+	}
+	candidates := []string{dest}
+	if kind == KindMemory {
+		candidates = append(candidates, dest+".md")
+	}
+	for _, cand := range candidates {
+		fi, err := os.Lstat(cand)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			if kind == KindSkill && fi.IsDir() {
+				if ok, _ := isLocalMirroredSkillInstallManagedBySage(cand); ok {
+					return syncPlanLive, nil
+				}
+			}
+			return "", fmt.Errorf("destination exists as file or directory, not symlink: %s", cand)
+		}
+		if _, err := os.Stat(cand); err != nil {
+			if os.IsNotExist(err) {
+				return "", fmt.Errorf("broken symlink at %s", cand)
+			}
+			return "", err
+		}
+		target, err := os.Readlink(cand)
+		if err == nil {
+			absTarget := target
+			if !filepath.IsAbs(target) {
+				absTarget = filepath.Join(filepath.Dir(cand), target)
+			}
+			if filepath.Clean(absTarget) != filepath.Clean(src) {
+				return syncPlanChanged, nil
+			}
+		}
+		return syncPlanLive, nil
+	}
+	return syncPlanNew, nil
+}
+
+func buildSyncPlan(agentsDir string, cfg *Config, filters ...resourceFilter) ([]syncPlanEntry, syncPlanSummary) {
 	var entries []syncPlanEntry
 	var summary syncPlanSummary
+
+	keep := func(r Resource) bool {
+		for _, f := range filters {
+			if f != nil && !f(r) {
+				return false
+			}
+		}
+		return true
+	}
 
 	type kindRes struct {
 		kind ResourceKind
@@ -93,14 +167,24 @@ func buildSyncPlan(agentsDir string, cfg *Config) ([]syncPlanEntry, syncPlanSumm
 
 	appendKind := func(kind ResourceKind, rs []Resource) {
 		for _, r := range rs {
+			if !keep(r) {
+				continue
+			}
 			if r.LocalPath != "" {
-				entries = append(entries, syncPlanEntry{
-					Kind:   kind,
-					Name:   r.Name,
-					Source: r.LocalPath,
-					Status: syncPlanLive,
-				})
-				summary.add(syncPlanLive)
+				_, src, rerr := localPreviewSource(r)
+				if rerr != nil {
+					entries = append(entries, syncPlanEntry{Kind: kind, Name: r.Name, Source: r.LocalPath, Err: rerr})
+					summary.Failed++
+					continue
+				}
+				status, serr := localPreviewStatus(agentsDir, kind, r, src)
+				if serr != nil {
+					entries = append(entries, syncPlanEntry{Kind: kind, Name: r.Name, Source: r.LocalPath, Err: serr})
+					summary.Failed++
+					continue
+				}
+				entries = append(entries, syncPlanEntry{Kind: kind, Name: r.Name, Source: r.LocalPath, Status: status})
+				summary.add(status)
 				continue
 			}
 			remote = append(remote, kindRes{kind, r})
@@ -303,27 +387,183 @@ func hashResourceFile(path string) ([sha256.Size]byte, error) {
 	return sum, nil
 }
 
+// previewSymbol returns the colored glyph for a status, used as the first
+// column of the preview grid. Color is layered on the glyph+word pair via
+// the word's existing colorStatus, so every line passes the cli-style
+// "color is enhancement, never information" rule: the symbol+word pair is
+// legible when color is stripped.
+func previewSymbol(st syncPlanStatus) string {
+	switch st {
+	case syncPlanChanged:
+		return colorize("●", ansiYellow)
+	case syncPlanNew:
+		return colorize("●", ansiGreen)
+	case syncPlanRemoved:
+		return colorize("●", ansiRed)
+	case syncPlanLive:
+		return colorize("●", ansiCyan)
+	case syncPlanIdentical:
+		return colorize("○", ansiDim)
+	default:
+		return colorize("●", ansiDim)
+	}
+}
+
+// headerRule returns a thin rule sized to the preview's widest data row so
+// the header reads as one visual block.
+func previewRule(entries []syncPlanEntry) string {
+	w := 0
+	for _, e := range entries {
+		n := len(string(e.Status)) + 1 + len(string(e.Kind)) + 1 + len(e.Name) + 3 + len(e.Source) + 1
+		if e.Err != nil {
+			n += 2 + len(e.Err.Error())
+		}
+		if n > w {
+			w = n
+		}
+	}
+	if w < 48 {
+		w = 48
+	}
+	if w > 120 {
+		w = 120
+	}
+	return colorize(strings.Repeat("─", w), ansiDim)
+}
+
 // printSyncPlan renders the report. One line per resource, then a summary
 // trailer that states the run changed nothing.
 func printSyncPlan(entries []syncPlanEntry, summary syncPlanSummary) {
+	if len(entries) == 0 {
+		fmt.Printf("Summary: %d changed, %d identical, %d new, %d removed, %d live. Preview only — nothing changed.\n",
+			summary.Changed, summary.Identical, summary.New, summary.Removed, summary.Live)
+		return
+	}
+	// Column widths so NAME/KIND/SOURCE scan as a table at a glance.
+	kindW, nameW := 0, 0
+	for _, e := range entries {
+		if l := len(string(e.Kind)); l > kindW {
+			kindW = l
+		}
+		if l := len(e.Name); l > nameW {
+			nameW = l
+		}
+	}
+	// Stable column order: STATUS  KIND  NAME  SOURCE — status first so drift
+	// pops in a vertical scan (F-pattern), name is the actor, source is context.
 	for _, e := range entries {
 		if e.Err != nil {
-			fmt.Printf("error %s %s (%s): %s\n", e.Kind, e.Name, e.Source, e.Err)
+			fmt.Printf("%s %-9s  %-*s  %-*s  %s\n",
+				colorCross(),
+				colorize("failed", ansiRed),
+				kindW, e.Kind,
+				nameW, e.Name,
+				e.Source)
+			fmt.Printf("   %s\n", colorize("↳ "+e.Err.Error(), ansiDim))
 			continue
 		}
-		fmt.Printf("%s %s %s (%s)\n", e.Status, e.Kind, e.Name, e.Source)
+		fmt.Printf("%s %-9s  %-*s  %-*s  %s\n",
+			previewSymbol(e.Status),
+			colorStatus(e.Status),
+			kindW, e.Kind,
+			nameW, e.Name,
+			e.Source)
 	}
-	fmt.Printf("Summary: %d changed, %d identical, %d new, %d removed, %d live. Preview only - nothing changed.\n",
-		summary.Changed, summary.Identical, summary.New, summary.Removed, summary.Live)
+	fmt.Println(previewRule(entries))
+	if summary.Drift() || summary.Failed > 0 {
+		fmt.Printf("Drift: %d changed · %d new · %d removed", summary.Changed, summary.New, summary.Removed)
+		if summary.Failed > 0 {
+			fmt.Printf(" · %d failed", summary.Failed)
+		}
+		fmt.Printf(" — preview only, nothing changed. Run sage sync to apply.\n")
+	} else {
+		fmt.Printf("All up to date: %d identical · %d live — preview only, nothing changed.\n", summary.Identical, summary.Live)
+	}
+}
+
+// syncPreviewJSONEntry is one row of the JSON preview report.
+type syncPreviewJSONEntry struct {
+	Kind   ResourceKind   `json:"kind"`
+	Name   string         `json:"name"`
+	Source string         `json:"source"`
+	Status syncPlanStatus `json:"status,omitempty"`
+	Error  string         `json:"error,omitempty"`
+}
+
+// syncPreviewJSONOutput is the stable machine-readable shape of
+// `sage sync --preview --json`. Entries mirrors buildSyncPlan output; summary
+// mirrors syncPlanSummary; drift mirrors Drift(). Keys are additive-only.
+type syncPreviewJSONOutput struct {
+	Entries []syncPreviewJSONEntry `json:"entries"`
+	Summary syncPreviewJSONSummary `json:"summary"`
+	Drift   bool                   `json:"drift"`
+}
+
+type syncPreviewJSONSummary struct {
+	Changed   int `json:"changed"`
+	Identical int `json:"identical"`
+	New       int `json:"new"`
+	Removed   int `json:"removed"`
+	Live      int `json:"live"`
+	Failed    int `json:"failed"`
+}
+
+func printSyncPlanJSON(entries []syncPlanEntry, summary syncPlanSummary) {
+	je := make([]syncPreviewJSONEntry, 0, len(entries))
+	for _, e := range entries {
+		row := syncPreviewJSONEntry{Kind: e.Kind, Name: e.Name, Source: e.Source}
+		if e.Err != nil {
+			row.Error = e.Err.Error()
+		} else {
+			row.Status = e.Status
+		}
+		je = append(je, row)
+	}
+	out := syncPreviewJSONOutput{
+		Entries: je,
+		Summary: syncPreviewJSONSummary{
+			Changed:   summary.Changed,
+			Identical: summary.Identical,
+			New:       summary.New,
+			Removed:   summary.Removed,
+			Live:      summary.Live,
+			Failed:    summary.Failed,
+		},
+		Drift: summary.Drift(),
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(out)
 }
 
 // runSyncPreview prints the drift report and returns an error when there is
 // something to do: any drift, or any resource that could not be inspected.
-// It never writes.
-func runSyncPreview(agentsDir string, cfg *Config) error {
-	entries, summary := buildSyncPlan(agentsDir, cfg)
-	printSyncPlan(entries, summary)
+// It never writes. Optional filters restrict the report to a selection, so
+// drift outside the selection does not affect the exit status. When asJSON is
+// true the report is rendered as stable JSON; otherwise the human table is
+// used.
+func runSyncPreview(agentsDir string, cfg *Config, args ...any) error {
+	return runSyncPreviewWithJSON(agentsDir, cfg, false, args...)
+}
 
+func runSyncPreviewWithJSON(agentsDir string, cfg *Config, asJSON bool, args ...any) error {
+	var filters []resourceFilter
+	for _, a := range args {
+		switch v := a.(type) {
+		case bool:
+			asJSON = v
+		case resourceFilter:
+			filters = append(filters, v)
+		case func(Resource) bool:
+			filters = append(filters, resourceFilter(v))
+		}
+	}
+	entries, summary := buildSyncPlan(agentsDir, cfg, filters...)
+	if asJSON {
+		printSyncPlanJSON(entries, summary)
+	} else {
+		printSyncPlan(entries, summary)
+	}
 	if summary.Failed > 0 {
 		return fmt.Errorf("%d resource(s) failed to preview", summary.Failed)
 	}

@@ -26,9 +26,11 @@ var listCmd = &cobra.Command{
 			return printJSON(cfg)
 		}
 
-		total := len(cfg.Skills) + len(cfg.Agents) + len(cfg.Tasks) + len(cfg.Memories)
+		total := len(cfg.Skills) + len(cfg.Agents) + len(cfg.Tasks) + len(cfg.Memories) + len(cfg.Commands)
 		if total == 0 {
 			fmt.Println("No resources in manifest. Use 'sage add' to add one.")
+			fmt.Println()
+			fmt.Println(emptyOnboardingHint())
 			return nil
 		}
 
@@ -38,9 +40,50 @@ var listCmd = &cobra.Command{
 		printGroup(w, "Agents", cfg.Agents)
 		printGroup(w, "Tasks", cfg.Tasks)
 		printGroup(w, "Memories", cfg.Memories)
+		printGroup(w, "Commands", cfg.Commands)
 
-		return w.Flush()
+		if err := w.Flush(); err != nil {
+			return err
+		}
+		fmt.Println()
+		fmt.Println("  → sage show <name> to open · sage sync --preview to check drift")
+		return nil
 	},
+}
+
+// emptyOnboardingHint is printed under every "No resources in manifest" empty
+// state (list, sync, sync --preview — the global empty states). It turns the
+// dead-end message into a one-copy-paste path to <60s "aha": a starter local
+// or remote add. The function itself contains no IO — callers decide whether to
+// print it (human mode) or suppress it (JSON mode) — so the manifest-empty
+// message remains trivially greppable.
+func emptyOnboardingHint() string {
+	if local := localDiscoveryHint(); local != "" {
+		return local + "\n\nOr try a remote starter:\n  sage add spf13/go-skills/go    # starter skills (preview first: sage add spf13/go-skills/go --preview)"
+	}
+	return "Get started:\n  sage add spf13/go-skills/go    # starter skills (preview first: sage add spf13/go-skills/go --preview)"
+}
+
+// localDiscoveryHint probes the current working directory for installable
+// resources. When found it returns a 1-click "sage add ." hint so a user
+// who already has local skills/agents in their checkout hits Aha without a
+// network fetch. Empty string means nothing discoverable — the caller falls
+// back to the remote starter. Errors are swallowed so a broken cwd never
+// blocks the empty-state message.
+func localDiscoveryHint() string {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	kinds, err := detectKinds(cwd)
+	if err != nil {
+		return ""
+	}
+	summary := kindSummary(kinds)
+	if summary == "" {
+		return ""
+	}
+	return fmt.Sprintf("Found %s in the current directory — try:\n  sage add . --preview  # preview without writing\n  sage add .             # install", summary)
 }
 
 // listOutput is the stable machine-readable shape of `sage list --json`. Every

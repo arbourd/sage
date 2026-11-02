@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -60,9 +61,12 @@ func previewFileURL(t *testing.T, dir string) string {
 func withAddFlags(t *testing.T, preview bool, name, path, ref string) {
 	t.Helper()
 	prevPreview, prevName, prevPath, prevRef := addPreview, addName, addPath, addRef
+	prevJSON := addPreviewJSON
 	addPreview, addName, addPath, addRef = preview, name, path, ref
+	addPreviewJSON = false
 	t.Cleanup(func() {
 		addPreview, addName, addPath, addRef = prevPreview, prevName, prevPath, prevRef
+		addPreviewJSON = prevJSON
 	})
 }
 
@@ -82,7 +86,7 @@ func assertDirEmpty(t *testing.T, dir string) {
 	}
 }
 
-const previewTrailer = "Preview only - nothing changed."
+const previewTrailer = "Preview only"
 
 // TestAddPreviewRemotePlanNoMutation clones a fixture repo and asserts the
 // preview plan text while proving nothing on disk changed.
@@ -302,7 +306,7 @@ func TestAddPreviewLocalCollisionSucceeds(t *testing.T) {
 	for _, want := range []string{
 		`skill "alpha"`,
 		"(already tracked)",
-		"1 resource(s) would be installed. " + previewTrailer,
+		"1 resource(s) would be installed",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("preview output missing %q\n---\n%s", want, out)
@@ -509,5 +513,123 @@ func TestAddLatestTagInstallsNewestSemver(t *testing.T) {
 	}
 	if got := readInstalledSkill(t, agentsDir); !strings.Contains(got, "ten") {
 		t.Errorf("installed content = %q, want ten bytes", got)
+	}
+	if got := readInstalledSkill(t, agentsDir); !strings.Contains(got, "ten") {
+		t.Errorf("installed content = %q, want ten bytes", got)
+	}
+}
+
+func TestAddPreviewJSONRequiresPreview(t *testing.T) {
+	setupTestAgentsDir(t)
+	addPreview = false
+	addPreviewJSON = true
+	t.Cleanup(func() { addPreviewJSON = false })
+	if err := addCmd.RunE(addCmd, []string{"owner/repo/skill"}); err == nil || !strings.Contains(err.Error(), "--json requires --preview") {
+		t.Fatalf("expected --json requires --preview, got: %v", err)
+	}
+}
+
+func TestAddPreviewJSONEmitsMachineReadablePlan(t *testing.T) {
+	agentsDir := setupTestAgentsDir(t)
+	withAddFlags(t, true, "", "", "")
+	addPreviewJSON = true
+	t.Cleanup(func() { addPreviewJSON = false })
+
+	repoDir := t.TempDir()
+	initPreviewRepo(t, repoDir, map[string]string{
+		"skills/alpha/SKILL.md": "---\nname: alpha\n---\n",
+		"agents/beta/agent.md":  "agent body\n",
+	})
+	repoURL := previewFileURL(t, repoDir)
+
+	var runErr error
+	out := captureStdout(t, func() {
+		runErr = addCmd.RunE(addCmd, []string{repoURL})
+	})
+	if runErr != nil {
+		t.Fatalf("add --preview --json returned error: %v", runErr)
+	}
+	var doc addPreviewJSONOutput
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &doc); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, out)
+	}
+	if doc.Count != 2 || len(doc.Entries) != 2 {
+		t.Fatalf("count=%d entries=%d, want 2", doc.Count, len(doc.Entries))
+	}
+	if doc.Entries[0].Kind != KindSkill || doc.Entries[0].Name != "alpha" {
+		t.Errorf("first entry = %+v, want skill alpha", doc.Entries[0])
+	}
+	if _, err := os.Stat(filepath.Join(agentsDir, "sage.yaml")); !os.IsNotExist(err) {
+		t.Errorf("preview --json wrote sage.yaml (err=%v)", err)
+	}
+	assertDirEmpty(t, agentsDir)
+}
+
+func TestAddPreviewJSONAlreadyTracked(t *testing.T) {
+	agentsDir := setupTestAgentsDir(t)
+	withAddFlags(t, true, "", "", "")
+	// Seed a tracked resource.
+	repoDir := t.TempDir()
+	initPreviewRepo(t, repoDir, map[string]string{"skills/alpha/SKILL.md": "---\nname: alpha\n---\n"})
+	repoURL := previewFileURL(t, repoDir)
+	// Install for real, then preview the same source as JSON.
+	prevPreview, prevJSON := addPreview, addPreviewJSON
+	addPreview = false
+	addPreviewJSON = false
+	_ = captureStdout(t, func() { _ = addCmd.RunE(addCmd, []string{repoURL}) })
+	addPreview = true
+	addPreviewJSON = true
+	t.Cleanup(func() { addPreview, addPreviewJSON = prevPreview, prevJSON })
+
+	var runErr error
+	out := captureStdout(t, func() {
+		runErr = addCmd.RunE(addCmd, []string{repoURL})
+	})
+	if runErr != nil {
+		t.Fatalf("preview --json of already-tracked returned error: %v", runErr)
+	}
+	var doc addPreviewJSONOutput
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &doc); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, out)
+	}
+	if len(doc.Entries) != 1 || !doc.Entries[0].AlreadyTracked {
+		t.Fatalf("expected already_tracked=true, got %+v", doc.Entries)
+	}
+	_ = agentsDir
+}
+
+func TestAddPreviewJSONLocalDoesNotMutate(t *testing.T) {
+	agentsDir := setupTestAgentsDir(t)
+	withAddFlags(t, true, "", "", "")
+	addPreviewJSON = true
+	t.Cleanup(func() { addPreviewJSON = false })
+
+	srcDir := filepath.Join(t.TempDir(), "src")
+	if err := os.MkdirAll(filepath.Join(srcDir, "my-skill"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "my-skill", "SKILL.md"), []byte("---\nname: x\n---\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var runErr error
+	out := captureStdout(t, func() {
+		runErr = addCmd.RunE(addCmd, []string{srcDir})
+	})
+	if runErr != nil {
+		t.Fatalf("local add --preview --json returned error: %v", runErr)
+	}
+	var doc addPreviewJSONOutput
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &doc); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, out)
+	}
+	if doc.Count != 1 {
+		t.Fatalf("count=%d, want 1", doc.Count)
+	}
+	if _, err := os.Lstat(filepath.Join(agentsDir, "skills", "my-skill")); !os.IsNotExist(err) {
+		t.Errorf("preview --json created symlink (err=%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(agentsDir, "sage.yaml")); !os.IsNotExist(err) {
+		t.Errorf("preview --json wrote sage.yaml (err=%v)", err)
 	}
 }

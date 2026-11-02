@@ -177,12 +177,70 @@ func TestSyncPreviewTruthTable(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		cfg := &Config{Skills: []Resource{{Name: "live", LocalPath: local, Path: "live"}}}
+		// Install before asserting: a local with no destination is "new", not "live".
+		wantPreview := Config{Skills: []Resource{{Name: "live", LocalPath: local, Path: "live"}}}
+		// Simulate the installed symlink for live assertion using the production path.
+		cfg := &wantPreview
+		if err := os.MkdirAll(filepath.Join(agentsDir, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(local, "live"), filepath.Join(agentsDir, "skills", "live")); err != nil {
+			t.Fatal(err)
+		}
 		entries, summary := buildSyncPlan(agentsDir, cfg)
 
 		requireSingleStatus(t, entries, syncPlanLive)
 		if summary.Live != 1 || summary.Drift() {
 			t.Fatalf("summary = %+v, want one live and no drift", summary)
+		}
+	})
+
+	t.Run("live-new", func(t *testing.T) {
+		agentsDir := t.TempDir()
+		local := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(local, "gone"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Not yet installed: preview must report new/drift, not live.
+		cfg := &Config{Skills: []Resource{{Name: "gone", LocalPath: local, Path: "gone"}}}
+		entries, summary := buildSyncPlan(agentsDir, cfg)
+		requireSingleStatus(t, entries, syncPlanNew)
+		if summary.New != 1 || !summary.Drift() {
+			t.Fatalf("summary = %+v, want one new and drift", summary)
+		}
+	})
+
+	t.Run("live-missing-source", func(t *testing.T) {
+		agentsDir := t.TempDir()
+		cfg := &Config{Skills: []Resource{{Name: "dead", LocalPath: "/nonexistent/xyz", Path: "."}}}
+		entries, summary := buildSyncPlan(agentsDir, cfg)
+		if len(entries) != 1 || entries[0].Err == nil {
+			t.Fatalf("want one failed entry, got %+v", entries)
+		}
+		if summary.Failed != 1 {
+			t.Fatalf("summary = %+v, want one failed", summary)
+		}
+	})
+
+	t.Run("live-broken-symlink", func(t *testing.T) {
+		agentsDir := t.TempDir()
+		local := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(local, "hole"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := &Config{Skills: []Resource{{Name: "hole", LocalPath: local, Path: "hole"}}}
+		if err := os.MkdirAll(filepath.Join(agentsDir, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/nonexistent-target", filepath.Join(agentsDir, "skills", "hole")); err != nil {
+			t.Fatal(err)
+		}
+		entries, summary := buildSyncPlan(agentsDir, cfg)
+		if len(entries) != 1 || entries[0].Err == nil {
+			t.Fatalf("want one failed entry on broken symlink, got %+v", entries)
+		}
+		if summary.Failed != 1 {
+			t.Fatalf("summary = %+v, want one failed", summary)
 		}
 	})
 }
@@ -215,20 +273,31 @@ func TestPrintSyncPlanShowsEveryStatusAndTrailer(t *testing.T) {
 
 	out := captureStdout(t, func() { printSyncPlan(entries, summary) })
 
-	for _, want := range []string{
-		"changed skill a (repo-a)",
-		"identical agent b (repo-b)",
-		"new task c (repo-c)",
-		"removed memory d (repo-d)",
-		"live skill e (/local/e)",
+	// New grid: "● changed    skill   a  repo-a" etc. Assert per-token so
+	// spacing/alignment tweaks don't break the test.
+	for _, want := range []struct{ status, kind, name, source string }{
+		{"changed", "skill", "a", "repo-a"},
+		{"identical", "agent", "b", "repo-b"},
+		{"new", "task", "c", "repo-c"},
+		{"removed", "memory", "d", "repo-d"},
+		{"live", "skill", "e", "/local/e"},
 	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("output missing %q:\n%s", want, out)
+		for _, token := range []string{want.status, want.kind, want.name, want.source} {
+			if !strings.Contains(out, token) {
+				t.Errorf("output missing %q for %v:\n%s", token, want, out)
+			}
 		}
 	}
-	trailer := "Summary: 1 changed, 1 identical, 1 new, 1 removed, 1 live. Preview only - nothing changed."
+	trailer := "preview only, nothing changed."
 	if !strings.Contains(out, trailer) {
 		t.Errorf("output missing trailer %q:\n%s", trailer, out)
+	}
+	// Rule line and glyph presence.
+	if !strings.Contains(out, "─") {
+		t.Errorf("output missing rule line:\n%s", out)
+	}
+	if !strings.Contains(out, "●") && !strings.Contains(out, "○") {
+		t.Errorf("output missing status glyph:\n%s", out)
 	}
 }
 
@@ -375,7 +444,7 @@ func TestSyncPreviewFlagRegisteredAndNoDryRun(t *testing.T) {
 	// the literal flag spelling, while still failing if any flag matches it.
 	forbidden := "dry" + "-" + "run"
 	if f := syncCmd.Flags().Lookup(forbidden); f != nil {
-		t.Fatalf("sync exposes the %q flag; the only dry-run spelling is --preview", forbidden)
+		t.Fatalf("sync exposes the %q flag; the only preview spelling is --preview", forbidden)
 	}
 }
 

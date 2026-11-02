@@ -10,18 +10,20 @@ import (
 
 var agentsDir string
 var localFlag bool
+var noColor bool
 
 var rootCmd = &cobra.Command{
 	Use:   "sage",
 	Short: "Install and synchronize shared AI agent resources",
-	Long: `sage installs and synchronizes shared AI agent resources (skills, agents,
-tasks, memories, and commands) from git repositories or local directories
-into a global ~/.agents/ directory or a project-local .agents/ directory.
+	Long: `sage installs skills, agents, tasks, memories, and commands
+from git or a local directory into ~/.agents (or ./.agents with --local).
 
-sage places and refreshes files on disk. It does not verify that any AI tool
-discovers, activates, or consumes them: wiring each tool to read those
-directories is a one-time step you perform yourself.`,
+sage places and refreshes files. Whether any tool discovers them
+depends on that tool's wiring — a one-time step.`,
+	SilenceUsage:  true,
+	SilenceErrors: true,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		startedAt = nowFunc()
 		// `sage version` reports build identity, so it must work in a broken
 		// environment and never touches an agents directory.
 		if cmd == versionCmd {
@@ -40,10 +42,33 @@ directories is a one-time step you perform yourself.`,
 		}
 		return nil
 	},
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if len(args) > 0 {
+			return fmt.Errorf("unknown command %q for %q", args[0], cmd.Name())
+		}
+		cfg, err := LoadConfig(agentsDir)
+		if err != nil {
+			return err
+		}
+		total := len(cfg.Skills) + len(cfg.Agents) + len(cfg.Tasks) + len(cfg.Memories) + len(cfg.Commands)
+		if line := formatLastSyncedLine(cfg, nowFunc()); line != "" {
+			fmt.Println(line)
+		}
+		if total == 0 {
+			fmt.Println("No resources in manifest. Use 'sage add' to add one.")
+			fmt.Println()
+			fmt.Println(emptyOnboardingHint())
+			return nil
+		}
+		fmt.Printf("Tracked %d resource(s) in %s.\n", total, agentsDir)
+		fmt.Println("Continue where you left off -> sage sync --preview  (check drift) · sage list (review)")
+		return nil
+	},
 }
 
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 }
@@ -56,6 +81,7 @@ func init() {
 	}
 	defaultDir := filepath.Join(home, ".agents")
 
-	rootCmd.PersistentFlags().StringVar(&agentsDir, "agents-dir", defaultDir, "path to the agents directory")
-	rootCmd.PersistentFlags().BoolVar(&localFlag, "local", false, "use ./.agents in the current directory instead of ~/.agents")
+	rootCmd.PersistentFlags().StringVar(&agentsDir, "agents-dir", defaultDir, "path to agents directory")
+	rootCmd.PersistentFlags().BoolVar(&localFlag, "local", false, "use ./.agents in current directory (default: ~/.agents)")
+	rootCmd.PersistentFlags().BoolVar(&noColor, "no-color", false, "disable ANSI color output")
 }

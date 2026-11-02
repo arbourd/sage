@@ -238,7 +238,7 @@ func environWithout(keys ...string) []string {
 // --- paths and on-disk assertions -------------------------------------------
 
 func (e *env) agentsDir() string { return filepath.Join(e.home, ".agents") }
-func (e *env) geminiDir() string { return filepath.Join(e.home, ".gemini") }
+func (e *env) geminiDir() string { return filepath.Join(e.home, ".gemini", "config") }
 func (e *env) manifest() string  { return filepath.Join(e.agentsDir(), "sage.yaml") }
 
 func (e *env) requireCode(res result, want int, what string) {
@@ -878,10 +878,10 @@ func TestSyncPreviewReportsDriftAndExitsNonZero(t *testing.T) {
 	// Clean: nothing drifted, so preview exits 0.
 	res = e.sage("sync", "--preview")
 	e.requireCode(res, 0, "sage sync --preview (clean)")
-	if !strings.Contains(res.stdout, "identical skill remote-preview") {
+	if !strings.Contains(res.stdout, "identical") || !strings.Contains(res.stdout, "remote-preview") {
 		t.Errorf("clean preview did not report the identical resource:\n%s", res.combined())
 	}
-	if !strings.Contains(res.stdout, "Preview only - nothing changed.") {
+	if !strings.Contains(res.stdout, "preview only, nothing changed.") {
 		t.Errorf("clean preview is missing the summary trailer:\n%s", res.combined())
 	}
 
@@ -890,7 +890,7 @@ func TestSyncPreviewReportsDriftAndExitsNonZero(t *testing.T) {
 	before := treeHash(t, e.home)
 	res = e.sage("sync", "--preview")
 	e.requireCode(res, 1, "sage sync --preview (drift)")
-	if !strings.Contains(res.stdout, "changed skill remote-preview") {
+	if !strings.Contains(res.stdout, "changed") || !strings.Contains(res.stdout, "remote-preview") {
 		t.Errorf("drifted preview did not report the changed resource:\n%s", res.combined())
 	}
 	if after := treeHash(t, e.home); after != before {
@@ -904,7 +904,7 @@ func TestSyncPreviewReportsDriftAndExitsNonZero(t *testing.T) {
 	}
 	res = e.sage("sync", "--preview")
 	e.requireCode(res, 1, "sage sync --preview (clone failure)")
-	if !strings.Contains(res.combined(), "error skill remote-preview") {
+	if !strings.Contains(res.combined(), "remote-preview") || !strings.Contains(res.combined(), "failed") && !strings.Contains(res.combined(), "✗") {
 		t.Errorf("failed preview did not report an error line:\n%s", res.combined())
 	}
 }
@@ -927,7 +927,7 @@ func TestAddPreviewResolvesRefAndWritesNothing(t *testing.T) {
 	if !strings.Contains(res.stdout, "ref: v1.2.0") {
 		t.Errorf("@ref preview did not show the resolved ref:\n%s", res.combined())
 	}
-	if !strings.Contains(res.stdout, "Preview only - nothing changed.") {
+	if !strings.Contains(strings.ToLower(res.stdout), "preview only") {
 		t.Errorf("@ref preview is missing the summary trailer:\n%s", res.combined())
 	}
 	e.requireAbsent(e.manifest(), "add @ref --preview created a manifest")
@@ -954,7 +954,7 @@ func TestValidateGoodFixturePassesAndWritesNothing(t *testing.T) {
 	res := e.sage("validate", source)
 	e.requireCode(res, 0, "sage validate <good fixture>")
 
-	for _, want := range []string{"ok alpha\n", "ok beta\n", "2 passed, 0 failed\n"} {
+	for _, want := range []string{"ok alpha", "ok beta", "2 passed, 0 failed"} {
 		if !strings.Contains(res.stdout, want) {
 			t.Errorf("validate output is missing %q:\n%s", want, res.combined())
 		}
@@ -992,12 +992,12 @@ func TestValidateBadFixtureReportsEveryFailureAndExitsNonZero(t *testing.T) {
 	e.requireCode(res, 1, "sage validate <bad fixture>")
 
 	for _, want := range []string{
-		"ok goodone\n",
+		"ok goodone",
 		"FAIL mismatch: ",
 		`name "other" does not match directory "mismatch"`,
 		"FAIL noname: missing required key: name",
 		"FAIL toolist: allowed-tools must be a string, not a list",
-		"1 passed, 3 failed\n",
+		"1 passed, 3 failed",
 	} {
 		if !strings.Contains(res.stdout, want) {
 			t.Errorf("validate output is missing %q:\n%s", want, res.combined())

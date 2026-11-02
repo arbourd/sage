@@ -198,3 +198,71 @@ func TestListJSONOnUnreadableManifestFailsLikeHumanOutput(t *testing.T) {
 		}
 	}
 }
+func TestLocalDiscoveryHintFound(t *testing.T) {
+	work := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(work, "skills", "demo"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "skills", "demo", "SKILL.md"), []byte("---\nname: demo\n---\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	orig, _ := os.Getwd()
+	if err := os.Chdir(work); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(orig)
+	hint := localDiscoveryHint()
+	if !strings.Contains(hint, "sage add .") {
+		t.Errorf("localDiscoveryHint with discoverable resources = %q, want sage add . hint", hint)
+	}
+	if !strings.Contains(hint, "skill") {
+		t.Errorf("localDiscoveryHint = %q, want skill count", hint)
+	}
+}
+
+func TestLocalDiscoveryHintEmpty(t *testing.T) {
+	work := t.TempDir()
+	orig, _ := os.Getwd()
+	if err := os.Chdir(work); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(orig)
+	if got := localDiscoveryHint(); got != "" {
+		t.Errorf("localDiscoveryHint in empty dir = %q, want empty", got)
+	}
+}
+
+func TestEmptyOnboardingHintFallsBackToRemote(t *testing.T) {
+	work := t.TempDir()
+	orig, _ := os.Getwd()
+	if err := os.Chdir(work); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(orig)
+	hint := emptyOnboardingHint()
+	if !strings.Contains(hint, "spf13/go-skills/go") {
+		t.Errorf("emptyOnboardingHint without local resources = %q, want remote starter", hint)
+	}
+}
+
+func TestEmptyOnboardingHintPrefersLocalWhenPresent(t *testing.T) {
+	work := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(work, "skills", "demo"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "skills", "demo", "SKILL.md"), []byte("---\nname: demo\n---\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	orig, _ := os.Getwd()
+	if err := os.Chdir(work); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(orig)
+	hint := emptyOnboardingHint()
+	if !strings.Contains(hint, "sage add .") {
+		t.Errorf("hint with local resources = %q, want sage add .", hint)
+	}
+	if !strings.Contains(hint, "spf13/go-skills") {
+		t.Errorf("hint with local resources must still offer remote fallback: %q", hint)
+	}
+}

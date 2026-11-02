@@ -883,7 +883,7 @@ func TestSyncLocalResourceMirrorsToGeminiWhenAgentsSkillExists(t *testing.T) {
 		t.Fatal("syncLocalResource succeeded despite the existing .agents skill directory")
 	}
 
-	geminiSkill := filepath.Join(home, ".gemini", "skills", "cobra-viper")
+	geminiSkill := filepath.Join(home, ".gemini", "config", "skills", "cobra-viper")
 	fi, err := os.Lstat(geminiSkill)
 	if err != nil {
 		t.Fatalf("Lstat mirrored Gemini skill: %v", err)
@@ -910,7 +910,7 @@ func TestSyncResourceFromDirMirrorsGlobalSkillsToGemini(t *testing.T) {
 		t.Fatalf("commitAll: %v", err)
 	}
 
-	geminiSkill := filepath.Join(home, ".gemini", "skills", "cobra-viper", "SKILL.md")
+	geminiSkill := filepath.Join(home, ".gemini", "config", "skills", "cobra-viper", "SKILL.md")
 	contents, err := os.ReadFile(geminiSkill)
 	if err != nil {
 		t.Fatalf("reading mirrored Gemini skill: %v", err)
@@ -1505,7 +1505,7 @@ func TestTransactionalUpdate_MultiRootFailureRestoresEarlierRoot(t *testing.T) {
 
 	// The second install root for skills is ~/.gemini. Make its destination a
 	// regular file so the incoming directory is a type mismatch there.
-	geminiSkills := filepath.Join(home, ".gemini", "skills")
+	geminiSkills := filepath.Join(home, ".gemini", "config", "skills")
 	if err := os.MkdirAll(geminiSkills, 0755); err != nil {
 		t.Fatal(err)
 	}

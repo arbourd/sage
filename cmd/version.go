@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -21,6 +23,8 @@ var (
 	commit  = ""
 	date    = ""
 )
+
+var versionJSON bool
 
 const (
 	// develVersion is reported by a binary that carries no release version.
@@ -46,6 +50,17 @@ type buildMetadata struct {
 	Dirty string
 }
 
+// versionJSONOutput is the stable machine-readable shape of `sage version --json`.
+// Keys mirror buildMetadata in snake_case. The schema is additive-only.
+type versionJSONOutput struct {
+	Version    string `json:"version"`
+	Commit     string `json:"commit"`
+	CommitDate string `json:"commit_date"`
+	Built      string `json:"built"`
+	Go         string `json:"go"`
+	Dirty      string `json:"dirty"`
+}
+
 // String renders the metadata; `sage version` and `sage --version` both print
 // exactly this, so the two can never disagree. Every field is always printed —
 // reporting unknownValue is better than a blank line a reader has to interpret.
@@ -58,6 +73,18 @@ func (m buildMetadata) String() string {
 	fmt.Fprintf(&b, "  go:          %s\n", m.GoVersion)
 	fmt.Fprintf(&b, "  dirty:       %s\n", m.Dirty)
 	return b.String()
+}
+
+// JSON returns the machine-readable form of the metadata.
+func (m buildMetadata) JSON() versionJSONOutput {
+	return versionJSONOutput{
+		Version:    m.Version,
+		Commit:     m.Commit,
+		CommitDate: m.CommitDate,
+		Built:      m.BuildDate,
+		Go:         m.GoVersion,
+		Dirty:      m.Dirty,
+	}
 }
 
 // resolveBuildMetadata merges the release pipeline's injected values (which win)
@@ -118,11 +145,23 @@ func printBuildMetadata(w io.Writer) error {
 	return err
 }
 
+func printBuildMetadataJSON(w io.Writer) error {
+	m := currentBuildMetadata().JSON()
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(m)
+}
+
 var versionCmd = &cobra.Command{
 	Use:   "version",
-	Short: "Print the build version, commit, and build date",
-	Args:  cobra.NoArgs,
+	Short: "Print build version, commit, and build date",
+	Long: `Print build version, commit, and build date. With --json, emit a
+machine-readable document for CI and agents: sage version --json | jq .version`,
+	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if versionJSON {
+			return printBuildMetadataJSON(os.Stdout)
+		}
 		return printBuildMetadata(cmd.OutOrStdout())
 	},
 }
@@ -132,5 +171,6 @@ func init() {
 	// formatter in String().
 	rootCmd.Version = currentBuildMetadata().String()
 	rootCmd.SetVersionTemplate("{{.Version}}")
+	versionCmd.Flags().BoolVar(&versionJSON, "json", false, "output as JSON")
 	rootCmd.AddCommand(versionCmd)
 }

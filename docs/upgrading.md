@@ -251,7 +251,7 @@ repairs made by sync are confined to installed copies.
   identifies each resource type.
 - Command and flag names, and which command removes what.
 - The one case where sage writes outside the agents directory: skills are
-  mirrored to `~/.gemini/skills/` only when the agents directory resolves to
+  mirrored to `~/.gemini/config/skills/` only when the agents directory resolves to
   `~/.agents`.
 - That sage installs and synchronizes files, and does not verify that any tool
   consumes them.

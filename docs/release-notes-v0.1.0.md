@@ -27,7 +27,7 @@ Read this before installing anything from someone else's repository.
   installed resource can change between syncs with nothing to review. Read the
   source before you trust it, and pin a tag or commit when you care.
 - **sage writes outside the agents directory in exactly one case.** Skill
-  installs are mirrored to `~/.gemini/skills/` when the agents directory
+  installs are mirrored to `~/.gemini/config/skills/` when the agents directory
   resolves to `~/.agents`. Point `--agents-dir` or `--local` anywhere else and
   nothing outside that directory is written.
 - **A skill whose manifest `name:` is unusable is repaired in the installed

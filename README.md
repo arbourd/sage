@@ -24,7 +24,7 @@ You wrote a skill that finally gets your agent to stop making the same mistake. 
 
 sage pays off when any of these is true:
 
-- **You use more than one agent.** Claude Code, Antigravity / Gemini CLI, Copilot, Codex, Cursor, and Warp each look in their own directory for skills, sub-agents, and prompts. The [Agent Skills](https://agentskills.io) standard — the one Claude Code itself follows — tells clients to scan `.agents/skills/` in your home directory and in your project precisely so that skills installed by other clients are visible to yours, and Gemini CLI already reads `~/.agents/skills/` as an alias of `~/.gemini/skills/`. sage is what installs into that directory and keeps it current.
+- **You use more than one agent.** Claude Code, Antigravity / Gemini CLI, Copilot, Codex, Cursor, and Warp each look in their own directory for skills, sub-agents, and prompts. The [Agent Skills](https://agentskills.io) standard — the one Claude Code itself follows — tells clients to scan `.agents/skills/` in your home directory and in your project precisely so that skills installed by other clients are visible to yours, and Gemini CLI already reads `~/.agents/skills/` as an alias of `~/.gemini/config/skills/`. sage is what installs into that directory and keeps it current.
 - **You set machines up more than once.** A new machine becomes `go install` plus `sage add` against sources you already own, instead of re-creating several tool-specific directories by hand.
 - **You want to answer "where did this come from?"** Every install is recorded in `sage.yaml` with its source repo, ref, and sub-path, and `--ref` pins a tag or commit — so the instructions your agent follows have a provenance you can audit before the next `sage sync` moves them.
 - **You publish resources** for a team or the public, and would rather point people at one command than document every tool's directory.
@@ -102,7 +102,8 @@ Remote sources are accepted as a full git URL, a GitHub tree URL, an `owner/repo
 - **Resources may contain executable content.** sage copies or links the files a resource contains; it never runs them. Anything a resource ships (helper scripts, hooks, binaries) runs only if you or your agent choose to run it, and its behaviour is your responsibility.
 - **`sage sync` follows mutable refs silently.** Unless you pinned `--ref`, every sync re-fetches the source's default branch, so the bytes of an installed resource can change between syncs with nothing to review. Pin a tag or commit (`--ref v1.2.3`) when you care about that, and read the source before you trust it.
 - **`sage sync --preview` is read-only.** It re-fetches each remote resource at its tracked ref into a temporary clone, compares it against what is installed, and reports the drift — then deletes the clone. It writes nothing: the installed tree and `sage.yaml` are untouched. It exits `0` when everything matches and `1` when anything drifted or could not be inspected, so it works as a pre-sync check.
-- **sage writes outside the agents directory in one case.** Skill installs are mirrored to `~/.gemini/skills/` (see [Agent Configuration](#agent-configuration)) whenever the agents directory resolves to `~/.agents`. Point `--agents-dir` or `--local` at any other directory and nothing outside it is written; the check is on the resolved path rather than on the flag, so spelling the default out with `--agents-dir ~/.agents` still mirrors.
+- **Selective sync is the same sync, narrowed.** `sage sync <selector>...` shares the exact mutation semantics of a full sync: selecting a subset only narrows which resources are visited, and it does not change how any resource is fetched, staged, swapped, or mirrored, or which untracked resources a full sync discovers.
+- **sage writes outside the agents directory in one case.** Skill installs are mirrored to `~/.gemini/config/skills/` (see [Agent Configuration](#agent-configuration)) whenever the agents directory resolves to `~/.agents`. Point `--agents-dir` or `--local` at any other directory and nothing outside it is written; the check is on the resolved path rather than on the flag, so spelling the default out with `--agents-dir ~/.agents` still mirrors.
 - **sage will not make a resource work.** It places files. Whether a tool reads them, and how it interprets them, is outside anything sage verifies.
 - **`--preview` writes nothing.** `sage add <source> --preview` resolves the source exactly as a real add would — cloning remote sources, detecting every resource, and computing each destination — then prints the plan and exits without creating a manifest, a symlink, or any installed files. It is sage's only flag that previews without writing.
 
@@ -112,7 +113,7 @@ sage keeps a manifest of every resource it installed and where that resource cam
 
 - **Remote resource** — `sage add owner/repo/path` shallow-clones the repository at the tracked ref and copies the resource into the agents directory. `sage sync` re-clones, so the installed copy follows its source.
 - **Local resource** — `sage add ~/code/my-skills` creates a **symlink** from the agents directory to your source directory, so edits are live and no copy exists to go stale. This is the one place symlinks are explained; everything else cross-references here.
-- **Gemini mirror** — when the agents directory resolves to `~/.agents` (the default, whether or not you pass it as `--agents-dir`), skills are also installed into `~/.gemini/skills/` for Gemini and Antigravity. Any other directory is not mirrored.
+- **Gemini mirror** — when the agents directory resolves to `~/.agents` (the default, whether or not you pass it as `--agents-dir`), skills are also installed into `~/.gemini/config/skills/` for Gemini and Antigravity. Any other directory is not mirrored.
 - **Transactions** — an update is staged beside its destination, the previous version is backed up, and the swap is renamed into place; on failure the previous version is restored. Staging and backup directories left behind by an interrupted run are reconciled on the next command.
 - **No cache, no `git` binary** — cloning uses [go-git](https://github.com/go-git/go-git) inside the sage binary.
 
@@ -122,7 +123,7 @@ sage installs the four markdown content types the [.agents Protocol](https://dot
 
 | Type | Marker | Installed to | Reach for it when |
 |------|--------|--------------|-------------------|
-| Skills | `SKILL.md` | `~/.agents/skills/<name>/` (and `~/.gemini/skills/<name>/` for global installs) | You keep re-explaining a procedure, or you want a capability the agent should reach for on its own |
+| Skills | `SKILL.md` | `~/.agents/skills/<name>/` (and `~/.gemini/config/skills/<name>/` for global installs) | You keep re-explaining a procedure, or you want a capability the agent should reach for on its own |
 | Agents | `agent.md` | `~/.agents/agents/<name>/` | You want a specialist profile to delegate a whole class of work to, with its own instructions |
 | Tasks | `task.md` | `~/.agents/tasks/<name>/` | You want a recurring job (a review, a digest) that the agent runs on a schedule |
 | Memories | `memories/*.md` | `~/.agents/memories/<name>` (a file; the `.md` suffix is dropped from the name) | You want durable context that survives a session: decisions, conventions, preferences |
@@ -142,7 +143,7 @@ Each of the four protocol types has its own subcommand (`sage skills`, `sage age
 | `sage skills add` / `agents add` / `tasks add` / `memories add` | Install one resource type |
 | `sage list`, `sage <type> list` | List managed resources with their source, path, and ref |
 | `sage <type> remove <name>` | Remove a resource from the manifest and delete its installed files |
-| `sage sync` | Re-fetch every remote resource and re-scan local sources for new resources |
+| `sage sync [<selector>...]` | Re-fetch remote resources and re-scan local sources — with optional selectors, only the resources they name |
 | `sage validate <dir>` | Check every skill under `<dir>` against the Agent Skills essentials, writing nothing |
 | `sage version` | Print build identity (identical to `sage --version`) |
 
@@ -170,6 +171,18 @@ Summary: 1 changed, 1 identical, 0 new, 0 removed, 1 live. Preview only - nothin
 ```
 
 Exit codes: `0` when nothing has drifted and every resource is readable, `1` when any resource is `changed`, `new`, or `removed`, or when a resource could not be inspected (its repository is unreachable, say). It never writes to disk — running it before `sage sync` shows exactly what a real sync would move.
+
+### Updating only what you name
+
+`sage sync` accepts optional positional selectors, so you can refresh a subset instead of everything. A selector matches a tracked resource by **name** — canonicalized case- and path-insensitively, with the manifest spelling preserved in the output — or by **source repo**, and selects the union of both. Every repo spelling compares equal: the full `https://github.com/spf13/go-skills` URL, the scheme-less `github.com/spf13/go-skills`, the `spf13/go-skills` shorthand, a `.git` suffix, a trailing slash, and mixed case all name the same repo. A three-segment shorthand such as `spf13/go-skills/tdd` still means repo scope, not one resource.
+
+```bash
+sage sync cobra-viper                            # one tracked resource, by name
+sage sync github.com/spf13/go-skills             # every resource from one repo (URL or owner/repo shorthand)
+sage sync spf13/go-skills cobra-viper --preview  # compose selectors; preview the selected set only
+```
+
+Zero arguments keeps the existing refresh-everything behavior, unchanged. If a name selector matches resources of more than one kind, all of those matches update and the output names each resource's kind. Unknown selectors are a hard error: sage lists every selector that matched nothing and changes nothing — every selector is validated before any clone, copy, or manifest write. `--preview` composes with selectors and reports drift for the selected set only.
 
 ### Validating a local skill directory
 
@@ -309,7 +322,7 @@ sage memories remove arch-decisions
 # and delete the matching file under <agents-dir>/commands/.
 
 # Remove everything sage installed anywhere on this machine
-rm -rf ~/.agents ~/.gemini/skills
+rm -rf ~/.agents ~/.gemini/config/skills
 
 # Remove the binary (go install puts it in GOBIN, or GOPATH/bin)
 rm "$(go env GOPATH)/bin/sage"
@@ -377,7 +390,7 @@ Consult ~/.agents/skills/ for reusable skill definitions.
 
 **Warp / Oz** — reference skills by path in Warp settings or project rules.
 
-**Gemini / Antigravity** — no wiring needed, global or project-local: Gemini CLI reads `~/.agents/skills/` as an alias of `~/.gemini/skills/` and `.agents/skills/` as an alias of `.gemini/skills/`, and sage additionally mirrors global skill installs to `~/.gemini/skills/<name>/SKILL.md`.
+**Gemini / Antigravity** — no wiring needed, global or project-local: Gemini CLI reads `~/.agents/skills/` as an alias of `~/.gemini/config/skills/` and `.agents/skills/` as an alias of `.gemini/config/skills/`, and sage additionally mirrors global skill installs to `~/.gemini/config/skills/<name>/SKILL.md`.
 
 None of these steps are verified by sage — if a tool changes how it discovers resources, update the wiring yourself.
 

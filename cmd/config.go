@@ -19,24 +19,93 @@ const CurrentSchemaVersion = 1
 // Remote resources set Repo (and optionally Ref); local resources set LocalPath instead.
 // Path is the sub-path within the repo or local directory ("." when the root is the resource itself).
 type Resource struct {
-	Name      string `yaml:"name"`
-	Repo      string `yaml:"repo"`
-	Path      string `yaml:"path"`
-	Ref       string `yaml:"ref,omitempty"`
-	LocalPath string `yaml:"local_path,omitempty"`
+	Name      string   `yaml:"name"`
+	Repo      string   `yaml:"repo"`
+	Path      string   `yaml:"path"`
+	Ref       string   `yaml:"ref,omitempty"`
+	LocalPath string   `yaml:"local_path,omitempty"`
+	Profiles  []string `yaml:"profiles,omitempty"`
 }
 
 // Skill is an alias for Resource, retained for backward compatibility.
 type Skill = Resource
 
+// ProfileSpec defines a named profile in sage.yaml, including optional
+// parent profiles it includes and repository auto-detection rules.
+type ProfileSpec struct {
+	Description string   `yaml:"description,omitempty" json:"description,omitempty"`
+	Includes    []string `yaml:"includes,omitempty" json:"includes,omitempty"`
+	Agents      []string `yaml:"agents,omitempty" json:"agents,omitempty"`
+	DetectFiles []string `yaml:"detect_files,omitempty" json:"detect_files,omitempty"`
+	DetectGrep  []string `yaml:"detect_grep,omitempty" json:"detect_grep,omitempty"`
+}
+
 // Config represents the sage.yaml manifest.
 type Config struct {
-	SchemaVersion int        `yaml:"schema_version"`
-	Skills        []Resource `yaml:"skills,omitempty"`
-	Agents        []Resource `yaml:"agents,omitempty"`
-	Tasks         []Resource `yaml:"tasks,omitempty"`
-	Memories      []Resource `yaml:"memories,omitempty"`
-	Commands      []Resource `yaml:"commands,omitempty"`
+	SchemaVersion  int                    `yaml:"schema_version"`
+	LastSyncedAt   string                 `yaml:"last_synced_at,omitempty"`
+	ActiveProfiles []string               `yaml:"active_profiles,omitempty"`
+	Profiles       map[string]ProfileSpec `yaml:"profiles,omitempty"`
+	Skills         []Resource             `yaml:"skills,omitempty"`
+	Agents         []Resource             `yaml:"agents,omitempty"`
+	Tasks          []Resource             `yaml:"tasks,omitempty"`
+	Memories       []Resource             `yaml:"memories,omitempty"`
+	Commands       []Resource             `yaml:"commands,omitempty"`
+}
+
+// AddResource adds r as kind, replacing any entry with the same name.
+func (c *Config) AddResource(kind ResourceKind, r Resource) error {
+	switch kind {
+	case KindSkill:
+		return c.addResource(&c.Skills, kind, r)
+	case KindAgent:
+		return c.addResource(&c.Agents, kind, r)
+	case KindTask:
+		return c.addResource(&c.Tasks, kind, r)
+	case KindMemory:
+		return c.addResource(&c.Memories, kind, r)
+	case KindCommand:
+		return c.addResource(&c.Commands, kind, r)
+	default:
+		return fmt.Errorf("unknown resource kind %q", kind)
+	}
+}
+
+// RemoveResource removes the entry named name of the given kind. It mirrors
+// removeResource's exact+case-insensitive semantics.
+func (c *Config) RemoveResource(kind ResourceKind, name string) (string, bool) {
+	switch kind {
+	case KindSkill:
+		return removeResource(&c.Skills, name)
+	case KindAgent:
+		return removeResource(&c.Agents, name)
+	case KindTask:
+		return removeResource(&c.Tasks, name)
+	case KindMemory:
+		return removeResource(&c.Memories, name)
+	case KindCommand:
+		return removeResource(&c.Commands, name)
+	default:
+		return "", false
+	}
+}
+
+// Resources returns the slice for kind (read-only view).
+func (c *Config) Resources(kind ResourceKind) []Resource {
+	switch kind {
+	case KindSkill:
+		return c.Skills
+	case KindAgent:
+		return c.Agents
+	case KindTask:
+		return c.Tasks
+	case KindMemory:
+		return c.Memories
+	case KindCommand:
+		return c.Commands
+	default:
+		return nil
+	}
 }
 
 // LoadConfig reads the manifest from the given agents directory.
@@ -313,7 +382,7 @@ func canonicalRepo(repo string) string {
 func sameResource(a, b Resource) bool {
 	return canonicalRepo(a.Repo) == canonicalRepo(b.Repo) &&
 		a.Path == b.Path &&
-		a.LocalPath == b.LocalPath
+		portableLocalPath(a.LocalPath) == portableLocalPath(b.LocalPath)
 }
 
 // checkCollision reports an error if r collides with any existing resource in c.
@@ -384,6 +453,9 @@ func (c *Config) addResource(slice *[]Resource, kind ResourceKind, r Resource) e
 	}
 	for i, existing := range *slice {
 		if existing.Name == r.Name {
+			if len(r.Profiles) == 0 && len(existing.Profiles) > 0 {
+				r.Profiles = existing.Profiles
+			}
 			(*slice)[i] = r
 			return nil
 		}

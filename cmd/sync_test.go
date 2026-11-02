@@ -30,7 +30,7 @@ func TestSyncMirrorsExistingAgentsSkillsToGemini(t *testing.T) {
 		t.Fatalf("sync: %v", err)
 	}
 
-	geminiLegacy := filepath.Join(home, ".gemini", "skills", "legacy", "SKILL.md")
+	geminiLegacy := filepath.Join(home, ".gemini", "config", "skills", "legacy", "SKILL.md")
 	contents, err := os.ReadFile(geminiLegacy)
 	if err != nil {
 		t.Fatalf("reading mirrored legacy Gemini skill: %v", err)
@@ -61,7 +61,7 @@ func TestSyncMirrorFailsOnAncestorSymlink(t *testing.T) {
 
 	// Create .gemini with a symlinked skills directory pointing outside
 	outside := t.TempDir()
-	geminiSkills := filepath.Join(home, ".gemini", "skills")
+	geminiSkills := filepath.Join(home, ".gemini", "config", "skills")
 	if err := os.MkdirAll(filepath.Dir(geminiSkills), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestSyncSkipsUnportableSkillWithWarningAndMirrorsValidSkills(t *testing.T) 
 	}
 
 	// The valid legacy skill must be mirrored to Gemini
-	geminiValid := filepath.Join(home, ".gemini", "skills", "legacy-valid", "SKILL.md")
+	geminiValid := filepath.Join(home, ".gemini", "config", "skills", "legacy-valid", "SKILL.md")
 	contents, err := os.ReadFile(geminiValid)
 	if err != nil {
 		t.Fatalf("reading mirrored legacy Gemini skill: %v", err)
@@ -118,7 +118,7 @@ func TestSyncSkipsUnportableSkillWithWarningAndMirrorsValidSkills(t *testing.T) 
 	}
 
 	// The unportable skill must not be mirrored
-	geminiUnportable := filepath.Join(home, ".gemini", "skills", " legacy")
+	geminiUnportable := filepath.Join(home, ".gemini", "config", "skills", " legacy")
 	if _, err := os.Stat(geminiUnportable); !os.IsNotExist(err) {
 		t.Errorf("expected unportable skill to not be mirrored at %s", geminiUnportable)
 	}
@@ -213,7 +213,7 @@ func TestSyncLocalRescanKeepsAndTracksPartialInstall(t *testing.T) {
 
 	_ = syncCmd.RunE(syncCmd, nil)
 
-	mirror := filepath.Join(home, ".gemini", "skills", "partial")
+	mirror := filepath.Join(home, ".gemini", "config", "skills", "partial")
 	if _, err := os.Lstat(mirror); err != nil {
 		t.Fatalf("expected the mirror root install to be kept: %v", err)
 	}

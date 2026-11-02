@@ -25,9 +25,9 @@ func TestSkillsRemoveRemovesGeminiMirror(t *testing.T) {
 	}
 
 	agentsSkill := filepath.Join(agentsDir, "skills", r.Name, "SKILL.md")
-	geminiSkill := filepath.Join(home, ".gemini", "skills", r.Name, "SKILL.md")
+	geminiSkill := filepath.Join(home, ".gemini", "config", "skills", r.Name, "SKILL.md")
 	mkFile(t, agentsDir, filepath.Join("skills", r.Name, "SKILL.md"), "skill instructions")
-	mkFile(t, filepath.Join(home, ".gemini"), filepath.Join("skills", r.Name, "SKILL.md"), "skill instructions")
+	mkFile(t, filepath.Join(home, ".gemini", "config"), filepath.Join("skills", r.Name, "SKILL.md"), "skill instructions")
 
 	if err := skillsRemoveCmd.RunE(skillsRemoveCmd, []string{r.Name}); err != nil {
 		t.Fatalf("skills remove: %v", err)
@@ -129,13 +129,13 @@ func TestSkillsRemoveCaseInsensitiveDeletesOnDiskDirectory(t *testing.T) {
 	}
 
 	agentsSkill := filepath.Join(agentsDir, "skills", storedName, "SKILL.md")
-	geminiSkill := filepath.Join(home, ".gemini", "skills", storedName, "SKILL.md")
+	geminiSkill := filepath.Join(home, ".gemini", "config", "skills", storedName, "SKILL.md")
 	mkFile(t, agentsDir, filepath.Join("skills", storedName, "SKILL.md"), "skill instructions")
-	mkFile(t, filepath.Join(home, ".gemini"), filepath.Join("skills", storedName, "SKILL.md"), "skill instructions")
+	mkFile(t, filepath.Join(home, ".gemini", "config"), filepath.Join("skills", storedName, "SKILL.md"), "skill instructions")
 
 	// Verify stored directories exist before removal
 	agentsSkillDir := filepath.Join(agentsDir, "skills", storedName)
-	geminiSkillDir := filepath.Join(home, ".gemini", "skills", storedName)
+	geminiSkillDir := filepath.Join(home, ".gemini", "config", "skills", storedName)
 	if _, err := os.Stat(agentsSkillDir); err != nil {
 		t.Fatalf("setup: expected %s to exist: %v", agentsSkillDir, err)
 	}
@@ -241,7 +241,7 @@ func TestSkillsRemoveValidatesAllRootsBeforeDeleting(t *testing.T) {
 
 	// The Gemini mirror root is the second install root for skills; make its
 	// "skills" directory an unexpected symlink so only that root fails.
-	geminiDir := filepath.Join(home, ".gemini")
+	geminiDir := filepath.Join(home, ".gemini", "config")
 	if err := os.MkdirAll(geminiDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +283,7 @@ func TestSkillsRemoveLeavesUnmanagedRealDirectoryInPlace(t *testing.T) {
 	}
 
 	// The mirror root holds the Sage-created symlink from the partial install.
-	geminiSkills := filepath.Join(home, ".gemini", "skills")
+	geminiSkills := filepath.Join(home, ".gemini", "config", "skills")
 	if err := os.MkdirAll(geminiSkills, 0755); err != nil {
 		t.Fatal(err)
 	}

@@ -142,7 +142,7 @@ of them will be closed with a pointer here.
   installed bytes can change with nothing to review.
 - **The Gemini mirror writing outside the agents directory.** It is documented:
   when the agents directory resolves to `~/.agents`, skills are also installed
-  under `~/.gemini/skills/`. Any other directory is not mirrored.
+  under `~/.gemini/config/skills/`. Any other directory is not mirrored.
 - **Local paths in the manifest.** `sage.yaml` records the absolute path of a
   local source. That is provenance, not a secret, and it is by design.
 - **Vulnerabilities in dependencies.** Report those upstream. If sage's own use

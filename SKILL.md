@@ -5,7 +5,7 @@ description: Use when managing, adding, syncing, listing, or removing shared AI 
 
 # Sage CLI Reference
 
-`sage` is a Go CLI tool that implements part of the [.agents Protocol](https://dotagentsprotocol.com) — a draft specification; it does not implement `config.json`, `mcp.json`, or the global/workspace layer merge. It manages and synchronizes shared AI agent resources (skills, sub-agent profiles, tasks, memories, and commands) into one agents root at a time (`~/.agents/` or a local `.agents/`); global skills are additionally mirrored to `~/.gemini/skills/`.
+`sage` is a Go CLI tool that implements part of the [.agents Protocol](https://dotagentsprotocol.com) — a draft specification; it does not implement `config.json`, `mcp.json`, or the global/workspace layer merge. It manages and synchronizes shared AI agent resources (skills, sub-agent profiles, tasks, memories, and commands) into one agents root at a time (`~/.agents/` or a local `.agents/`); global skills are additionally mirrored to `~/.gemini/config/skills/`.
 
 ## Installation
 
@@ -41,7 +41,7 @@ sage skills remove <name>
 ```
 
 ## Protocol Directory Structure
-- Skills: `~/.agents/skills/<name>/SKILL.md` (and `~/.gemini/skills/<name>/`)
+- Skills: `~/.agents/skills/<name>/SKILL.md` (and `~/.gemini/config/skills/<name>/`)
 - Agents: `~/.agents/agents/<name>/agent.md`
 - Tasks: `~/.agents/tasks/<name>/task.md`
 - Memories: `~/.agents/memories/<name>/`

@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -19,10 +21,10 @@ func writeSkillDir(t *testing.T, root, dirName, manifest string) string {
 	t.Helper()
 	dir := filepath.Join(root, dirName)
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		t.Fatal(err)
+		t.Fatalf("MkdirAll(%q): %v", dir, err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(manifest), 0644); err != nil {
-		t.Fatal(err)
+		t.Fatalf("WriteFile SKILL.md: %v", err)
 	}
 	return dir
 }
@@ -148,6 +150,9 @@ func hashTree(t *testing.T, root string) string {
 		if err != nil {
 			return err
 		}
+		if rel == "." {
+			return nil
+		}
 		info, err := d.Info()
 		if err != nil {
 			return err
@@ -156,22 +161,26 @@ func hashTree(t *testing.T, root string) string {
 			lines = append(lines, fmt.Sprintf("dir  %s", filepath.ToSlash(rel)))
 			return nil
 		}
-		data, err := os.ReadFile(path)
+		f, err := os.Open(path)
 		if err != nil {
 			return err
 		}
-		sum := sha256.Sum256(data)
+		defer f.Close()
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			return err
+		}
+		sum := h.Sum(nil)
 		lines = append(lines, fmt.Sprintf("file %s %d %s", filepath.ToSlash(rel), info.ModTime().UnixNano(), hex.EncodeToString(sum[:])))
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("hashing %s: %v", root, err)
+		t.Fatalf("hashTree: %v", err)
 	}
 	sort.Strings(lines)
 	h := sha256.New()
-	for _, line := range lines {
-		io.WriteString(h, line)
-		io.WriteString(h, "\n")
+	for _, l := range lines {
+		fmt.Fprintln(h, l)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -188,7 +197,7 @@ func TestRunValidatePassesAllNestedSkills(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runValidate on all-valid tree: %v", err)
 	}
-	for _, want := range []string{"ok alpha\n", "ok beta\n", "2 passed, 0 failed\n"} {
+	for _, want := range []string{"ok alpha", "ok beta", "2 passed, 0 failed"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output %q does not contain %q", out, want)
 		}
@@ -208,13 +217,13 @@ func TestRunValidateReportsEveryFailureAndExitsNonZero(t *testing.T) {
 	if err == nil {
 		t.Fatal("runValidate on a tree with a bad skill: got nil, want an error")
 	}
-	if !strings.Contains(out, "ok good\n") {
+	if !strings.Contains(out, "ok good") {
 		t.Errorf("output %q is missing the passing skill", out)
 	}
 	if !strings.Contains(out, "FAIL bad: ") || !strings.Contains(out, "does not match directory") {
 		t.Errorf("output %q is missing the failing skill's reason", out)
 	}
-	if !strings.Contains(out, "1 passed, 1 failed\n") {
+	if !strings.Contains(out, "1 passed, 1 failed") {
 		t.Errorf("output %q is missing the trailer", out)
 	}
 }
@@ -281,14 +290,71 @@ func TestRunValidateWritesNothing(t *testing.T) {
 	}
 }
 
-// TestValidateCommandShape checks the command is registered and requires
-// exactly one directory argument.
+func TestValidateJSONEmitsMachineReadableReport(t *testing.T) {
+	root := t.TempDir()
+	writeSkillDir(t, root, "alpha", "---\nname: alpha\ndescription: does a thing\n---\n")
+	writeSkillDir(t, root, "bad", "---\nname: bad\ndescription: bad\nallowed-tools:\n  - Read\n---\n")
+	var out string
+	var runErr error
+	_ = captureValidateStderr(t, func() {
+		out = captureStdout(t, func() {
+			runErr = runValidateWithJSON(root, true)
+		})
+	})
+	if runErr == nil {
+		t.Fatal("validate with a failing skill: want non-nil error")
+	}
+	var doc validateJSONOutput
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &doc); err != nil {
+		t.Fatalf("validate --json invalid JSON: %v\n%s", err, out)
+	}
+	if doc.Summary.Passed != 1 || doc.Summary.Failed != 1 || doc.Summary.Total != 2 {
+		t.Fatalf("summary = %+v, want passed=1 failed=1 total=2", doc.Summary)
+	}
+	if len(doc.Results) != 2 {
+		t.Fatalf("results len = %d, want 2", len(doc.Results))
+	}
+	if doc.Error != "" {
+		t.Errorf("unexpected error field on success path: %q", doc.Error)
+	}
+	for _, r := range doc.Results {
+		if r.Name == "alpha" {
+			if !r.OK || len(r.Reasons) != 0 {
+				t.Errorf("alpha entry = %+v, want ok=true no reasons", r)
+			}
+		}
+		if r.Name == "bad" {
+			if r.OK || len(r.Reasons) == 0 {
+				t.Errorf("bad entry = %+v, want ok=false with reasons", r)
+			}
+		}
+	}
+}
+
+func captureValidateStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	old := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	os.Stderr = w
+	fn()
+	_ = w.Close()
+	os.Stderr = old
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(r)
+	return buf.String()
+}
+
+// TestValidateCommandShape checks the command is registered and allows zero
+// or one directory argument (bare `sage validate` infers the current dir).
 func TestValidateCommandShape(t *testing.T) {
 	if validateCmd.Args == nil {
 		t.Fatal("validate has no Args validator")
 	}
-	if err := validateCmd.Args(validateCmd, []string{}); err == nil {
-		t.Error("validate accepted zero arguments, want an error")
+	if err := validateCmd.Args(validateCmd, []string{}); err != nil {
+		t.Errorf("validate rejected zero arguments: %v", err)
 	}
 	if err := validateCmd.Args(validateCmd, []string{"a", "b"}); err == nil {
 		t.Error("validate accepted two arguments, want an error")
