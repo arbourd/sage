@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 )
 
@@ -211,6 +213,12 @@ func syncHostHarnesses(agentsDir string, out io.Writer) error {
 				return err
 			}
 		}
+		codexDir := filepath.Join(home, ".codex")
+		if dirExists(codexDir) {
+			if err := writeFileAtomic(filepath.Join(codexDir, "AGENTS.md"), data, fileMode); err != nil {
+				return err
+			}
+		}
 	}
 
 	// 3. OMP Agents & Configs (<agentsDir>/omp/)
@@ -247,12 +255,155 @@ func syncHostHarnesses(agentsDir string, out io.Writer) error {
 		}
 	}
 
-	// 5. Host MCP Config (<agentsDir>/mcp/)
+	// 4b. Gemini/Antigravity Plugin Agents (<agentsDir>/gemini/agents/)
+	geminiAgentsSrc := filepath.Join(agentsDir, "gemini", "agents")
+	geminiPluginDir := filepath.Join(home, ".gemini", "config", "plugins", "sage-agents")
+	if dirExists(geminiAgentsSrc) && dirExists(geminiPluginDir) {
+		if err := syncMarkdownFiles(geminiAgentsSrc, filepath.Join(geminiPluginDir, "agents")); err != nil {
+			return err
+		}
+	}
+
+	// 5. Command Mirrors (<agentsDir>/commands/ -> each harness's own command dir)
+	if err := syncHostCommands(agentsDir, home, ompAgentDir); err != nil {
+		return err
+	}
+
+	// 5b. Claude Global Skills (isolated ~/.claude/skills/*, preserving synced/)
+	if err := syncClaudeGlobalSkills(agentsDir, home); err != nil {
+		return err
+	}
+
+	// 5c. Scoped Modular Rules (<agentsDir>/rules/*.md -> ~/.claude/rules & AGY sage-agents/rules)
+	if err := syncScopedRules(agentsDir, home); err != nil {
+		return err
+	}
+
+	// 6. Host MCP Config (<agentsDir>/mcp/)
 	if err := syncHostMCPConfig(agentsDir, home, ompAgentDir); err != nil {
 		return err
 	}
 
 	return nil
+}
+
+// commandMirrorManifest records which command files a harness directory received
+// from <agentsDir>/commands, so a later sync can prune exactly those and nothing
+// else. It is hidden, so no harness treats it as a command.
+const commandMirrorManifest = ".sage-commands.json"
+
+// commandMirrorState is the on-disk manifest body.
+type commandMirrorState struct {
+	Files []string `json:"files"`
+}
+
+// hostCommandDirs returns the markdown slash-command directory of every agent
+// harness installed on this host. <agentsDir>/commands is the source of truth
+// (harnesses that read the .agents standard scan it directly); the rest keep a
+// private directory that must be mirrored.
+//
+// Verified harness layouts: omp reads ~/.omp/agent/commands (native provider)
+// and <cwd>/.agents/commands; Claude Code reads ~/.claude/commands recursively;
+// Codex reads ~/.codex/commands; OpenCode reads ~/.config/opencode/commands.
+func hostCommandDirs(home, ompAgentDir string) []string {
+	candidates := []struct{ probe, dir string }{
+		{ompAgentDir, filepath.Join(ompAgentDir, "commands")},
+		{filepath.Join(home, ".claude"), filepath.Join(home, ".claude", "commands")},
+		{filepath.Join(home, ".codex"), filepath.Join(home, ".codex", "commands")},
+		{filepath.Join(home, ".config", "opencode"), filepath.Join(home, ".config", "opencode", "commands")},
+	}
+	dirs := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if dirExists(c.probe) {
+			dirs = append(dirs, c.dir)
+		}
+	}
+	return dirs
+}
+
+// syncHostCommands mirrors <agentsDir>/commands/*.md into every harness that
+// only reads slash commands from its own directory. Sources are copied (not
+// symlinked) so the result works on Windows without symlink privileges, and the
+// per-directory manifest lets a later sync prune commands that were deleted
+// upstream without ever touching files the operator authored in that harness.
+func syncHostCommands(agentsDir, home, ompAgentDir string) error {
+	srcDir := filepath.Join(agentsDir, "commands")
+	if !dirExists(srcDir) {
+		return nil
+	}
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", srcDir, err)
+	}
+	sources := make(map[string]string, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".md") {
+			continue
+		}
+		sources[e.Name()] = filepath.Join(srcDir, e.Name())
+	}
+	for _, dstDir := range hostCommandDirs(home, ompAgentDir) {
+		if samePath(srcDir, dstDir) {
+			continue
+		}
+		if err := mirrorCommandsInto(srcDir, dstDir, sources); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// mirrorCommandsInto copies sources into dstDir and prunes files that a previous
+// sync placed there but that no longer exist upstream.
+func mirrorCommandsInto(srcDir, dstDir string, sources map[string]string) error {
+	if err := os.MkdirAll(dstDir, dirMode); err != nil {
+		return fmt.Errorf("creating %s: %w", dstDir, err)
+	}
+	manifestPath := filepath.Join(dstDir, commandMirrorManifest)
+	previous := make(map[string]bool)
+	if data, err := os.ReadFile(manifestPath); err == nil {
+		var state commandMirrorState
+		if jerr := json.Unmarshal(data, &state); jerr == nil {
+			for _, name := range state.Files {
+				previous[name] = true
+			}
+		}
+	}
+
+	written := make([]string, 0, len(sources))
+	for name, src := range sources {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return fmt.Errorf("reading %s: %w", src, err)
+		}
+		dst := filepath.Join(dstDir, name)
+		if existing, rerr := os.ReadFile(dst); rerr == nil && !previous[name] && !bytes.Equal(existing, data) {
+			return fmt.Errorf(
+				"%s already exists and was not created by sage.\n"+
+					"Move or delete it, then re-run `sage sync` to pick up the %q command.",
+				dst, strings.TrimSuffix(name, filepath.Ext(name)))
+		}
+		if err := writeFileAtomic(dst, data, fileMode); err != nil {
+			return err
+		}
+		written = append(written, name)
+	}
+	sort.Strings(written)
+
+	for name := range previous {
+		if _, ok := sources[name]; ok {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dstDir, name)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("removing stale command %s: %w", filepath.Join(dstDir, name), err)
+		}
+	}
+
+	data, err := json.Marshal(commandMirrorState{Files: written})
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(manifestPath, append(data, '\n'), fileMode)
 }
 
 func ensureOMPSkillsLink(targetSkills, ompSkills string) error {
@@ -375,7 +526,7 @@ func syncHostMCPConfig(agentsDir, home, ompAgentDir string) error {
 	}
 
 	geminiMCP := filepath.Join(home, ".gemini", "config", "mcp_config.json")
-	if err := mergeAndWriteMCPConfig(srcData, geminiMCP); err != nil {
+	if err := mergeAndWriteMCPConfig(sanitizeAntigravityMCP(srcData), geminiMCP); err != nil {
 		return err
 	}
 
@@ -406,14 +557,7 @@ func mergeAndWriteMCPConfig(srcData []byte, dstPath string) error {
 	for k, v := range srcMap {
 		if k == "mcpServers" {
 			if srcServers, ok := v.(map[string]any); ok {
-				dstServers, _ := dstMap["mcpServers"].(map[string]any)
-				if dstServers == nil {
-					dstServers = make(map[string]any)
-				}
-				for sk, sv := range srcServers {
-					dstServers[sk] = sv
-				}
-				dstMap["mcpServers"] = dstServers
+				dstMap["mcpServers"] = srcServers
 				continue
 			}
 		}
@@ -440,4 +584,42 @@ func dirExists(p string) bool {
 func fileExists(p string) bool {
 	info, err := os.Stat(p)
 	return err == nil && !info.IsDir()
+}
+
+// sanitizeAntigravityMCP filters each server object in mcpServers to the keys
+// accepted by Antigravity's mcp_config.json schema (dropping type/timeout/etc.).
+func sanitizeAntigravityMCP(srcData []byte) []byte {
+	var raw map[string]any
+	if err := json.Unmarshal(srcData, &raw); err != nil {
+		return srcData
+	}
+	servers, ok := raw["mcpServers"].(map[string]any)
+	if !ok {
+		return srcData
+	}
+	allowed := map[string]bool{
+		"command": true, "args": true, "env": true, "cwd": true,
+		"url": true, "headers": true, "disabled": true, "variables": true,
+	}
+	cleaned := make(map[string]any, len(servers))
+	for name, val := range servers {
+		m, ok := val.(map[string]any)
+		if !ok {
+			cleaned[name] = val
+			continue
+		}
+		entry := make(map[string]any, len(m))
+		for k, v := range m {
+			if allowed[k] {
+				entry[k] = v
+			}
+		}
+		cleaned[name] = entry
+	}
+	raw["mcpServers"] = cleaned
+	out, err := json.Marshal(raw)
+	if err != nil {
+		return srcData
+	}
+	return out
 }

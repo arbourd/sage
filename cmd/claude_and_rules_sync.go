@@ -1,0 +1,401 @@
+package cmd
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+const ruleMirrorManifest = ".sage-rules.json"
+
+type ruleMirrorState struct {
+	Files []string `json:"files"`
+}
+
+// syncClaudeGlobalSkills links active global skills from <agentsDir>/skills/*
+// into ~/.claude/skills/* when ~/.claude/skills is an isolated directory (not
+// a whole-directory symlink), and prunes dangling/removed sage links while
+// preserving Claude's own synced/ directory and any user-authored dirs.
+func syncClaudeGlobalSkills(agentsDir, home string) error {
+	claudeDir := filepath.Join(home, ".claude")
+	if !dirExists(claudeDir) {
+		return nil
+	}
+	claudeSkills := filepath.Join(claudeDir, "skills")
+	if fi, err := os.Lstat(claudeSkills); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			// Whole-dir symlink already shares ~/.agents/skills; leave untouched.
+			return nil
+		}
+		if !fi.IsDir() {
+			return nil
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.MkdirAll(claudeSkills, dirMode); err != nil {
+			return fmt.Errorf("creating %s: %w", claudeSkills, err)
+		}
+	} else {
+		return fmt.Errorf("checking %s: %w", claudeSkills, err)
+	}
+
+	srcSkillsDir := filepath.Join(agentsDir, "skills")
+	entries, err := os.ReadDir(srcSkillsDir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", srcSkillsDir, err)
+	}
+
+	active := make(map[string]string, len(entries))
+	for _, e := range entries {
+		name := e.Name()
+		if name == "synced" || strings.HasPrefix(name, ".") {
+			continue
+		}
+		src := filepath.Join(srcSkillsDir, name)
+		info, serr := os.Stat(src)
+		if serr != nil || !info.IsDir() {
+			continue
+		}
+		if _, merr := os.Stat(filepath.Join(src, "SKILL.md")); merr != nil {
+			continue
+		}
+		active[name] = src
+	}
+
+	// Link active skills (never overwrite user-authored non-symlink dirs).
+	for name, src := range active {
+		dst, err := containedResourceDestination(claudeDir, KindSkill, name)
+		if err != nil {
+			continue
+		}
+		if fi, lerr := os.Lstat(dst); lerr == nil {
+			if fi.Mode()&os.ModeSymlink == 0 {
+				continue // preserve user-authored directory
+			}
+			if sameSymlinkTarget(dst, src) {
+				continue
+			}
+			_ = os.Remove(dst)
+		}
+		if err := createLink(src, dst); err != nil {
+			return err
+		}
+	}
+
+	// Prune stale symlinks that pointed into <agentsDir>/skills/* and are no longer active.
+	existing, err := os.ReadDir(claudeSkills)
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", claudeSkills, err)
+	}
+	absSrcRoot, _ := filepath.Abs(srcSkillsDir)
+	for _, e := range existing {
+		name := e.Name()
+		if name == "synced" || strings.HasPrefix(name, ".") {
+			continue
+		}
+		if _, ok := active[name]; ok {
+			continue
+		}
+		p := filepath.Join(claudeSkills, name)
+		fi, lerr := os.Lstat(p)
+		if lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		target, rerr := os.Readlink(p)
+		if rerr != nil {
+			continue
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Clean(filepath.Join(claudeSkills, target))
+		}
+		if absSrcRoot != "" && strings.HasPrefix(filepath.Clean(target), filepath.Clean(absSrcRoot)+string(os.PathSeparator)) {
+			_ = os.Remove(p)
+		}
+	}
+	return nil
+}
+
+// ensureLocalClaudeSkillsBridge links <repo>/.claude/skills -> ../.agents/skills
+// so Claude Code discovers profile-scoped skills materialized by `sage profile use`.
+// Never overwrites a real user-authored .claude/skills directory. Adds
+// `.claude/skills` to the repository's git info/exclude when inside a git repo.
+func ensureLocalClaudeSkillsBridge(absLocalAgentsDir string) error {
+	if filepath.Base(absLocalAgentsDir) != ".agents" {
+		return nil
+	}
+	repoRoot := filepath.Dir(absLocalAgentsDir)
+	skillsSrc := filepath.Join(absLocalAgentsDir, "skills")
+	if !dirExists(skillsSrc) {
+		return nil
+	}
+	claudeDir := filepath.Join(repoRoot, ".claude")
+	claudeSkills := filepath.Join(claudeDir, "skills")
+	wantRel := filepath.Join("..", ".agents", "skills")
+
+	if fi, err := os.Lstat(claudeSkills); err == nil {
+		if fi.Mode()&os.ModeSymlink == 0 {
+			// User-authored real directory; do not touch.
+			return nil
+		}
+		if tgt, rerr := os.Readlink(claudeSkills); rerr == nil && filepath.Clean(tgt) == filepath.Clean(wantRel) {
+			return ensureGitExcludeEntry(repoRoot, ".claude/skills")
+		}
+		return nil // symlink managed by something else
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	if err := os.MkdirAll(claudeDir, dirMode); err != nil {
+		return fmt.Errorf("creating %s: %w", claudeDir, err)
+	}
+	if err := os.Symlink(wantRel, claudeSkills); err != nil {
+		// Fall back to createLink (handles Windows junctions)
+		if lerr := createLink(skillsSrc, claudeSkills); lerr != nil {
+			return err
+		}
+	}
+	return ensureGitExcludeEntry(repoRoot, ".claude/skills")
+}
+
+// removeLocalClaudeSkillsBridge removes <repo>/.claude/skills only if it is
+// the symlink created by ensureLocalClaudeSkillsBridge.
+func removeLocalClaudeSkillsBridge(absLocalAgentsDir string) {
+	if filepath.Base(absLocalAgentsDir) != ".agents" {
+		return
+	}
+	repoRoot := filepath.Dir(absLocalAgentsDir)
+	claudeSkills := filepath.Join(repoRoot, ".claude", "skills")
+	fi, err := os.Lstat(claudeSkills)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		return
+	}
+	wantRel := filepath.Join("..", ".agents", "skills")
+	if tgt, rerr := os.Readlink(claudeSkills); rerr == nil && filepath.Clean(tgt) == filepath.Clean(wantRel) {
+		_ = os.Remove(claudeSkills)
+	}
+}
+
+// ensureGitExcludeEntry appends pattern to the repo's .git/info/exclude
+// (handling both normal repos and linked git worktrees) if not already present.
+func ensureGitExcludeEntry(repoRoot, pattern string) error {
+	gitEntry := filepath.Join(repoRoot, ".git")
+	fi, err := os.Stat(gitEntry)
+	if err != nil {
+		return nil // not a git repo root
+	}
+	gitDir := gitEntry
+	if !fi.IsDir() {
+		raw, rerr := os.ReadFile(gitEntry)
+		if rerr != nil {
+			return nil
+		}
+		line := strings.TrimSpace(string(raw))
+		if !strings.HasPrefix(line, "gitdir:") {
+			return nil
+		}
+		gd := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+		if !filepath.IsAbs(gd) {
+			gd = filepath.Join(repoRoot, gd)
+		}
+		gitDir = filepath.Clean(gd)
+		// Linked worktree: common info/exclude lives in commondir if present.
+		if commonRaw, cerr := os.ReadFile(filepath.Join(gitDir, "commondir")); cerr == nil {
+			cd := strings.TrimSpace(string(commonRaw))
+			if !filepath.IsAbs(cd) {
+				cd = filepath.Join(gitDir, cd)
+			}
+			gitDir = filepath.Clean(cd)
+		}
+	}
+	excludePath := filepath.Join(gitDir, "info", "exclude")
+	if err := os.MkdirAll(filepath.Dir(excludePath), dirMode); err != nil {
+		return nil
+	}
+	existing, _ := os.ReadFile(excludePath)
+	for _, line := range strings.Split(string(existing), "\n") {
+		if strings.TrimSpace(line) == pattern {
+			return nil
+		}
+	}
+	content := string(existing)
+	if len(content) > 0 && !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	content += pattern + "\n"
+	return os.WriteFile(excludePath, []byte(content), fileMode)
+}
+
+type scopedRule struct {
+	Name  string
+	Globs []string
+	Body  string
+}
+
+// parseScopedRule extracts `globs:` from YAML frontmatter of a markdown rule file.
+// Returns (rule, true) only when at least one glob pattern is declared.
+func parseScopedRule(filename string, raw []byte) (scopedRule, bool) {
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	if !strings.HasPrefix(text, "---\n") {
+		return scopedRule{}, false
+	}
+	rest := text[4:]
+	idx := strings.Index(rest, "\n---\n")
+	if idx < 0 {
+		return scopedRule{}, false
+	}
+	fm := rest[:idx]
+	body := strings.TrimLeft(rest[idx+5:], "\n")
+
+	var globs []string
+	lines := strings.Split(fm, "\n")
+	inGlobsList := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "globs:") {
+			inGlobsList = false
+			val := strings.TrimSpace(strings.TrimPrefix(trimmed, "globs:"))
+			if val == "" {
+				inGlobsList = true
+				continue
+			}
+			// Inline array ["a", "b"] or comma-separated string "a, b"
+			val = strings.TrimPrefix(val, "[")
+			val = strings.TrimSuffix(val, "]")
+			for _, part := range strings.Split(val, ",") {
+				g := strings.TrimSpace(part)
+				g = strings.Trim(g, `"'`)
+				if g != "" {
+					globs = append(globs, g)
+				}
+			}
+			continue
+		}
+		if inGlobsList {
+			if strings.HasPrefix(trimmed, "- ") {
+				g := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
+				g = strings.Trim(g, `"'`)
+				if g != "" {
+					globs = append(globs, g)
+				}
+				continue
+			}
+			if trimmed != "" {
+				inGlobsList = false
+			}
+		}
+	}
+	if len(globs) == 0 {
+		return scopedRule{}, false
+	}
+	return scopedRule{Name: filename, Globs: globs, Body: body}, true
+}
+
+func renderClaudeScopedRule(r scopedRule) []byte {
+	var b strings.Builder
+	b.WriteString("---\npaths:\n")
+	for _, g := range r.Globs {
+		fmt.Fprintf(&b, "  - %q\n", g)
+	}
+	b.WriteString("---\n")
+	b.WriteString(r.Body)
+	if !strings.HasSuffix(r.Body, "\n") {
+		b.WriteByte('\n')
+	}
+	return []byte(b.String())
+}
+
+func renderAntigravityScopedRule(r scopedRule) []byte {
+	var b strings.Builder
+	b.WriteString("---\ntrigger: glob\n")
+	fmt.Fprintf(&b, "globs: %q\n", strings.Join(r.Globs, ", "))
+	b.WriteString("---\n")
+	b.WriteString(r.Body)
+	if !strings.HasSuffix(r.Body, "\n") {
+		b.WriteByte('\n')
+	}
+	return []byte(b.String())
+}
+
+// syncScopedRules mirrors glob-scoped rules from <agentsDir>/rules/*.md into:
+//   - ~/.claude/rules/*.md (native Claude Code `paths:` rules)
+//   - ~/.gemini/config/plugins/sage-agents/rules/*.md (native AGY `trigger: glob` rules)
+//
+// Each destination keeps a `.sage-rules.json` manifest so removed upstream rules
+// are pruned without ever touching user-authored rule files.
+func syncScopedRules(agentsDir, home string) error {
+	srcDir := filepath.Join(agentsDir, "rules")
+	if !dirExists(srcDir) {
+		return nil
+	}
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", srcDir, err)
+	}
+
+	var rules []scopedRule
+	for _, e := range entries {
+		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".md") || strings.EqualFold(e.Name(), "README.md") {
+			continue
+		}
+		data, rerr := os.ReadFile(filepath.Join(srcDir, e.Name()))
+		if rerr != nil {
+			return fmt.Errorf("reading %s: %w", e.Name(), rerr)
+		}
+		if rule, ok := parseScopedRule(e.Name(), data); ok {
+			rules = append(rules, rule)
+		}
+	}
+
+	claudeDir := filepath.Join(home, ".claude")
+	if dirExists(claudeDir) {
+		if err := mirrorScopedRulesInto(filepath.Join(claudeDir, "rules"), rules, renderClaudeScopedRule); err != nil {
+			return err
+		}
+	}
+
+	agyPluginDir := filepath.Join(home, ".gemini", "config", "plugins", "sage-agents")
+	if dirExists(agyPluginDir) {
+		if err := mirrorScopedRulesInto(filepath.Join(agyPluginDir, "rules"), rules, renderAntigravityScopedRule); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func mirrorScopedRulesInto(dstDir string, rules []scopedRule, render func(scopedRule) []byte) error {
+	if err := os.MkdirAll(dstDir, dirMode); err != nil {
+		return fmt.Errorf("creating %s: %w", dstDir, err)
+	}
+	manifestPath := filepath.Join(dstDir, ruleMirrorManifest)
+	var prev ruleMirrorState
+	if raw, err := os.ReadFile(manifestPath); err == nil {
+		_ = json.Unmarshal(raw, &prev)
+	}
+
+	current := make(map[string]bool, len(rules))
+	names := make([]string, 0, len(rules))
+	for _, r := range rules {
+		current[r.Name] = true
+		names = append(names, r.Name)
+		if err := writeFileAtomic(filepath.Join(dstDir, r.Name), render(r), fileMode); err != nil {
+			return err
+		}
+	}
+	for _, oldName := range prev.Files {
+		if !current[oldName] {
+			_ = os.Remove(filepath.Join(dstDir, oldName))
+		}
+	}
+	sort.Strings(names)
+	mBytes, err := json.MarshalIndent(ruleMirrorState{Files: names}, "", "  ")
+	if err != nil {
+		return err
+	}
+	mBytes = append(mBytes, '\n')
+	return writeFileAtomic(manifestPath, mBytes, fileMode)
+}

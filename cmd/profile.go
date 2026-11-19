@@ -28,11 +28,12 @@ var (
 // ProfileDiffEntry describes one resource link or prune operation during
 // `sage profile use` or `sage profile clear`.
 type ProfileDiffEntry struct {
-	Action string       `json:"action"` // "link", "prune", "unchanged"
-	Kind   ResourceKind `json:"kind"`
-	Name   string       `json:"name"`
-	Source string       `json:"source,omitempty"`
-	Target string       `json:"target"`
+	Action  string       `json:"action"` // "link", "prune", "unchanged", "skip"
+	Kind    ResourceKind `json:"kind"`
+	Name    string       `json:"name"`
+	Source  string       `json:"source,omitempty"`
+	Target  string       `json:"target"`
+	Warning string       `json:"warning,omitempty"`
 }
 
 // ProfileUseReport is the structured result for `sage profile use` and `clear`.
@@ -45,6 +46,7 @@ type ProfileUseReport struct {
 	Linked           int                `json:"linked"`
 	Pruned           int                `json:"pruned"`
 	Unchanged        int                `json:"unchanged"`
+	Skipped          int                `json:"skipped,omitempty"`
 	Changes          []ProfileDiffEntry `json:"changes"`
 }
 
@@ -374,7 +376,7 @@ func init() {
 }
 
 func resolveGlobalAgentsDir() string {
-	if !localFlag && agentsDir != "" && agentsDir != ".agents" {
+	if !localFlag && agentsDir != "" && agentsDir != ".agents" && isGlobalAgentsDir(agentsDir) {
 		return agentsDir
 	}
 	home, err := os.UserHomeDir()
@@ -382,6 +384,32 @@ func resolveGlobalAgentsDir() string {
 		return agentsDir
 	}
 	return filepath.Join(home, ".agents")
+}
+
+// resourceActive reports whether r of kind belongs to the active resource set.
+//
+// Commands are harness-level shortcuts that sage discovers from a `commands/`
+// directory, so they usually carry no profile — and a resource with no profiles
+// matches no profile. An unprofiled command therefore stays active; a command
+// that names profiles follows them like every other kind.
+func resourceActive(kind ResourceKind, r Resource, expanded []string) bool {
+	if ResourceMatchesProfiles(r, expanded) {
+		return true
+	}
+	return kind == KindCommand && len(r.Profiles) == 0
+}
+
+// filterActiveResources returns the resources of kind in the active set for
+// requested profiles, using resourceActive's command rule.
+func (c *Config) filterActiveResources(kind ResourceKind, requested []string) []Resource {
+	expanded := c.ExpandProfiles(requested)
+	var out []Resource
+	for _, r := range c.Resources(kind) {
+		if resourceActive(kind, r, expanded) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func catalogRoot(baseAgentsDir string) string {
@@ -505,7 +533,7 @@ func reconcileGlobalActiveProfiles(globalDir string, cfg *Config, preview bool) 
 
 	for _, kind := range allResourceKinds {
 		for _, r := range cfg.Resources(kind) {
-			active := ResourceMatchesProfiles(r, expanded)
+			active := resourceActive(kind, r, expanded)
 			dst, err := containedResourceDestination(globalDir, kind, r.Name)
 			if err != nil {
 				continue
@@ -541,19 +569,34 @@ func reconcileGlobalActiveProfiles(globalDir string, cfg *Config, preview bool) 
 						return report, err
 					}
 				}
-			} else if dstExists {
-				report.Pruned++
-				report.Changes = append(report.Changes, ProfileDiffEntry{
-					Action: "prune",
-					Kind:   kind,
-					Name:   r.Name,
-					Target: dst,
-				})
-				if !preview {
-					_ = os.RemoveAll(dst)
-					if kind == KindSkill && geminiConfigRoot != "" {
-						if gemDst, gerr := containedResourceDestination(geminiConfigRoot, KindSkill, r.Name); gerr == nil {
-							_ = os.RemoveAll(gemDst)
+			} else {
+				if dstExists {
+					report.Pruned++
+					report.Changes = append(report.Changes, ProfileDiffEntry{
+						Action: "prune",
+						Kind:   kind,
+						Name:   r.Name,
+						Target: dst,
+					})
+					if !preview {
+						_ = os.RemoveAll(dst)
+					}
+				}
+				if kind == KindSkill && geminiConfigRoot != "" {
+					if gemDst, gerr := containedResourceDestination(geminiConfigRoot, KindSkill, r.Name); gerr == nil {
+						if _, stErr := os.Lstat(gemDst); stErr == nil {
+							if !dstExists {
+								report.Pruned++
+								report.Changes = append(report.Changes, ProfileDiffEntry{
+									Action: "prune",
+									Kind:   kind,
+									Name:   r.Name,
+									Target: gemDst,
+								})
+							}
+							if !preview {
+								_ = os.RemoveAll(gemDst)
+							}
 						}
 					}
 				}
@@ -563,6 +606,9 @@ func reconcileGlobalActiveProfiles(globalDir string, cfg *Config, preview bool) 
 
 	if !preview && isGlobal {
 		_ = mirrorExistingSkills(globalDir)
+		if home != "" {
+			_ = syncClaudeGlobalSkills(globalDir, home)
+		}
 	}
 	return report, nil
 }
@@ -616,8 +662,8 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 	}
 
 	desired := make(map[string]Resource) // "<kind>:<name>" -> Resource
-	for _, kind := range []ResourceKind{KindSkill, KindAgent, KindTask, KindMemory} {
-		for _, r := range globalCfg.FilterResourcesByProfiles(kind, profiles) {
+	for _, kind := range allResourceKinds {
+		for _, r := range globalCfg.filterActiveResources(kind, profiles) {
 			desired[string(kind)+":"+r.Name] = r
 		}
 	}
@@ -626,18 +672,35 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 	var nextManaged []string
 
 	// 1. Link desired resources.
-	for _, kind := range []ResourceKind{KindSkill, KindAgent, KindTask, KindMemory} {
-		for _, r := range globalCfg.FilterResourcesByProfiles(kind, profiles) {
+	for _, kind := range allResourceKinds {
+		for _, r := range globalCfg.filterActiveResources(kind, profiles) {
 			key := string(kind) + ":" + r.Name
 			nextManaged = append(nextManaged, key)
 
 			src, serr := resolveCatalogResourceSource(globalDir, kind, r)
 			if serr != nil {
-				return serr
+				// A single unavailable source must never fail the whole switch:
+				// the other resources are still worth materializing.
+				report.Skipped++
+				report.Changes = append(report.Changes, ProfileDiffEntry{
+					Action:  "skip",
+					Kind:    kind,
+					Name:    r.Name,
+					Target:  filepath.Join(localAgentsDir, subDir(kind), r.Name),
+					Warning: serr.Error(),
+				})
+				continue
 			}
 			dst, derr := containedResourceDestination(absLocalDir, kind, r.Name)
 			if derr != nil {
-				return derr
+				report.Skipped++
+				report.Changes = append(report.Changes, ProfileDiffEntry{
+					Action:  "skip",
+					Kind:    kind,
+					Name:    r.Name,
+					Warning: derr.Error(),
+				})
+				continue
 			}
 
 			if fi, lerr := os.Lstat(dst); lerr == nil {
@@ -753,6 +816,9 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 		if err := ensureLocalAgentsGitignore(absLocalDir); err != nil {
 			return err
 		}
+		if err := ensureLocalClaudeSkillsBridge(absLocalDir); err != nil {
+			return err
+		}
 	}
 
 	return renderProfileUseReport(out, report, asJSON, quiet)
@@ -804,6 +870,7 @@ func executeLocalProfileClear(localAgentsDir string, preview, asJSON bool, out i
 			_ = localCfg.Save(absLocalDir)
 		}
 		_ = os.Remove(filepath.Join(absLocalDir, profileManagedMarkerFile))
+		removeLocalClaudeSkillsBridge(absLocalDir)
 	}
 
 	return renderProfileUseReport(out, report, asJSON, false)
@@ -883,7 +950,7 @@ func ensureLocalAgentsGitignore(localAgentsDir string) error {
 	if _, err := os.Stat(gitignorePath); err == nil {
 		return nil
 	}
-	body := "# Managed by sage profile — keep sage.yaml tracked, ignore materialized links\nskills/\nagents/\ntasks/\nmemories/\ncommands/\n.sage-profile-links\n!.gitignore\n!sage.yaml\n"
+	body := "# Managed by sage profile — ignore materialized profile state by default\n# Run 'git add -f .agents/sage.yaml' to pin active_profiles in git.\n*\n"
 	return writeFileAtomic(gitignorePath, []byte(body), fileMode)
 }
 
@@ -902,7 +969,7 @@ func renderProfileUseReport(out io.Writer, report ProfileUseReport, asJSON, quie
 		fmt.Fprintf(out, "%s profile clear in %s (%s): -%d pruned\n",
 			prefix, report.AgentsDir, report.Scope, report.Pruned)
 	} else {
-		fmt.Fprintf(out, "%s profiles [%s] (expanded: %s) in %s (%s): +%d linked, -%d pruned, =%d unchanged\n",
+		fmt.Fprintf(out, "%s profiles [%s] (expanded: %s) in %s (%s): +%d linked, -%d pruned, =%d unchanged",
 			prefix,
 			strings.Join(report.Requested, ", "),
 			strings.Join(report.ExpandedProfiles, ", "),
@@ -912,13 +979,20 @@ func renderProfileUseReport(out io.Writer, report ProfileUseReport, asJSON, quie
 			report.Pruned,
 			report.Unchanged,
 		)
+		if report.Skipped > 0 {
+			fmt.Fprintf(out, ", !%d skipped", report.Skipped)
+		}
+		fmt.Fprintln(out)
 	}
 	for _, c := range report.Changes {
-		sym := "+"
-		if c.Action == "prune" {
-			sym = "-"
+		switch c.Action {
+		case "prune":
+			fmt.Fprintf(out, "  - %s %s\n", c.Kind, c.Name)
+		case "skip":
+			fmt.Fprintf(out, "  ! %s %s (%s)\n", c.Kind, c.Name, c.Warning)
+		default:
+			fmt.Fprintf(out, "  + %s %s\n", c.Kind, c.Name)
 		}
-		fmt.Fprintf(out, "  %s %s %s\n", sym, c.Kind, c.Name)
 	}
 	return nil
 }

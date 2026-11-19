@@ -114,6 +114,7 @@ sage keeps a manifest of every resource it installed and where that resource cam
 - **Remote resource** — `sage add owner/repo/path` shallow-clones the repository at the tracked ref and copies the resource into the agents directory. `sage sync` re-clones, so the installed copy follows its source.
 - **Local resource** — `sage add ~/code/my-skills` creates a **symlink** from the agents directory to your source directory, so edits are live and no copy exists to go stale. This is the one place symlinks are explained; everything else cross-references here.
 - **Gemini mirror** — when the agents directory resolves to `~/.agents` (the default, whether or not you pass it as `--agents-dir`), skills are also installed into `~/.gemini/config/skills/` for Gemini and Antigravity. Any other directory is not mirrored.
+- **Command mirrors** — `~/.agents/commands/*.md` is the portable form of a slash command. A global `sage sync` also copies every markdown command into the private command directory of each harness installed on the host that only reads its own: `~/.omp/agent/commands/`, `~/.claude/commands/`, `~/.codex/commands/`, and `~/.config/opencode/commands/`. A hidden `.sage-commands.json` beside each mirror records exactly what sage placed there, so a command removed upstream is pruned on the next sync, and a file you wrote yourself in that directory is never overwritten (sage stops with an error naming it).
 - **Transactions** — an update is staged beside its destination, the previous version is backed up, and the swap is renamed into place; on failure the previous version is restored. Staging and backup directories left behind by an interrupted run are reconciled on the next command.
 - **No cache, no `git` binary** — cloning uses [go-git](https://github.com/go-git/go-git) inside the sage binary.
 
@@ -127,7 +128,7 @@ sage installs the four markdown content types the [.agents Protocol](https://dot
 | Agents | `agent.md` | `~/.agents/agents/<name>/` | You want a specialist profile to delegate a whole class of work to, with its own instructions |
 | Tasks | `task.md` | `~/.agents/tasks/<name>/` | You want a recurring job (a review, a digest) that the agent runs on a schedule |
 | Memories | `memories/*.md` | `~/.agents/memories/<name>` (a file; the `.md` suffix is dropped from the name) | You want durable context that survives a session: decisions, conventions, preferences |
-| Commands | any file directly inside a `commands/` directory | `~/.agents/commands/<name>` (a file; `<name>` keeps its extension) | You want a saved command or helper script alongside the agent configuration |
+| Commands | any `.md` file directly inside a `commands/` directory | `~/.agents/commands/<name>` (a file; `<name>` keeps its extension), then mirrored into each installed harness's own command directory on `sage sync` | You want a saved slash command (or helper file) alongside the agent configuration |
 
 Marker files are matched case-insensitively (`SKILL.md`, `agent.md`, `task.md` all work).
 

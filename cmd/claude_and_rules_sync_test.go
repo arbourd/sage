@@ -1,0 +1,134 @@
+package cmd
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSyncClaudeGlobalSkillsPreservesSyncedAndPrunesStale(t *testing.T) {
+	fakeHome := t.TempDir()
+	agentsDir := filepath.Join(fakeHome, ".agents")
+	claudeSkills := filepath.Join(fakeHome, ".claude", "skills")
+	if err := os.MkdirAll(filepath.Join(claudeSkills, "synced", "cloud-skill"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(agentsDir, "skills", "go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentsDir, "skills", "go", "SKILL.md"), []byte("---\nname: go\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-create a stale symlink pointing into ~/.agents/skills/old-skill
+	if err := os.Symlink(filepath.Join(agentsDir, "skills", "old-skill"), filepath.Join(claudeSkills, "old-skill")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syncClaudeGlobalSkills(agentsDir, fakeHome); err != nil {
+		t.Fatalf("syncClaudeGlobalSkills: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(claudeSkills, "go", "SKILL.md")); err != nil {
+		t.Fatalf("expected active skill linked in ~/.claude/skills/go: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(claudeSkills, "old-skill")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale symlink old-skill to be pruned")
+	}
+	if _, err := os.Stat(filepath.Join(claudeSkills, "synced", "cloud-skill")); err != nil {
+		t.Fatalf("expected ~/.claude/skills/synced to be preserved: %v", err)
+	}
+}
+
+func TestLocalProfileUseBridgesClaudeSkillsAndExcludesGit(t *testing.T) {
+	globalDir, _ := setupProfileTestGlobalDir(t)
+	projectDir := t.TempDir()
+	// Simulate a git repository
+	if err := os.MkdirAll(filepath.Join(projectDir, ".git", "info"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	localAgents := filepath.Join(projectDir, ".agents")
+	cfg, err := LoadConfig(globalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := executeLocalProfileUse(globalDir, cfg, localAgents, []string{"go"}, false, true, false, &buf); err != nil {
+		t.Fatalf("executeLocalProfileUse: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, ".claude", "skills", "go", "SKILL.md")); err != nil {
+		t.Fatalf("expected .claude/skills/go/SKILL.md via bridge: %v", err)
+	}
+	excl, err := os.ReadFile(filepath.Join(projectDir, ".git", "info", "exclude"))
+	if err != nil {
+		t.Fatalf("reading .git/info/exclude: %v", err)
+	}
+	if !strings.Contains(string(excl), ".claude/skills") {
+		t.Fatalf("expected .claude/skills in .git/info/exclude, got %q", string(excl))
+	}
+
+	// Clearing profile removes bridge symlink cleanly.
+	buf.Reset()
+	if err := executeLocalProfileClear(localAgents, false, true, &buf); err != nil {
+		t.Fatalf("executeLocalProfileClear: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(projectDir, ".claude", "skills")); !os.IsNotExist(err) {
+		t.Fatalf("expected .claude/skills bridge symlink removed on clear")
+	}
+}
+
+func TestSyncScopedRulesEmitsClaudeAndAGYAndPrunesDeleted(t *testing.T) {
+	fakeHome := t.TempDir()
+	agentsDir := filepath.Join(fakeHome, ".agents")
+	if err := os.MkdirAll(filepath.Join(agentsDir, "rules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".gemini", "config", "plugins", "sage-agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	goRule := "---\nglobs:\n  - \"**/*.go\"\n  - \"**/go.mod\"\n---\n# Go Rule\nRun go vet.\n"
+	if err := os.WriteFile(filepath.Join(agentsDir, "rules", "go.md"), []byte(goRule), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentsDir, "rules", "README.md"), []byte("# README\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syncScopedRules(agentsDir, fakeHome); err != nil {
+		t.Fatalf("syncScopedRules: %v", err)
+	}
+
+	cRule, err := os.ReadFile(filepath.Join(fakeHome, ".claude", "rules", "go.md"))
+	if err != nil {
+		t.Fatalf("expected Claude rule: %v", err)
+	}
+	if !strings.Contains(string(cRule), "paths:\n  - \"**/*.go\"\n  - \"**/go.mod\"") {
+		t.Fatalf("unexpected Claude rule format:\n%s", string(cRule))
+	}
+
+	aRule, err := os.ReadFile(filepath.Join(fakeHome, ".gemini", "config", "plugins", "sage-agents", "rules", "go.md"))
+	if err != nil {
+		t.Fatalf("expected AGY rule: %v", err)
+	}
+	if !strings.Contains(string(aRule), "trigger: glob\nglobs: \"**/*.go, **/go.mod\"") {
+		t.Fatalf("unexpected AGY rule format:\n%s", string(aRule))
+	}
+
+	// Remove source rule -> pruned on next sync.
+	if err := os.Remove(filepath.Join(agentsDir, "rules", "go.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncScopedRules(agentsDir, fakeHome); err != nil {
+		t.Fatalf("syncScopedRules prune: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(fakeHome, ".claude", "rules", "go.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected removed rule pruned from ~/.claude/rules")
+	}
+	if _, err := os.Stat(filepath.Join(fakeHome, ".gemini", "config", "plugins", "sage-agents", "rules", "go.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected removed rule pruned from AGY sage-agents/rules")
+	}
+}

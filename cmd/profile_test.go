@@ -190,3 +190,108 @@ func TestGlobalProfileUseSeedsCatalogAndPrunesInactive(t *testing.T) {
 		}
 	}
 }
+
+func TestProfileMaterializesUnprofiledCommands(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	globalDir := filepath.Join(fakeHome, ".agents")
+	if err := os.MkdirAll(filepath.Join(globalDir, "commands"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commandFile := filepath.Join(globalDir, "commands", "demo.md")
+	if err := os.WriteFile(commandFile, []byte("---\ndescription: demo\n---\nbody\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &Config{
+		SchemaVersion: CurrentSchemaVersion,
+		Profiles:      map[string]ProfileSpec{"core": {Description: "Always-on baseline"}},
+		// Discovered command: tracked, but no profiles.
+		Commands: []Resource{{Name: "demo.md", Path: "commands/demo.md"}},
+	}
+	if err := cfg.Save(globalDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Global materialization must keep an unprofiled command active.
+	var buf bytes.Buffer
+	if err := executeGlobalProfileUse(globalDir, cfg, []string{"core"}, false, true, false, &buf); err != nil {
+		t.Fatalf("executeGlobalProfileUse: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(globalDir, "commands", "demo.md")); err != nil {
+		t.Fatalf("expected the unprofiled command to stay active in %s/commands: %v", globalDir, err)
+	}
+
+	// Local materialization must link it into the project too.
+	localAgents := filepath.Join(t.TempDir(), ".agents")
+	buf.Reset()
+	if err := executeLocalProfileUse(globalDir, cfg, localAgents, []string{"core"}, false, true, false, &buf); err != nil {
+		t.Fatalf("executeLocalProfileUse: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(localAgents, "commands", "demo.md")); err != nil {
+		t.Fatalf("expected command to be materialized into %s/commands: %v", localAgents, err)
+	}
+}
+
+func TestLocalProfileUseSkipsUnavailableCommandSource(t *testing.T) {
+	globalDir, _ := setupProfileTestGlobalDir(t)
+	cfg, err := LoadConfig(globalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A manifest entry whose source was never installed must not fail the switch.
+	cfg.Commands = []Resource{{Name: "ghost.md", Path: "commands/ghost.md"}}
+	if err := cfg.Save(globalDir); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadConfig(globalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	localAgents := filepath.Join(t.TempDir(), ".agents")
+	var buf bytes.Buffer
+	if err := executeLocalProfileUse(globalDir, cfg, localAgents, []string{"core"}, false, true, false, &buf); err != nil {
+		t.Fatalf("a missing command source must not fail the switch: %v", err)
+	}
+	var rep ProfileUseReport
+	if err := json.Unmarshal(buf.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Skipped != 1 {
+		t.Fatalf("expected 1 skipped resource, got %+v", rep)
+	}
+	if _, err := os.Stat(filepath.Join(localAgents, "skills", "i-have-adhd", "SKILL.md")); err != nil {
+		t.Fatalf("expected the rest of the profile to materialize: %v", err)
+	}
+}
+
+func TestGlobalProfilePrunesOrphanedGeminiSkills(t *testing.T) {
+	globalDir, fakeHome := setupProfileTestGlobalDir(t)
+
+	// Simulate an inactive skill ('article-writing') already removed from
+	// ~/.agents/skills/ but still stranded in ~/.gemini/config/skills/.
+	if err := os.RemoveAll(filepath.Join(globalDir, "skills", "article-writing")); err != nil {
+		t.Fatal(err)
+	}
+	gemStale := filepath.Join(fakeHome, ".gemini", "config", "skills", "article-writing")
+	if err := os.MkdirAll(gemStale, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gemStale, "SKILL.md"), []byte("---\nname: article-writing\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadConfig(globalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := executeGlobalProfileUse(globalDir, cfg, []string{"core"}, false, true, false, &buf); err != nil {
+		t.Fatalf("executeGlobalProfileUse: %v", err)
+	}
+	if _, err := os.Lstat(gemStale); !os.IsNotExist(err) {
+		t.Fatalf("expected stale ~/.gemini/config/skills/article-writing to be pruned, stat err=%v", err)
+	}
+}

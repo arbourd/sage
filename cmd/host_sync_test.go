@@ -161,6 +161,10 @@ func TestInvertedSymlinkRepairAndHostHarnessSync(t *testing.T) {
 	if err := os.MkdirAll(claudeDir, 0755); err != nil {
 		t.Fatal(err)
 	}
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexDir, 0755); err != nil {
+		t.Fatal(err)
+	}
 
 	// Create inverted symlinks: ~/.agents/skills -> ~/.omp/agent/skills and ~/.gemini/config/skills -> ~/.omp/agent/skills
 	agentsSkills := filepath.Join(agentsDir, "skills")
@@ -232,11 +236,12 @@ func TestInvertedSymlinkRepairAndHostHarnessSync(t *testing.T) {
 		t.Errorf("expected skill alpha to be reachable via ~/.omp/agent/skills: %v", err)
 	}
 
-	// 2. Verify AGENTS.md propagated to RULES.md, GEMINI.md, and CLAUDE.md
+	// 2. Verify AGENTS.md propagated to RULES.md, GEMINI.md, CLAUDE.md, and Codex's AGENTS.md
 	for _, dst := range []string{
 		filepath.Join(ompAgentDir, "RULES.md"),
 		filepath.Join(home, ".gemini", "GEMINI.md"),
 		filepath.Join(claudeDir, "CLAUDE.md"),
+		filepath.Join(codexDir, "AGENTS.md"),
 	} {
 		got, err := os.ReadFile(dst)
 		if err != nil {
@@ -300,5 +305,92 @@ func TestInvertedSymlinkRepairAndHostHarnessSync(t *testing.T) {
 		if !ok || servers["codegraph"] == nil {
 			t.Errorf("%s missing mcpServers.codegraph: %+v", mcpDst, parsed)
 		}
+	}
+}
+
+func TestSyncHostCommandsMirrorsAndPrunes(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	agentsDir := filepath.Join(home, ".agents")
+	ompAgentDir := filepath.Join(home, ".omp", "agent")
+	claudeDir := filepath.Join(home, ".claude")
+	codexDir := filepath.Join(home, ".codex")
+	for _, dir := range []string{agentsDir, ompAgentDir, claudeDir, codexDir} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mkFile(t, agentsDir, "commands/sage-profile.md", "---\ndescription: switch profile\n---\nrun sage profile use $ARGUMENTS\n")
+	mkFile(t, agentsDir, "commands/second.md", "---\ndescription: second\n---\nbody\n")
+
+	if err := syncHostCommands(agentsDir, home, ompAgentDir); err != nil {
+		t.Fatalf("syncHostCommands: %v", err)
+	}
+
+	wantDirs := []string{
+		filepath.Join(ompAgentDir, "commands"),
+		filepath.Join(claudeDir, "commands"),
+		filepath.Join(codexDir, "commands"),
+	}
+	for _, dir := range wantDirs {
+		for _, name := range []string{"sage-profile.md", "second.md"} {
+			got, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatalf("%s/%s not mirrored: %v", dir, name, err)
+			}
+			if !strings.Contains(string(got), "description:") {
+				t.Errorf("%s/%s content not copied verbatim: %q", dir, name, got)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(dir, commandMirrorManifest)); err != nil {
+			t.Errorf("%s missing manifest: %v", dir, err)
+		}
+	}
+
+	// A command deleted upstream is pruned from the harness mirrors.
+	if err := os.Remove(filepath.Join(agentsDir, "commands", "second.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncHostCommands(agentsDir, home, ompAgentDir); err != nil {
+		t.Fatalf("second syncHostCommands: %v", err)
+	}
+	for _, dir := range wantDirs {
+		if _, err := os.Stat(filepath.Join(dir, "second.md")); !os.IsNotExist(err) {
+			t.Errorf("%s/second.md should be pruned, stat err = %v", dir, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "sage-profile.md")); err != nil {
+			t.Errorf("%s/sage-profile.md should survive: %v", dir, err)
+		}
+	}
+
+	// A hand-authored command of the same name is never overwritten.
+	handAuthored := filepath.Join(claudeDir, "commands", "second.md")
+	if err := os.MkdirAll(filepath.Dir(handAuthored), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(handAuthored, []byte("mine\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	mkFile(t, agentsDir, "commands/second.md", "---\ndescription: second\n---\nbody\n")
+	err := syncHostCommands(agentsDir, home, ompAgentDir)
+	if err == nil {
+		t.Fatalf("expected a refusal to overwrite %s", handAuthored)
+	}
+	if !strings.Contains(err.Error(), "not created by sage") {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if got, _ := os.ReadFile(handAuthored); string(got) != "mine\n" {
+		t.Errorf("hand-authored command was modified: %q", got)
+	}
+
+	// No source directory is a no-op, not an error.
+	if err := os.RemoveAll(filepath.Join(agentsDir, "commands")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncHostCommands(agentsDir, home, ompAgentDir); err != nil {
+		t.Fatalf("syncHostCommands with no source dir: %v", err)
 	}
 }

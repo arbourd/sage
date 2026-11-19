@@ -495,7 +495,7 @@ var syncCmd = &cobra.Command{
 			failed++
 		}
 
-		if selector.empty() && isGlobalAgentsDir(agentsDir) {
+		if isGlobalAgentsDir(agentsDir) {
 			if err := syncHostHarnesses(agentsDir, cmd.OutOrStdout()); err != nil {
 				fmt.Printf("✗ syncing host harnesses: %s\n", err)
 				failed++
