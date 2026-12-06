@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -47,7 +48,8 @@ func TestSaveAtomic_FailedWriteLeavesPreviousManifestUntouched(t *testing.T) {
 		t.Fatalf("reading initial manifest: %v", err)
 	}
 
-	// 2. Test failure during rename in Save.
+	// 2. Test a publish failure: a read-only directory rejects the staging
+	// file, so Save and SaveForRemove both fail with the manifest untouched.
 	cfg2 := &Config{
 		SchemaVersion: CurrentSchemaVersion,
 		Skills: []Resource{
@@ -56,61 +58,52 @@ func TestSaveAtomic_FailedWriteLeavesPreviousManifestUntouched(t *testing.T) {
 		},
 	}
 
-	testManifestRenameHook = func(oldpath, newpath string) error {
-		return errors.New("simulated rename failure")
-	}
-	t.Cleanup(func() { testManifestRenameHook = nil })
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		err = cfg2.Save(dir)
+		if err == nil {
+			t.Fatal("expected Save to fail in a read-only directory")
+		}
+		err = cfg2.SaveForRemove(dir)
+		if err == nil {
+			t.Fatal("expected SaveForRemove to fail in a read-only directory")
+		}
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
 
-	err = cfg2.Save(dir)
-	if err == nil || !strings.Contains(err.Error(), "simulated rename failure") {
-		t.Fatalf("expected simulated rename failure from Save, got: %v", err)
-	}
+		// No staging file may remain in dir.
+		entries, rerr := os.ReadDir(dir)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".fileflow-") {
+				t.Errorf("staging file was not cleaned up after failed publish: %s", e.Name())
+			}
+		}
 
-	// Verify no temporary files remain in dir.
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "sage-") && strings.HasSuffix(e.Name(), ".tmp") {
-			t.Errorf("temporary file was not cleaned up after failed rename: %s", e.Name())
+		// The manifest is byte-identical to the original.
+		afterBytes, rerr := os.ReadFile(manifestPath)
+		if rerr != nil {
+			t.Fatalf("reading manifest after failed save: %v", rerr)
+		}
+		if !bytes.Equal(origBytes, afterBytes) {
+			t.Fatalf("manifest bytes changed after failed publish: got %q, want %q", string(afterBytes), string(origBytes))
+		}
+		loaded, lerr := LoadConfig(dir)
+		if lerr != nil {
+			t.Fatalf("failed to parse manifest after failed save: %v", lerr)
+		}
+		if len(loaded.Skills) != 1 || loaded.Skills[0].Name != "initial-skill" {
+			t.Fatalf("unexpected content after failed save: %+v", loaded)
 		}
 	}
 
-	// Verify the manifest is byte-identical to original.
-	afterBytes, err := os.ReadFile(manifestPath)
-	if err != nil {
-		t.Fatalf("reading manifest after failed save: %v", err)
-	}
-	if !bytes.Equal(origBytes, afterBytes) {
-		t.Fatalf("manifest bytes changed after failed rename: got %q, want %q", string(afterBytes), string(origBytes))
-	}
-
-	// Verify the manifest still parses and contains original data.
-	loaded, err := LoadConfig(dir)
-	if err != nil {
-		t.Fatalf("failed to parse manifest after failed save: %v", err)
-	}
-	if len(loaded.Skills) != 1 || loaded.Skills[0].Name != "initial-skill" {
-		t.Fatalf("unexpected content after failed save: %+v", loaded)
-	}
-
-	// 3. Test failure during rename in SaveForRemove.
-	err = cfg2.SaveForRemove(dir)
-	if err == nil || !strings.Contains(err.Error(), "simulated rename failure") {
-		t.Fatalf("expected simulated rename failure from SaveForRemove, got: %v", err)
-	}
-	afterBytes2, err := os.ReadFile(manifestPath)
-	if err != nil {
-		t.Fatalf("reading manifest after failed SaveForRemove: %v", err)
-	}
-	if !bytes.Equal(origBytes, afterBytes2) {
-		t.Fatalf("manifest bytes changed after failed SaveForRemove: got %q, want %q", string(afterBytes2), string(origBytes))
-	}
-
-	// 4. Test failure during write in saveTo.
-	testManifestRenameHook = nil
-	testManifestWriteHook = func(f *os.File) error {
+	// 3. Test failure during write in saveTo.
+	testManifestWriteHook = func(io.Writer) error {
 		return errors.New("simulated write hook failure")
 	}
 	t.Cleanup(func() { testManifestWriteHook = nil })

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/spf13/fileflow"
 	"gopkg.in/yaml.v3"
 )
 
@@ -179,10 +180,8 @@ func loadConfig(dir string, validate bool) (*Config, error) {
 	return &cfg, nil
 }
 
-var (
-	testManifestWriteHook  func(f *os.File) error
-	testManifestRenameHook func(oldpath, newpath string) error
-)
+// testManifestWriteHook, when non-nil, runs inside the staged write.
+var testManifestWriteHook func(w io.Writer) error
 
 // Save writes the manifest to the given agents directory.
 func (c *Config) Save(dir string) error {
@@ -229,68 +228,19 @@ func (c *Config) saveTo(dir string) error {
 		mode = info.Mode().Perm()
 	}
 
-	tmpFile, err := os.CreateTemp(dir, "sage-*.yaml.tmp")
+	err = fileflow.ReplaceFunc(manifestPath, mode, func(w io.Writer) error {
+		if _, err := w.Write(data); err != nil {
+			return fmt.Errorf("writing %s: %w", manifestPath, err)
+		}
+		if testManifestWriteHook != nil {
+			return testManifestWriteHook(w)
+		}
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("creating temporary manifest in %s: %w", dir, err)
+		return fmt.Errorf("replacing %s: %w", manifestPath, err)
 	}
-	tmpPath := tmpFile.Name()
-	tmpClosed := false
-	tmpRemoved := false
-	defer func() {
-		if !tmpClosed {
-			_ = tmpFile.Close()
-		}
-		if !tmpRemoved {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmpFile.Chmod(mode); err != nil {
-		return fmt.Errorf("setting permissions on %s: %w", tmpPath, err)
-	}
-
-	if _, err := tmpFile.Write(data); err != nil {
-		return fmt.Errorf("writing %s: %w", tmpPath, err)
-	}
-
-	if testManifestWriteHook != nil {
-		if err := testManifestWriteHook(tmpFile); err != nil {
-			return err
-		}
-	}
-
-	if err := tmpFile.Sync(); err != nil {
-		return fmt.Errorf("syncing %s: %w", tmpPath, err)
-	}
-
-	tmpClosed = true
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("closing %s: %w", tmpPath, err)
-	}
-
-	if testManifestRenameHook != nil {
-		if err := testManifestRenameHook(tmpPath, manifestPath); err != nil {
-			return fmt.Errorf("replacing %s: %w", manifestPath, err)
-		}
-	} else {
-		if err := os.Rename(tmpPath, manifestPath); err != nil {
-			return fmt.Errorf("replacing %s: %w", manifestPath, err)
-		}
-	}
-	tmpRemoved = true
-
-	syncDir(dir)
-
 	return nil
-}
-
-func syncDir(dir string) {
-	d, err := os.Open(dir)
-	if err != nil {
-		return
-	}
-	defer d.Close()
-	_ = d.Sync()
 }
 
 // Validate validates all resource entries in the manifest, checking that every

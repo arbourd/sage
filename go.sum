@@ -68,6 +68,8 @@ github.com/skeema/knownhosts v1.3.1 h1:X2osQ+RAjK76shCbvhHHHVl3ZlgDm8apHEHFqRjnB
 github.com/skeema/knownhosts v1.3.1/go.mod h1:r7KTdC8l4uxWRyK2TpQZ/1o5HaSzh06ePQNxPwTcfiY=
 github.com/spf13/cobra v1.10.2 h1:DMTTonx5m65Ic0GOoRY2c16WCbHxOOw6xxezuLaBpcU=
 github.com/spf13/cobra v1.10.2/go.mod h1:7C1pvHqHw5A4vrJfjNwvOdzYu0Gml16OCs2GRiTUUS4=
+github.com/spf13/fileflow v0.4.0 h1:6/bo1temeEoR5QSjtEl3O1+PAd/Qu6Xp/pL4wW1i9eg=
+github.com/spf13/fileflow v0.4.0/go.mod h1:0WBu0BKpvs/dU+Bw5IfgxLYW8te4DwDPERKpGfsFO4Y=
 github.com/spf13/pathologize v1.1.0 h1:ByNoCEj7iPpZeZ2dUv52ky5TnfJv5IpNLilpaiAAW3I=
 github.com/spf13/pathologize v1.1.0/go.mod h1:CwE+2y5kdp5EBv1kxhXujQo2SrY0s+rYAM02KluGFEs=
 github.com/spf13/pflag v1.0.9 h1:9exaQaMOCwffKiiiYk6/BndUBv+iRViNW+4lEMi0PvY=
