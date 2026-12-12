@@ -151,6 +151,11 @@ func compileSelectors(selectors []string, cfg *Config) (*resourceSelector, error
 func newSyncCmd(root *rootOptions) *cobra.Command {
 	var preview bool
 	var previewJSON bool
+	// Flags bind to locals so building two command trees concurrently cannot
+	// race; they reach the clone path when the command runs. A process runs one
+	// sync at a time.
+	stallTimeout := cloneStallTimeoutDefault()
+	overallTimeout := cloneTimeoutDefault()
 
 	cmd := &cobra.Command{
 		Use:               "sync [<selector>...]",
@@ -159,12 +164,15 @@ func newSyncCmd(root *rootOptions) *cobra.Command {
 		// Selectors are positional: a name or a source repo (see compileSelectors).
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			cloneStallTimeout, cloneTimeout = stallTimeout, overallTimeout
 			return runSync(cmd.Context(), root, args, preview, previewJSON)
 		},
 	}
 
 	cmd.Flags().BoolVarP(&preview, "preview", "n", false, "report drift without changing anything (read-only; exit 1 on drift)")
 	cmd.Flags().BoolVar(&previewJSON, "json", false, "output preview report as JSON (requires --preview)")
+	cmd.Flags().DurationVar(&stallTimeout, "clone-stall-timeout", stallTimeout, "abort a clone after this long without progress (env SAGE_CLONE_STALL_TIMEOUT)")
+	cmd.Flags().DurationVar(&overallTimeout, "clone-timeout", overallTimeout, "overall per-repo clone budget (env SAGE_CLONE_TIMEOUT)")
 	return cmd
 }
 

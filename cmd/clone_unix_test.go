@@ -3,11 +3,15 @@
 package cmd
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
+
+	"github.com/go-git/go-git/v5/plumbing"
 )
 
 func TestSpecialFileRejected_FIFO(t *testing.T) {
@@ -119,5 +123,85 @@ func TestSyncResourcePreservesSourceMode(t *testing.T) {
 	}
 	if dirInfo.Mode().Perm() != dirMode {
 		t.Errorf("installed dir mode = %v, want %v", dirInfo.Mode().Perm(), dirMode)
+	}
+}
+
+// TestCloneStallFallsBackToGitCLI proves the stall path actually shells out to
+// git with the minimum fetch and without credential prompts: a stub git records
+// its argv and environment, then materializes the destination.
+func TestCloneStallFallsBackToGitCLI(t *testing.T) {
+	isolatedTmpDir(t)
+	withCloneBudget(t, 150*time.Millisecond, 20*time.Second)
+
+	binDir := t.TempDir()
+	audit := filepath.Join(binDir, "audit")
+	gitStub := filepath.Join(binDir, "git")
+	script := "#!/bin/sh\n" +
+		"for a in \"$@\"; do printf '%s\\n' \"$a\"; done > " + audit + "\n" +
+		"printf 'PROMPT=%s\\n' \"$GIT_TERMINAL_PROMPT\" >> " + audit + "\n" +
+		"for dest in \"$@\"; do :; done\n" +
+		"mkdir -p \"$dest\"\n" +
+		"printf 'from-stub\\n' > \"$dest/stub.txt\"\n"
+	if err := os.WriteFile(gitStub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prev := gitLookPath
+	gitLookPath = func() (string, error) { return gitStub, nil }
+	t.Cleanup(func() { gitLookPath = prev })
+
+	srv := hangingGitServer(t)
+	dir, err := cloneRepo(srv.URL+"/stablyai/orca.git", "")
+	if err != nil {
+		t.Fatalf("expected the git fallback to succeed, got %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	if got, err := os.ReadFile(filepath.Join(dir, "stub.txt")); err != nil || string(got) != "from-stub\n" {
+		t.Fatalf("fallback directory not used: got=%q err=%v", string(got), err)
+	}
+	raw, err := os.ReadFile(audit)
+	if err != nil {
+		t.Fatalf("reading git argv: %v", err)
+	}
+	args := string(raw)
+	for _, want := range []string{"clone\n", "--depth\n1\n", "--single-branch\n", "--no-tags\n", "PROMPT=0\n"} {
+		if !strings.Contains(args, want) {
+			t.Errorf("git fallback argv/env missing %q in:\n%s", want, args)
+		}
+	}
+}
+
+// TestCloneWithGitCLIPassesBranchForPinnedRef covers the argv for a pinned tag:
+// git must clone only that ref, at depth 1.
+func TestCloneWithGitCLIPassesBranchForPinnedRef(t *testing.T) {
+	binDir := t.TempDir()
+	audit := filepath.Join(binDir, "audit")
+	gitStub := filepath.Join(binDir, "git")
+	script := "#!/bin/sh\n" +
+		"for a in \"$@\"; do printf '%s\\n' \"$a\"; done > " + audit + "\n" +
+		"for dest in \"$@\"; do :; done\n" +
+		"mkdir -p \"$dest\"\n"
+	if err := os.WriteFile(gitStub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prev := gitLookPath
+	gitLookPath = func() (string, error) { return gitStub, nil }
+	t.Cleanup(func() { gitLookPath = prev })
+
+	dir, err := cloneWithGitCLI(context.Background(), "https://github.com/stablyai/orca.git", plumbing.NewTagReferenceName("v1.4.238"))
+	if err != nil {
+		t.Fatalf("cloneWithGitCLI: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	raw, err := os.ReadFile(audit)
+	if err != nil {
+		t.Fatalf("reading git argv: %v", err)
+	}
+	args := string(raw)
+	for _, want := range []string{"--branch\nv1.4.238\n", "--depth\n1\n", "--\nhttps://github.com/stablyai/orca.git\n"} {
+		if !strings.Contains(args, want) {
+			t.Errorf("git fallback argv missing %q in:\n%s", want, args)
+		}
 	}
 }

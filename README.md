@@ -107,7 +107,7 @@ Marker names are matched case-insensitively. Discovery automatically skips `.git
 | `sage skills\|agents\|tasks\|memories add\|list\|remove` | Manage one resource kind (`add` and `remove` support `-n`/`--preview` and `--preview --json`) |
 | `sage list [--json]` | List all tracked resources grouped by kind |
 | `sage show [<name>...] [--where\|--json\|--open]` | Show installed paths, print bare path for `$EDITOR`, or open directly |
-| `sage sync [<selector>...] [-n\|--preview] [--json]` | Refresh remote repos, rescan local sources, and mirror to host harnesses |
+| `sage sync [<selector>...] [-n\|--preview] [--json] [--clone-stall-timeout <dur>] [--clone-timeout <dur>]` | Refresh remote repos, rescan local sources, and mirror to host harnesses |
 | `sage validate [<dir>] [--json]` | Validate local `SKILL.md` directories against Agent Skills rules (read-only, offline) |
 | `sage export [--json]` | Emit reproducible shell or JSON bootstrap from `sage.yaml` |
 | `sage import [file\|-] [-n\|--preview] [--json]` | Replay a bootstrap file or stdin on another machine |
@@ -195,6 +195,8 @@ skills:
 | `SAGE_HOSTNAME` | Override machine short hostname used to select `<agents-dir>/mcp/<host>.json` (falls back to `<os>.json`). |
 | `SAGE_GEMINI_PLUGIN` | Gemini/Antigravity plugin directory name under `~/.gemini/config/plugins/` (required when syncing `gemini/agents/` or scoped `rules/` into Gemini plugins; fails loud if unset or missing). |
 | `SAGE_COLOR` | Force color output (`always`/`never`); default auto-detects TTY per stream (stdout/stderr). |
+| `SAGE_CLONE_STALL_TIMEOUT` | Abort a remote clone after this long with no progress (Go duration like `90s` or seconds; default `120s`). `sage sync --clone-stall-timeout` overrides it. |
+| `SAGE_CLONE_TIMEOUT` | Overall per-repo clone budget (default `15m`). `sage sync --clone-timeout` overrides it. |
 | `NO_COLOR` | Disable ANSI colors when set to a non-empty value ([no-color.org](https://no-color.org)). |
 
 ### Harness Sync Layout (Optional)
@@ -245,6 +247,7 @@ The [.agents Protocol](https://dotagentsprotocol.com) is an evolving draft speci
 | `... already exists as a real file/directory` | Remove the existing copy with the printed `sage <kind> remove <name>` command, then re-add. |
 | `invalid resource name "...": not in portable clean form` | Rename the source directory or override with `--name <portable-name>`. |
 | `cloning https://github.com/...: authentication required` | Run `gh auth login`, or export `GITHUB_TOKEN` / `GH_TOKEN`. |
+| `cloning <repo>: clone stalled: no progress` / `clone timed out` | The clone made no progress for `--clone-stall-timeout` (default 120s) or ran past `--clone-timeout` (default 15m), so it was aborted instead of hanging; other sources still sync. The system `git` CLI is retried automatically when it is on `PATH`. Raise the budgets (`--clone-stall-timeout 5m`) only for a link that is genuinely that slow. |
 | `parsing sage.yaml: field <x> not found` | Remove the unrecognized key from `sage.yaml` (unknown fields are rejected fail-closed). |
 | `repaired skill manifest name "a:b" -> "a-b"` | `sage` mirrored the skill and fixed its installed `SKILL.md` without modifying your source; fix the source frontmatter and re-run `sage sync` to restore live symlinking. |
 

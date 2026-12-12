@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-git/go-git/v5"
@@ -41,6 +45,259 @@ func isCommitSHA(s string) bool {
 	return true
 }
 
+// Clone time budgets. go-git has no transfer timeout of its own: a stalled pack
+// write used to hang `sage sync` forever (github.com/stablyai/orca froze at
+// exactly 627 MB). Every clone therefore runs under a stall guard (no progress
+// for cloneStallTimeout) and an overall cap (cloneTimeout). `sage sync` exposes
+// them as --clone-stall-timeout and --clone-timeout; the environment variables
+// apply to every command that clones.
+const (
+	envCloneStallTimeout = "SAGE_CLONE_STALL_TIMEOUT"
+	envCloneTimeout      = "SAGE_CLONE_TIMEOUT"
+
+	defaultCloneStallTimeout = 120 * time.Second
+	defaultCloneTimeout      = 15 * time.Minute
+)
+
+// The budgets every clone reads: seeded from the environment so `sage add`,
+// `sage import`, and `sage install` honor SAGE_CLONE_* too; `sage sync` then
+// overrides them from its flags.
+var (
+	cloneStallTimeout = cloneStallTimeoutDefault()
+	cloneTimeout      = cloneTimeoutDefault()
+)
+
+// cloneStallTimeoutDefault resolves the stall budget: SAGE_CLONE_STALL_TIMEOUT
+// (a Go duration or a bare number of seconds) when set and valid.
+func cloneStallTimeoutDefault() time.Duration {
+	return durationFromEnv(envCloneStallTimeout, defaultCloneStallTimeout)
+}
+
+// cloneTimeoutDefault resolves the overall budget from SAGE_CLONE_TIMEOUT.
+func cloneTimeoutDefault() time.Duration {
+	return durationFromEnv(envCloneTimeout, defaultCloneTimeout)
+}
+
+// durationFromEnv parses a Go duration ("90s") or a bare number of seconds,
+// falling back to def when the variable is unset, unparsable, or non-positive.
+func durationFromEnv(name string, def time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return def
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+		return d
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	return def
+}
+
+var (
+	// errCloneStalled marks a clone aborted for lack of progress.
+	errCloneStalled = errors.New("clone stalled: no progress")
+	// errCloneTimeout marks a clone aborted for exceeding its overall budget.
+	errCloneTimeout = errors.New("clone timed out")
+	// errGitCLIUnavailable means the system git fallback cannot run.
+	errGitCLIUnavailable = errors.New("system git not found on PATH")
+)
+
+// gitLookPath resolves the system git binary. Tests replace it to exercise both
+// the fallback and its absence.
+var gitLookPath = func() (string, error) {
+	return exec.LookPath("git")
+}
+
+// plainCloneContext is the go-git clone entry point. Tests replace it to model
+// a transfer that ignores cancellation or fails as the guard trips.
+var plainCloneContext = git.PlainCloneContext
+
+// cloneGuard aborts a clone that stops making progress. Liveness comes from two
+// independent signals — sideband progress the remote reports, and pack bytes
+// landing on disk — so a silent server still counts as alive while it writes,
+// and a frozen pack write is caught even when the remote keeps talking.
+type cloneGuard struct {
+	ctx     context.Context
+	parent  context.Context
+	cancel  context.CancelFunc
+	dir     string
+	stall   time.Duration
+	wake    chan struct{}
+	tripped chan struct{}
+	done    chan struct{}
+
+	mu       sync.Mutex
+	last     time.Time
+	packSize int64
+	workSize int64
+	why      error
+}
+
+func newCloneGuard(parent context.Context, dir string, stall, overall time.Duration) *cloneGuard {
+	ctx, cancel := context.WithTimeout(parent, overall)
+	g := &cloneGuard{
+		ctx:     ctx,
+		parent:  parent,
+		cancel:  cancel,
+		dir:     dir,
+		stall:   stall,
+		last:    time.Now(),
+		wake:    make(chan struct{}),
+		tripped: make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	go g.watch()
+	return g
+}
+
+// Write is the go-git Progress sink: any server-reported progress is liveness.
+func (g *cloneGuard) Write(p []byte) (int, error) {
+	g.touch()
+	return len(p), nil
+}
+
+func (g *cloneGuard) watch() {
+	defer close(g.done)
+	every := g.stall / 4
+	switch {
+	case every > 5*time.Second:
+		every = 5 * time.Second
+	case every < 100*time.Millisecond:
+		every = 100 * time.Millisecond
+	}
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-g.wake:
+			return
+		case <-g.ctx.Done():
+			// The overall budget expiring must trip the guard too: a wedged
+			// transfer may never observe the cancellation, and cloneToTemp only
+			// stops waiting on fired(). A parent cancel stays a plain
+			// cancellation and is reported by the caller as such.
+			if g.parent.Err() == nil {
+				g.fail(errCloneTimeout)
+			}
+			return
+		case <-ticker.C:
+			if g.idle() > g.stall {
+				g.fail(errCloneStalled)
+				return
+			}
+		}
+	}
+}
+
+// idle reports how long the clone has gone without progress. Pack growth is the
+// transfer heartbeat and worktree growth covers the local checkout that follows
+// a transfer, so a slow-but-moving clone is never mistaken for a dead one.
+func (g *cloneGuard) idle() time.Duration {
+	now := time.Now()
+	pack := packBytes(filepath.Join(g.dir, ".git", "objects", "pack"))
+	g.mu.Lock()
+	grew := pack != g.packSize
+	if grew {
+		g.packSize = pack
+	}
+	g.mu.Unlock()
+	if grew {
+		g.touch()
+		return 0
+	}
+
+	work := worktreeBytes(g.dir)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if work != g.workSize {
+		g.workSize = work
+		g.last = now
+	}
+	return now.Sub(g.last)
+}
+
+func (g *cloneGuard) touch() {
+	g.mu.Lock()
+	g.last = time.Now()
+	g.mu.Unlock()
+}
+
+func (g *cloneGuard) fail(why error) {
+	g.mu.Lock()
+	if g.why == nil {
+		g.why = why
+		close(g.tripped)
+	}
+	g.mu.Unlock()
+	g.cancel()
+}
+
+// fired closes when the guard aborts the clone, so a caller can stop waiting on
+// a transfer that is never going to return.
+func (g *cloneGuard) fired() <-chan struct{} {
+	return g.tripped
+}
+
+// err reports why the guard aborted, or nil.
+func (g *cloneGuard) err() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.why
+}
+
+// close stops the watchdog and reports why the clone was aborted, if it was.
+func (g *cloneGuard) close() error {
+	close(g.wake)
+	<-g.done
+	g.mu.Lock()
+	why := g.why
+	g.mu.Unlock()
+	defer g.cancel()
+	if why != nil {
+		return why
+	}
+	if g.parent.Err() == nil && g.ctx.Err() != nil {
+		return errCloneTimeout
+	}
+	return nil
+}
+
+// worktreeBytes sums the checked-out file sizes, skipping .git: the local
+// checkout after a fetch has no pack or progress output of its own.
+func worktreeBytes(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() && d.Name() == ".git" {
+			return filepath.SkipDir
+		}
+		if info, err := d.Info(); err == nil && info.Mode().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+// packBytes sums the sizes of the pack directory entries, ignoring errors: it is
+// only a heartbeat, and a half-written file still reports growth.
+func packBytes(dir string) int64 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
 // cloneRepo clones a repo to a temp directory and returns the path.
 // The caller is responsible for cleaning up the temp directory.
 func cloneRepo(repo, ref string) (string, error) {
@@ -62,43 +319,31 @@ func cloneRepoContext(ctx context.Context, repo, ref string) (string, error) {
 
 	auth := gitAuthForRepoContext(ctx, repo)
 
-	// If ref is empty, shallow-clone default branch.
+	// If ref is empty, shallow-clone the default branch only.
 	if ref == "" {
-		tmpDir, err := os.MkdirTemp("", "sage-clone-*")
-		if err != nil {
-			return "", fmt.Errorf("creating temp dir: %w", err)
-		}
-		cloneOpts := &git.CloneOptions{
-			URL:   repo,
-			Depth: 1,
-			Auth:  auth,
-		}
-		_, err = git.PlainCloneContext(ctx, tmpDir, false, cloneOpts)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return "", formatCloneError(repo, err)
-		}
-		if err := ctx.Err(); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return "", err
-		}
-		return tmpDir, nil
+		return cloneToTemp(ctx, repo, shallowCloneOptions("", auth), "", true)
 	}
 
 	// ref != "": resolve branches, tags, and commit SHAs.
 	// Inspect remote refs first to detect branch vs tag and catch ambiguity or missing refs
-	// before any filesystem mutation.
+	// before any filesystem mutation. Listing has no progress signal, so it runs
+	// under the overall budget: a dead server must not hang sync forever.
 	rem := git.NewRemote(memory.NewStorage(), &gitconfig.RemoteConfig{
 		Name: "origin",
 		URLs: []string{repo},
 	})
-	remoteRefs, listErr := rem.ListContext(ctx, &git.ListOptions{
+	listCtx, cancelList := context.WithTimeout(ctx, cloneTimeout)
+	remoteRefs, listErr := rem.ListContext(listCtx, &git.ListOptions{
 		Auth: auth,
 	})
-	if errors.Is(listErr, context.Canceled) || errors.Is(listErr, context.DeadlineExceeded) || ctx.Err() != nil {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
+	cancelList()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if errors.Is(listErr, context.DeadlineExceeded) {
+		return "", stalledCloneError(repo, "", errCloneTimeout, nil)
+	}
+	if errors.Is(listErr, context.Canceled) {
 		return "", listErr
 	}
 
@@ -154,68 +399,28 @@ func cloneRepoContext(ctx context.Context, repo, ref string) (string, error) {
 	}
 
 	// Now proceed with clone.
-	tmpDir, err := os.MkdirTemp("", "sage-clone-*")
-	if err != nil {
-		return "", fmt.Errorf("creating temp dir: %w", err)
-	}
-
 	if hasBranch {
-		cloneOpts := &git.CloneOptions{
-			URL:           repo,
-			ReferenceName: matchedBranch,
-			SingleBranch:  true,
-			Depth:         1,
-			Auth:          auth,
-		}
-		if _, err := git.PlainCloneContext(ctx, tmpDir, false, cloneOpts); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return "", formatCloneError(repo, err)
-		}
-		if err := ctx.Err(); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return "", err
-		}
-		return tmpDir, nil
+		return cloneToTemp(ctx, repo, shallowCloneOptions(matchedBranch, auth), matchedBranch, true)
 	}
 
 	if hasTag {
-		cloneOpts := &git.CloneOptions{
-			URL:           repo,
-			ReferenceName: matchedTag,
-			SingleBranch:  true,
-			Depth:         1,
-			Auth:          auth,
-		}
-		if _, err := git.PlainCloneContext(ctx, tmpDir, false, cloneOpts); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return "", formatCloneError(repo, err)
-		}
-		if err := ctx.Err(); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return "", err
-		}
-		return tmpDir, nil
+		return cloneToTemp(ctx, repo, shallowCloneOptions(matchedTag, auth), matchedTag, true)
 	}
 
 	// Commit SHA path
 	if isCommitSHA(ref) {
 		hash := plumbing.NewHash(ref)
 		if hash.IsZero() {
-			_ = os.RemoveAll(tmpDir)
 			return "", notFoundErrorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
 		}
-		cloneOpts := &git.CloneOptions{
-			URL:  repo,
-			Auth: auth,
+		tmpDir, err := cloneToTemp(ctx, repo, &git.CloneOptions{Auth: auth}, "", false)
+		if err != nil {
+			return "", err
 		}
-		r, err := git.PlainCloneContext(ctx, tmpDir, false, cloneOpts)
+		r, err := git.PlainOpen(tmpDir)
 		if err != nil {
 			_ = os.RemoveAll(tmpDir)
-			return "", formatCloneError(repo, err)
-		}
-		if err := ctx.Err(); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return "", err
+			return "", fmt.Errorf("opening clone: %w", err)
 		}
 		wt, err := r.Worktree()
 		if err != nil {
@@ -233,53 +438,21 @@ func cloneRepoContext(ctx context.Context, repo, ref string) (string, error) {
 		return tmpDir, nil
 	}
 
-	// Fallback if rem.List was unavailable: try branch, then tag
-	cloneOptsBranch := &git.CloneOptions{
-		URL:           repo,
-		ReferenceName: plumbing.NewBranchReferenceName(ref),
-		SingleBranch:  true,
-		Depth:         1,
-		Auth:          auth,
-	}
-	branchErr := func() error {
-		_, err := git.PlainCloneContext(ctx, tmpDir, false, cloneOptsBranch)
-		return err
-	}()
+	// Fallback if rem.List was unavailable: try branch, then tag.
+	branchRef := plumbing.NewBranchReferenceName(ref)
+	dir, branchErr := cloneToTemp(ctx, repo, shallowCloneOptions(branchRef, auth), branchRef, true)
 	if branchErr == nil {
-		if err := ctx.Err(); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return "", err
-		}
-		return tmpDir, nil
+		return dir, nil
 	}
-	_ = os.RemoveAll(tmpDir)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 
-	tmpDir, err = os.MkdirTemp("", "sage-clone-*")
-	if err != nil {
-		return "", fmt.Errorf("creating temp dir: %w", err)
-	}
-	cloneOptsTag := &git.CloneOptions{
-		URL:           repo,
-		ReferenceName: plumbing.NewTagReferenceName(ref),
-		SingleBranch:  true,
-		Depth:         1,
-		Auth:          auth,
-	}
-	tagErr := func() error {
-		_, err := git.PlainCloneContext(ctx, tmpDir, false, cloneOptsTag)
-		return err
-	}()
+	tagRef := plumbing.NewTagReferenceName(ref)
+	dir, tagErr := cloneToTemp(ctx, repo, shallowCloneOptions(tagRef, auth), tagRef, true)
 	if tagErr == nil {
-		if err := ctx.Err(); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return "", err
-		}
-		return tmpDir, nil
+		return dir, nil
 	}
-	_ = os.RemoveAll(tmpDir)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -287,11 +460,188 @@ func cloneRepoContext(ctx context.Context, repo, ref string) (string, error) {
 	// Only report a missing ref when every attempt actually failed to resolve
 	// one; a transport/auth failure must not be disguised as a bad ref.
 	for _, cerr := range []error{branchErr, tagErr} {
-		if cerr != nil && !errors.Is(cerr, plumbing.ErrReferenceNotFound) {
-			return "", formatCloneError(repo, cerr)
+		if cerr == nil || errors.Is(cerr, plumbing.ErrReferenceNotFound) {
+			continue
 		}
+		if _, ok := errors.AsType[*ExitError](cerr); ok {
+			return "", cerr
+		}
+		return "", formatCloneError(repo, cerr)
 	}
 	return "", notFoundErrorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
+}
+
+// shallowCloneOptions is the minimum fetch for a pinned branch or tag, or for
+// the default branch when ref is empty: one commit, one branch, no tags.
+func shallowCloneOptions(ref plumbing.ReferenceName, auth transport.AuthMethod) *git.CloneOptions {
+	return &git.CloneOptions{
+		ReferenceName: ref,
+		SingleBranch:  true,
+		Depth:         1,
+		Tags:          git.NoTags,
+		Auth:          auth,
+	}
+}
+
+// cloneToTemp clones into a fresh temp directory under the stall guard and
+// returns its path. A stall or overall timeout retries once through the system
+// git CLI when canFallback is set and git is on PATH, because git's transport
+// completes on packs where go-git freezes. Every failure removes the directory.
+func cloneToTemp(ctx context.Context, repo string, opts *git.CloneOptions, fallbackRef plumbing.ReferenceName, canFallback bool) (string, error) {
+	tmpDir, err := os.MkdirTemp("", "sage-clone-*")
+	if err != nil {
+		return "", fmt.Errorf("creating temp dir: %w", err)
+	}
+
+	guard := newCloneGuard(ctx, tmpDir, cloneStallTimeout, cloneTimeout)
+	cloneOpts := *opts
+	cloneOpts.URL = repo
+	cloneOpts.Progress = guard
+	result := make(chan error, 1)
+	go func() {
+		_, err := plainCloneContext(guard.ctx, tmpDir, false, &cloneOpts)
+		result <- err
+	}()
+
+	// A wedged go-git transfer need not observe cancellation at all, so stop
+	// waiting when the guard trips or the parent is cancelled rather than
+	// depending on it. The abandoned goroutine can only write into tmpDir, which
+	// is removed below, and holds no state the rest of the sync needs.
+	var cloneErr error
+	gotResult := false
+	select {
+	case cloneErr = <-result:
+		gotResult = true
+	case <-guard.fired():
+		cloneErr = guard.err()
+	case <-ctx.Done():
+		cloneErr = ctx.Err()
+	}
+	if !gotResult {
+		// A clone that reported its own outcome must not be masked by the
+		// guard racing it: take the delivery whenever it is already there.
+		select {
+		case cloneErr = <-result:
+			gotResult = true
+		default:
+		}
+	}
+	guardErr := guard.close()
+
+	if ctx.Err() != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", ctx.Err()
+	}
+	if cloneErr == nil {
+		return tmpDir, nil
+	}
+	_ = os.RemoveAll(tmpDir)
+
+	return cloneAttemptError(ctx, repo, fallbackRef, cloneErr, gotResult, guardErr, canFallback)
+}
+
+// cloneAttemptError reports a failed clone attempt. A transfer that reported its
+// own error is reported with it: a guard trip racing that error must neither
+// hide the cause nor send a clone that answered through the git fallback. Only a
+// transfer the guard had to abandon is retried through the system git CLI.
+func cloneAttemptError(ctx context.Context, repo string, ref plumbing.ReferenceName, cloneErr error, answered bool, guardErr error, canFallback bool) (string, error) {
+	if guardErr == nil || answered {
+		return "", formatCloneError(repo, cloneErr)
+	}
+	if !canFallback {
+		return "", stalledCloneError(repo, ref, guardErr, nil)
+	}
+	fbCtx, cancelFB := context.WithTimeout(ctx, cloneTimeout)
+	dir, ferr := cloneWithGitCLI(fbCtx, repo, ref)
+	cancelFB()
+	if ferr == nil {
+		return dir, nil
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if errors.Is(ferr, errGitCLIUnavailable) {
+		return "", stalledCloneError(repo, ref, guardErr, nil)
+	}
+	return "", stalledCloneError(repo, ref, guardErr, ferr)
+}
+
+// cloneWithGitCLI runs the system git binary for the same single ref, bounded
+// by ctx, without ever prompting for credentials.
+func cloneWithGitCLI(ctx context.Context, repo string, ref plumbing.ReferenceName) (string, error) {
+	gitBin, err := gitLookPath()
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", errGitCLIUnavailable, err)
+	}
+	tmpDir, err := os.MkdirTemp("", "sage-clone-*")
+	if err != nil {
+		return "", fmt.Errorf("creating temp dir: %w", err)
+	}
+
+	args := []string{"clone", "--depth", "1", "--single-branch", "--no-tags"}
+	if ref != "" && ref != plumbing.HEAD {
+		args = append(args, "--branch", ref.Short())
+	}
+	args = append(args, "--", repo, tmpDir)
+
+	cmd := exec.CommandContext(ctx, gitBin, args...)
+	cmd.Env = append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=",
+		"SSH_ASKPASS=",
+		"GCM_INTERACTIVE=never",
+	)
+	cmd.Stdout = io.Discard
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("git clone: %w: %s", err, summarizeStderr(stderr.String()))
+	}
+	return tmpDir, nil
+}
+
+// summarizeStderr keeps a git failure readable: the last few non-empty lines,
+// capped, so a huge progress log cannot flood the error.
+func summarizeStderr(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) > 3 {
+		lines = lines[len(lines)-3:]
+	}
+	out := strings.TrimSpace(strings.Join(lines, "; "))
+	if len(out) > 500 {
+		out = out[:500] + "…"
+	}
+	if out == "" {
+		return "no output"
+	}
+	return out
+}
+
+// stalledCloneError names the repo, why the clone was aborted, and whether the
+// git fallback also failed, so one dead source reports clearly while the sync
+// continues with the others.
+func stalledCloneError(repo string, ref plumbing.ReferenceName, cause, fallbackErr error) error {
+	target := redactURL(repo)
+	if ref != "" && ref != plumbing.HEAD {
+		target += "@" + ref.Short()
+	}
+	msg := fmt.Sprintf("cloning %s: %v", target, cause)
+	if fallbackErr != nil {
+		msg += fmt.Sprintf(" (git CLI fallback failed: %v)", redactError(fallbackErr))
+	}
+	msg += fmt.Sprintf("; raise the budget with --clone-stall-timeout/--clone-timeout or %s/%s", envCloneStallTimeout, envCloneTimeout)
+	return &ExitError{
+		ExitCode:  ExitRuntime,
+		Code:      "CLONE_STALLED",
+		Message:   msg,
+		Retryable: true,
+		Err:       cause,
+	}
 }
 
 // resolveLatestTag lists a remote's tags and returns the newest by semver-aware
@@ -330,8 +680,18 @@ func listRemoteTagsContext(ctx context.Context, repo string, auth transport.Auth
 		Name: "origin",
 		URLs: []string{repo},
 	})
-	refs, err := rem.ListContext(ctx, &git.ListOptions{Auth: auth})
+	// Listing has no progress signal, so the overall clone budget bounds a child
+	// context: the parent staying alive is what tells a budget trip from a cancel.
+	listCtx, cancel := context.WithTimeout(ctx, cloneTimeout)
+	defer cancel()
+	refs, err := rem.ListContext(listCtx, &git.ListOptions{Auth: auth})
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, stalledCloneError(repo, "", errCloneTimeout, nil)
+		}
 		return nil, formatCloneError(repo, err)
 	}
 	seen := make(map[string]bool)
@@ -440,10 +800,18 @@ func newestTagByCommitDateContext(ctx context.Context, repo string, auth transpo
 		Name: "origin",
 		URLs: []string{repo},
 	})
-	err := rem.FetchContext(ctx, &git.FetchOptions{
+	fetchCtx, cancel := context.WithTimeout(ctx, cloneTimeout)
+	defer cancel()
+	err := rem.FetchContext(fetchCtx, &git.FetchOptions{
 		Auth:     auth,
 		RefSpecs: []gitconfig.RefSpec{"+refs/tags/*:refs/tags/*"},
 	})
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "", stalledCloneError(repo, "", errCloneTimeout, nil)
+	}
 	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
 		return "", formatCloneError(repo, err)
 	}
