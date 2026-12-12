@@ -75,7 +75,11 @@ func findTasks(repoDir string) ([]string, error) {
 // of all files inside any commands/ directory.
 func findCommands(repoDir string) ([]string, error) {
 	var paths []string
-	err := filepath.WalkDir(repoDir, func(path string, d fs.DirEntry, err error) error {
+	realRepo, err := filepath.EvalSymlinks(repoDir)
+	if err != nil {
+		return nil, err
+	}
+	err = filepath.WalkDir(repoDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -87,6 +91,11 @@ func findCommands(repoDir string) ([]string, error) {
 		}
 		// Any file directly inside a directory named "commands".
 		if strings.EqualFold(filepath.Base(filepath.Dir(path)), "commands") {
+			if d.Type()&fs.ModeSymlink != 0 && !linksInside(path, realRepo) {
+				// A link out of the repo is a command sage materialized
+				// (profile use), not one this source authors.
+				return nil
+			}
 			rel, err := filepath.Rel(repoDir, path)
 			if err != nil {
 				return err
@@ -96,6 +105,16 @@ func findCommands(repoDir string) ([]string, error) {
 		return nil
 	})
 	return paths, err
+}
+
+// linksInside reports whether the symlink at path resolves inside root.
+func linksInside(path, root string) bool {
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(root, target)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // findMemories walks a cloned repo and returns the file paths (relative to root)
@@ -155,23 +174,71 @@ func findByMarker(repoDir string, markerFn func(string) bool, returnDir bool) ([
 	return paths, err
 }
 
-// detectKinds scans a cloned repo directory and returns a map from ResourceKind
-// to the relative paths of all items of that kind found.
+// detectKinds scans a cloned repo or local directory in a single filesystem
+// walk and returns a map from ResourceKind to the relative paths of all items
+// of that kind found.
 func detectKinds(repoDir string) (map[ResourceKind][]string, error) {
-	result := make(map[ResourceKind][]string)
-	finderForKind := map[ResourceKind]func(string) ([]string, error){
-		KindSkill:   findSkills,
-		KindAgent:   findAgents,
-		KindTask:    findTasks,
-		KindMemory:  findMemories,
-		KindCommand: findCommands,
+	result := make(map[ResourceKind][]string, len(allResourceKinds))
+	realRepo, err := filepath.EvalSymlinks(repoDir)
+	if err != nil {
+		return nil, err
 	}
-	for _, k := range allResourceKinds {
-		paths, err := finderForKind[k](repoDir)
+	err = filepath.WalkDir(repoDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil, err
+			return err
 		}
-		result[k] = paths
+		if d.IsDir() {
+			if path != repoDir && shouldSkipDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		parentDir := filepath.Dir(path)
+		parentBase := filepath.Base(parentDir)
+
+		switch {
+		case strings.EqualFold(name, "SKILL.md"):
+			rel, err := filepath.Rel(repoDir, parentDir)
+			if err != nil {
+				return err
+			}
+			result[KindSkill] = append(result[KindSkill], filepath.ToSlash(rel))
+		case strings.EqualFold(name, "agent.md"):
+			rel, err := filepath.Rel(repoDir, parentDir)
+			if err != nil {
+				return err
+			}
+			result[KindAgent] = append(result[KindAgent], filepath.ToSlash(rel))
+		case strings.EqualFold(name, "task.md"):
+			rel, err := filepath.Rel(repoDir, parentDir)
+			if err != nil {
+				return err
+			}
+			result[KindTask] = append(result[KindTask], filepath.ToSlash(rel))
+		}
+
+		if strings.EqualFold(parentBase, "memories") && strings.EqualFold(filepath.Ext(name), ".md") {
+			rel, err := filepath.Rel(repoDir, path)
+			if err != nil {
+				return err
+			}
+			result[KindMemory] = append(result[KindMemory], filepath.ToSlash(rel))
+		}
+		if strings.EqualFold(parentBase, "commands") {
+			if d.Type()&fs.ModeSymlink != 0 && !linksInside(path, realRepo) {
+				return nil
+			}
+			rel, err := filepath.Rel(repoDir, path)
+			if err != nil {
+				return err
+			}
+			result[KindCommand] = append(result[KindCommand], filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return result, nil
 }

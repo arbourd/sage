@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"bytes"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,44 +104,27 @@ func TestTouchLastSyncWritesRFC3339(t *testing.T) {
 }
 
 func TestBareSageShowsContinueAndLastSync(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	prev := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = prev })
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
+	dir := setupTestAgentsDir(t)
 	src := t.TempDir()
 	mkFile(t, src, "s/SKILL.md", "---\nname: s\n---\n")
 	cfg := &Config{Skills: []Resource{{Name: "s", LocalPath: src, Path: "s"}}}
-	if err := cfg.Save(agentsDir); err != nil {
+	if err := cfg.Save(dir); err != nil {
 		t.Fatal(err)
 	}
 	// Set a recent sync time so the "fresh" path is exercised.
 	now := time.Now().UTC()
-	cfg2, _ := LoadConfig(agentsDir)
+	cfg2, _ := LoadConfig(dir)
 	cfg2.LastSyncedAt = now.Add(-30 * time.Minute).Format(time.RFC3339)
-	if err := cfg2.Save(agentsDir); err != nil {
+	if err := cfg2.Save(dir); err != nil {
 		t.Fatal(err)
 	}
-	// Capture stdout from bare sage.
 	prevNow := nowFunc
 	nowFunc = func() time.Time { return now }
 	t.Cleanup(func() { nowFunc = prevNow })
-	r, w, _ := os.Pipe()
-	oldOut := os.Stdout
-	os.Stdout = w
-	err := rootCmd.RunE(rootCmd, nil)
-	w.Close()
-	os.Stdout = oldOut
+	out, _, err := runCLI(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var buf bytes.Buffer
-	io.Copy(&buf, r)
-	out := buf.String()
 	if !strings.Contains(out, "Continue where you left off") {
 		t.Errorf("bare sage missing continue line:\n%s", out)
 	}
@@ -158,40 +140,28 @@ func TestBareSageShowsContinueAndLastSync(t *testing.T) {
 }
 
 func TestBareSageEmptyStillShowsOnboarding(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	prev := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = prev })
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
+	dir := setupTestAgentsDir(t)
+	if err := (&Config{}).Save(dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&Config{}).Save(agentsDir); err != nil {
-		t.Fatal(err)
-	}
-	r, w, _ := os.Pipe()
-	oldOut := os.Stdout
-	os.Stdout = w
-	err := rootCmd.RunE(rootCmd, nil)
-	w.Close()
-	os.Stdout = oldOut
+	out, errOut, err := runCLI(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var buf bytes.Buffer
-	io.Copy(&buf, r)
-	out := buf.String()
 	if !strings.Contains(out, "No resources in manifest") {
-		t.Errorf("empty bare sage must still show onboarding:\n%s", out)
+		t.Errorf("empty bare sage must show status on stdout:\n%s", out)
 	}
-	if !strings.Contains(out, "sage add") {
-		t.Errorf("empty bare sage missing onboarding hint:\n%s", out)
+	if strings.Contains(out, "Get started:") {
+		t.Errorf("empty bare sage leaked onboarding hint onto stdout:\n%s", out)
+	}
+	if !strings.Contains(errOut, "Get started:") || !strings.Contains(errOut, "sage add") {
+		t.Errorf("empty bare sage missing onboarding hint on stderr:\n%s", errOut)
 	}
 }
 
 func TestBareSageUnknownArgErrors(t *testing.T) {
-	if err := rootCmd.RunE(rootCmd, []string{"unknown-cmd"}); err == nil {
+	setupTestAgentsDir(t)
+	if _, _, err := runCLI(t, "unknown-cmd"); err == nil {
 		t.Fatal("expected error for unknown bare arg")
 	} else if !strings.Contains(err.Error(), "unknown command") {
 		t.Errorf("wrong error: %v", err)
@@ -257,36 +227,60 @@ func TestTouchLastSyncUsesNowFunc(t *testing.T) {
 }
 
 func TestBareSageIncludesCommandsInTotal(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	prev := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = prev })
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
+	dir := setupTestAgentsDir(t)
 	// Only a command, no other kinds — should not show empty onboarding.
 	cfg := &Config{Commands: []Resource{{Name: "deploy", LocalPath: "/tmp/src", Path: "deploy.sh"}}}
-	if err := cfg.Save(agentsDir); err != nil {
+	if err := cfg.Save(dir); err != nil {
 		t.Fatal(err)
 	}
-	r, w, _ := os.Pipe()
-	oldOut := os.Stdout
-	os.Stdout = w
-	err := rootCmd.RunE(rootCmd, nil)
-	w.Close()
-	os.Stdout = oldOut
+	out, _, err := runCLI(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var buf bytes.Buffer
-	io.Copy(&buf, r)
-	out := buf.String()
 	if strings.Contains(out, "No resources in manifest") {
 		t.Errorf("commands-only manifest must not be treated as empty: %q", out)
 	}
 	if !strings.Contains(out, "Tracked 1 resource") {
 		t.Errorf("want Tracked 1 resource, got %q", out)
+	}
+}
+
+// TestReAddUnchangedLocalSourceDoesNotRewriteManifest pins the no-op re-add
+// contract behind e2e's TestTwoSkillsInOneSourceDirectoryAreBothLinked:
+// adding a local directory twice must not rewrite sage.yaml, not even
+// last_synced_at, so the agents tree stays byte-identical even when the wall
+// clock crosses a second boundary between the two adds. nowFunc is pinned to
+// distinct times to simulate that boundary deterministically, with no sleep.
+func TestReAddUnchangedLocalSourceDoesNotRewriteManifest(t *testing.T) {
+	dir := setupTestAgentsDir(t)
+
+	src := t.TempDir()
+	mkFile(t, src, "first-skill/SKILL.md", "---\nname: first-skill\ndescription: one\n---\n")
+	mkFile(t, src, "second-skill/SKILL.md", "---\nname: second-skill\ndescription: two\n---\n")
+
+	first := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+	prevNow := nowFunc
+	t.Cleanup(func() { nowFunc = prevNow })
+	nowFunc = func() time.Time { return first }
+	if _, _, err := runCLI(t, "add", src); err != nil {
+		t.Fatalf("first add: %v", err)
+	}
+	before, err := os.ReadFile(filepath.Join(dir, "sage.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The second add runs a full second later: if it still bumped
+	// last_synced_at, the manifest bytes would differ.
+	nowFunc = func() time.Time { return first.Add(5 * time.Second) }
+	if _, _, err := runCLI(t, "add", src); err != nil {
+		t.Fatalf("re-add: %v", err)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "sage.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("re-adding an unchanged directory rewrote sage.yaml:\nbefore:\n%s\nafter:\n%s", before, after)
 	}
 }

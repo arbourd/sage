@@ -17,11 +17,7 @@ func setupTestAgentsDir(t *testing.T) string {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("HOME", home)
 
-	prevAgentsDir := agentsDir
 	dir := filepath.Join(home, ".agents")
-	agentsDir = dir
-	t.Cleanup(func() { agentsDir = prevAgentsDir })
-
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -155,9 +151,9 @@ skills:
 		t.Errorf("expected error to name unknown key %q, got: %v", "unknown_feature_flag", err)
 	}
 
-	// Command execution (syncCmd) must fail and mutate nothing.
-	if err := syncCmd.RunE(syncCmd, nil); err == nil {
-		t.Fatal("expected syncCmd to fail on unknown field")
+	// Command execution (sync) must fail and mutate nothing.
+	if _, _, err := runCLI(t, "sync"); err == nil {
+		t.Fatal("expected sync to fail on unknown field")
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -229,9 +225,9 @@ skills:
 		t.Errorf("expected error mentioning unsupported schema_version 2, got: %v", err)
 	}
 
-	// syncCmd must fail without creating any files or directories.
-	if err := syncCmd.RunE(syncCmd, nil); err == nil {
-		t.Fatal("expected syncCmd to fail on unsupported schema_version 2")
+	// sync must fail without creating any files or directories.
+	if _, _, err := runCLI(t, "sync"); err == nil {
+		t.Fatal("expected sync to fail on unsupported schema_version 2")
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {

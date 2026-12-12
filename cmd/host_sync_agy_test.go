@@ -11,6 +11,7 @@ func TestSyncHostConfigsSyncsGeminiAgentsAndSanitizesMCP(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
 	t.Setenv("SAGE_HOSTNAME", "testhost")
+	t.Setenv("SAGE_GEMINI_PLUGIN", "sage-agents")
 
 	agentsDir := filepath.Join(fakeHome, ".agents")
 	if err := os.MkdirAll(filepath.Join(agentsDir, "gemini", "agents"), 0o755); err != nil {
@@ -28,7 +29,7 @@ func TestSyncHostConfigsSyncsGeminiAgentsAndSanitizesMCP(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(agentsDir, "gemini", "agents", "reviewer.md"), []byte(reviewerBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	mcpSrc := `{"mcpServers":{"hermes":{"type":"http","timeout":180000,"url":"http://127.0.0.1:8099/mcp"}}}`
+	mcpSrc := `{"mcpServers":{"example":{"type":"http","timeout":180000,"url":"http://127.0.0.1:8099/mcp"}}}`
 	if err := os.WriteFile(filepath.Join(agentsDir, "mcp", "testhost.json"), []byte(mcpSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -53,14 +54,14 @@ func TestSyncHostConfigsSyncsGeminiAgentsAndSanitizesMCP(t *testing.T) {
 	if err := json.Unmarshal(gotMCPBytes, &parsed); err != nil {
 		t.Fatalf("invalid JSON: %v", err)
 	}
-	hermes := parsed["mcpServers"]["hermes"]
-	if hermes["url"] != "http://127.0.0.1:8099/mcp" {
-		t.Fatalf("expected url preserved, got %#v", hermes)
+	example := parsed["mcpServers"]["example"]
+	if example["url"] != "http://127.0.0.1:8099/mcp" {
+		t.Fatalf("expected url preserved, got %#v", example)
 	}
-	if _, hasType := hermes["type"]; hasType {
-		t.Fatalf("expected non-AGY 'type' key stripped, got %#v", hermes)
+	if _, hasType := example["type"]; hasType {
+		t.Fatalf("expected non-AGY 'type' key stripped, got %#v", example)
 	}
-	if _, hasTimeout := hermes["timeout"]; hasTimeout {
-		t.Fatalf("expected non-AGY 'timeout' key stripped, got %#v", hermes)
+	if _, hasTimeout := example["timeout"]; hasTimeout {
+		t.Fatalf("expected non-AGY 'timeout' key stripped, got %#v", example)
 	}
 }

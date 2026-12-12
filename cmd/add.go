@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,10 +12,23 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var addCmd = &cobra.Command{
-	Use:   "add <repo|local-path>",
-	Short: "Add resources from a git repo or local directory",
-	Long: `Add resources from a git repository or local directory. Detects
+type addOptions struct {
+	root        *rootOptions
+	path        string
+	name        string
+	ref         string
+	latestTag   bool
+	preview     bool
+	previewJSON bool
+	profiles    []string
+}
+
+func newAddCmd(root *rootOptions) *cobra.Command {
+	opts := &addOptions{root: root}
+	cmd := &cobra.Command{
+		Use:   "add <repo|local-path>",
+		Short: "Add resources from a git repo or local directory",
+		Long: `Add resources from a git repository or local directory. Detects
 skills, agents, tasks, memories, and commands and installs them all.
 
 Local directory (symlinked — edits are live):
@@ -40,103 +55,100 @@ When --path is omitted, the entire repo is scanned and all resources found
 are installed. When --path points to a directory, the resource type is
 inferred from its marker file (SKILL.md, agent.md, task.md). When --path
 points to a .md file, it is installed as a memory.`,
-	Args: cobra.MinimumNArgs(1),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		if addPreviewJSON && !addPreview {
-			return fmt.Errorf("--json requires --preview")
-		}
-		if addName != "" {
-			if _, err := validateResourceName(addName); err != nil {
-				return err
-			}
-		}
-		arg := strings.Join(args, " ")
-		if isLocalPath(arg) {
-			if addLatestTag {
-				return fmt.Errorf("--latest-tag requires a remote repository, not a local path")
-			}
-			return addLocalSource(arg)
-		}
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return opts.run(cmd.Context(), args)
+		},
+	}
 
-		repo, ref, resPath, err := parseRepoArg(arg, addRef, addPath)
-		if err != nil {
-			return err
-		}
-		if hasCredentials(repo) {
-			return fmt.Errorf("source URL must not contain credentials: %s", redactURL(repo))
-		}
-
-		if addLatestTag {
-			if ref != "" {
-				return fmt.Errorf("cannot combine --latest-tag with an explicit ref")
-			}
-			latest, err := resolveLatestTag(repo)
-			if err != nil {
-				return err
-			}
-			ref = latest
-		}
-
-		if !addPreview || !addPreviewJSON {
-			fmt.Printf("Cloning %s ...\n", redactURL(repo))
-		}
-		tmpDir, err := cloneRepo(repo, ref)
-		if err != nil {
-			return redactError(err)
-		}
-		defer os.RemoveAll(tmpDir)
-
-		cfg, err := LoadConfig(agentsDir)
-		if err != nil {
-			return err
-		}
-
-		if resPath != "" {
-			if addPreview {
-				plans, err := planSingleRepo(repo, resPath, tmpDir)
-				if err != nil {
-					return err
-				}
-				printAddPreview(cfg, plans, repo, ref)
-				return nil
-			}
-			return addSinglePath(cfg, repo, ref, resPath, tmpDir)
-		}
-
-		if addPreview {
-			_, plans, err := planAllRepo(repo, tmpDir)
-			if err != nil {
-				return err
-			}
-			printAddPreview(cfg, plans, repo, ref)
-			return nil
-		}
-
-		return addAllKinds(cfg, repo, ref, tmpDir)
-	},
+	cmd.Flags().StringVar(&opts.path, "path", "", "resource path within source (file or directory)")
+	cmd.Flags().StringVar(&opts.name, "name", "", "local resource name (default: from path)")
+	cmd.Flags().StringVar(&opts.ref, "ref", "", "git branch, tag, or commit to track")
+	cmd.Flags().BoolVar(&opts.latestTag, "latest-tag", false, "track the newest remote tag (semver-aware)")
+	cmd.Flags().BoolVarP(&opts.preview, "preview", "n", false, "show what would install without writing anything")
+	cmd.Flags().BoolVar(&opts.previewJSON, "json", false, "output preview report as JSON (requires --preview)")
+	cmd.Flags().StringSliceVar(&opts.profiles, "profile", nil, "profile(s) to tag added resource(s) with")
+	return cmd
 }
 
-// addPreview is set by --preview to resolve and print an install plan without
-// mutating the filesystem or manifest.
-var addPreview bool
-
-// addPreviewJSON is set by `sage add --preview --json`: render the preview
-// report as stable JSON on stdout rather than the human table. It requires
-// --preview and is validated in RunE before any clone.
-var addPreviewJSON bool
-
-// addLatestTag is set by --latest-tag to pin the newest remote tag instead of
-// the default branch.
-var addLatestTag bool
-
-// addProfiles is set by --profile to tag added resources with one or more profile names.
-var addProfiles []string
-
-func perKindAddPreviewJSONViolation() error {
-	if addPreviewJSON && !addPreview {
-		return fmt.Errorf("--json requires --preview")
+func (o *addOptions) run(ctx context.Context, args []string) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if o.previewJSON && !o.preview {
+		return usageErrorf("--json requires --preview")
+	}
+	if o.name != "" {
+		if _, err := validateResourceName(o.name); err != nil {
+			return err
+		}
+	}
+	arg := strings.Join(args, " ")
+	if isLocalPath(arg) {
+		if o.latestTag {
+			return usageErrorf("--latest-tag requires a remote repository, not a local path")
+		}
+		return o.addLocalSource(ctx, arg)
+	}
+
+	repo, ref, resPath, err := parseRepoArg(arg, o.ref, o.path)
+	if err != nil {
+		return err
+	}
+	if hasCredentials(repo) {
+		return usageErrorf("source URL must not contain credentials: %s", redactURL(repo))
+	}
+
+	if o.latestTag {
+		if ref != "" {
+			return usageErrorf("cannot combine --latest-tag with an explicit ref")
+		}
+		latest, err := resolveLatestTagContext(ctx, repo)
+		if err != nil {
+			return err
+		}
+		ref = latest
+	}
+
+	if !o.preview || !o.previewJSON {
+		o.root.infof("Cloning %s ...\n", redactURL(repo))
+	}
+	tmpDir, err := cloneRepoContext(ctx, repo, ref)
+	if err != nil {
+		return redactError(err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	cfg, err := LoadConfig(o.root.agentsDir)
+	if err != nil {
+		return err
+	}
+
+	if resPath != "" {
+		if o.preview {
+			plans, err := o.planSingleRepo(repo, resPath, tmpDir)
+			if err != nil {
+				return err
+			}
+			o.printAddPreview(cfg, plans, repo, ref)
+			return nil
+		}
+		return o.addSinglePath(ctx, cfg, repo, ref, resPath, tmpDir)
+	}
+
+	if o.preview {
+		_, plans, err := o.planAllRepo(repo, tmpDir)
+		if err != nil {
+			return err
+		}
+		o.printAddPreview(cfg, plans, repo, ref)
+		return nil
+	}
+
+	return o.addAllKinds(ctx, cfg, repo, ref, tmpDir)
 }
 
 // kindPathItem is a detected resource: its kind and repo- or local-relative path.
@@ -165,11 +177,12 @@ func kindSummary(kinds map[ResourceKind][]string) string {
 		if n == 0 {
 			continue
 		}
-		if k == KindMemory {
+		switch k {
+		case KindMemory:
 			summary = append(summary, fmt.Sprintf("%d memory file(s)", n))
-		} else if k == KindCommand {
+		case KindCommand:
 			summary = append(summary, fmt.Sprintf("%d command(s)", n))
-		} else {
+		default:
 			summary = append(summary, fmt.Sprintf("%d %s(s)", n, k))
 		}
 	}
@@ -191,12 +204,12 @@ type resourcePlan struct {
 // planItems names and locates each detected item. base is the repo URL or local
 // directory resourceName derives root-level names from; the --name override
 // applies only when exactly one item is detected, matching install behaviour.
-func planItems(base string, items []kindPathItem) ([]resourcePlan, error) {
+func planItems(agentsDir, nameOverride, base string, items []kindPathItem) ([]resourcePlan, error) {
 	plans := make([]resourcePlan, 0, len(items))
 	for _, it := range items {
 		name := kindResourceName(it.kind, it.path, base)
-		if len(items) == 1 && addName != "" {
-			name = addName
+		if len(items) == 1 && nameOverride != "" {
+			name = nameOverride
 		}
 		dest, err := containedResourceDestination(agentsDir, it.kind, name)
 		if err != nil {
@@ -213,26 +226,26 @@ func planItems(base string, items []kindPathItem) ([]resourcePlan, error) {
 func detectRepoResource(resPath, tmpDir string) (kindPathItem, error) {
 	cleanRel, err := repoRelPath(resPath)
 	if err != nil {
-		return kindPathItem{}, err
+		return kindPathItem{}, usageError(err)
 	}
 	fullPath, err := containedRepoPath(tmpDir, cleanRel)
 	if err != nil {
-		return kindPathItem{}, err
+		return kindPathItem{}, usageError(err)
 	}
 	info, err := os.Lstat(fullPath)
 	if err != nil {
-		return kindPathItem{}, fmt.Errorf("path %q not found in repo: %w", resPath, err)
+		return kindPathItem{}, notFoundError(fmt.Errorf("path %q not found in repo: %w", resPath, err))
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return kindPathItem{}, fmt.Errorf("unsupported symlink in remote resource: %s", fullPath)
+		return kindPathItem{}, conflictErrorf("unsupported symlink in remote resource: %s", fullPath)
 	}
 	if !info.Mode().IsRegular() && !info.IsDir() {
-		return kindPathItem{}, fmt.Errorf("unsupported special file (%s): %s", specialFileType(info.Mode()), fullPath)
+		return kindPathItem{}, conflictErrorf("unsupported special file (%s): %s", specialFileType(info.Mode()), fullPath)
 	}
 
 	if !info.IsDir() {
 		if !strings.EqualFold(filepath.Ext(resPath), ".md") {
-			return kindPathItem{}, fmt.Errorf("path %q is not a directory or .md file", resPath)
+			return kindPathItem{}, usageErrorf("path %q is not a directory or .md file", resPath)
 		}
 		return kindPathItem{KindMemory, resPath}, nil
 	}
@@ -255,29 +268,32 @@ func detectRepoResource(resPath, tmpDir string) (kindPathItem, error) {
 	return kindPathItem{kind, resPath}, nil
 }
 
-// planSingleRepo resolves the resource at resPath within a cloned repo to an
-// install plan, without mutating anything.
-func planSingleRepo(repo, resPath, tmpDir string) ([]resourcePlan, error) {
+func (o *addOptions) planSingleRepo(repo, resPath, tmpDir string) ([]resourcePlan, error) {
+	return planSingleRepoIn(o.root.agentsDir, o.name, repo, resPath, tmpDir)
+}
+
+func planSingleRepoIn(agentsDir, nameOverride, repo, resPath, tmpDir string) ([]resourcePlan, error) {
 	item, err := detectRepoResource(resPath, tmpDir)
 	if err != nil {
 		return nil, err
 	}
-	return planItems(repo, []kindPathItem{item})
+	return planItems(agentsDir, nameOverride, repo, []kindPathItem{item})
 }
 
-// planAllRepo detects every resource in a cloned repo and resolves each to an
-// install plan, in the canonical kind order. kinds is returned for summary
-// rendering.
-func planAllRepo(repo, tmpDir string) (map[ResourceKind][]string, []resourcePlan, error) {
+func (o *addOptions) planAllRepo(repo, tmpDir string) (map[ResourceKind][]string, []resourcePlan, error) {
+	return planAllRepoIn(o.root.agentsDir, o.name, repo, tmpDir)
+}
+
+func planAllRepoIn(agentsDir, nameOverride, repo, tmpDir string) (map[ResourceKind][]string, []resourcePlan, error) {
 	kinds, err := detectKinds(tmpDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("detecting resources: %w", err)
 	}
 	items := kindPathItems(kinds)
 	if len(items) == 0 {
-		return kinds, nil, fmt.Errorf("no resources (skills, agents, tasks, memories, or commands) found in %s", redactURL(repo))
+		return kinds, nil, notFoundErrorf("no resources (skills, agents, tasks, memories, or commands) found in %s", redactURL(repo))
 	}
-	plans, err := planItems(repo, items)
+	plans, err := planItems(agentsDir, nameOverride, repo, items)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -285,7 +301,7 @@ func planAllRepo(repo, tmpDir string) (map[ResourceKind][]string, []resourcePlan
 }
 
 // localResourcePlan resolves a single local resource to an install plan.
-func localResourcePlan(kind ResourceKind, name, localPath, path string) (resourcePlan, error) {
+func localResourcePlan(agentsDir string, kind ResourceKind, name, localPath, path string) (resourcePlan, error) {
 	dest, err := containedResourceDestination(agentsDir, kind, name)
 	if err != nil {
 		return resourcePlan{}, err
@@ -293,13 +309,15 @@ func localResourcePlan(kind ResourceKind, name, localPath, path string) (resourc
 	return resourcePlan{Kind: kind, Name: name, Path: path, LocalPath: localPath, Dest: dest}, nil
 }
 
-// printAddPreview renders the resolved plan and returns without touching disk.
-// A non-empty remoteRepo describes a remote source; an empty one means the
-// resources come from a local directory (symlinked). Resources already in the
-// manifest are annotated rather than treated as errors.
-func printAddPreview(cfg *Config, plans []resourcePlan, remoteRepo, ref string) {
-	if addPreviewJSON {
-		printAddPreviewJSON(cfg, plans, remoteRepo, ref)
+// printAddPreview renders the resolved plan to stdout and returns without
+// touching disk.
+func (o *addOptions) printAddPreview(cfg *Config, plans []resourcePlan, remoteRepo, ref string) {
+	printAddPreviewTo(o.root.stdout(), cfg, plans, remoteRepo, ref, o.previewJSON)
+}
+
+func printAddPreviewTo(out interface{ Write([]byte) (int, error) }, cfg *Config, plans []resourcePlan, remoteRepo, ref string, asJSON bool) {
+	if asJSON {
+		printAddPreviewJSONTo(out, cfg, plans, remoteRepo, ref)
 		return
 	}
 	for _, p := range plans {
@@ -317,7 +335,7 @@ func printAddPreview(cfg *Config, plans []resourcePlan, remoteRepo, ref string) 
 		if _, ok := findConfigResource(cfg, p.Kind, p.Name); ok {
 			status = " (already tracked)"
 		}
-		fmt.Printf("  %s %q → %s [%s]%s\n", p.Kind, p.Name, p.Dest, src, status)
+		_, _ = fmt.Fprintf(out, "  %s %q → %s [%s]%s\n", p.Kind, p.Name, p.Dest, src, status)
 	}
 	hasExisting := false
 	for _, p := range plans {
@@ -327,9 +345,9 @@ func printAddPreview(cfg *Config, plans []resourcePlan, remoteRepo, ref string) 
 		}
 	}
 	if hasExisting {
-		fmt.Printf("%d resource(s) would be installed (some already tracked). Preview only — nothing changed. Re-run without --preview to apply.\n", len(plans))
+		_, _ = fmt.Fprintf(out, "%d resource(s) would be installed (some already tracked). Preview only — nothing changed. Re-run without --preview to apply.\n", len(plans))
 	} else {
-		fmt.Printf("%d resource(s) would be installed. Preview only — nothing changed. Re-run without --preview to apply.\n", len(plans))
+		_, _ = fmt.Fprintf(out, "%d resource(s) would be installed. Preview only — nothing changed. Re-run without --preview to apply.\n", len(plans))
 	}
 }
 
@@ -354,7 +372,7 @@ type addPreviewJSONOutput struct {
 	Count   int                   `json:"count"`
 }
 
-func printAddPreviewJSON(cfg *Config, plans []resourcePlan, remoteRepo, ref string) {
+func printAddPreviewJSONTo(w interface{ Write([]byte) (int, error) }, cfg *Config, plans []resourcePlan, remoteRepo, ref string) {
 	je := make([]addPreviewJSONEntry, 0, len(plans))
 	for _, p := range plans {
 		_, already := findConfigResource(cfg, p.Kind, p.Name)
@@ -376,11 +394,11 @@ func printAddPreviewJSON(cfg *Config, plans []resourcePlan, remoteRepo, ref stri
 	}
 	out := addPreviewJSONOutput{
 		Entries: je,
-		Source:  remoteRepo,
+		Source:  redactURL(remoteRepo),
 		Ref:     ref,
 		Count:   len(je),
 	}
-	enc := json.NewEncoder(os.Stdout)
+	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(out)
 }
@@ -400,85 +418,140 @@ func localSourcePath(localPath, path string) string {
 
 // addSinglePath installs one resource from a known path within a cloned repo,
 // auto-detecting its kind from markers found at that path.
-func addSinglePath(cfg *Config, repo, ref, resPath, tmpDir string) error {
-	plans, err := planSingleRepo(repo, resPath, tmpDir)
+func (o *addOptions) addSinglePath(ctx context.Context, cfg *Config, repo, ref, resPath, tmpDir string) error {
+	plans, err := o.planSingleRepo(repo, resPath, tmpDir)
 	if err != nil {
 		return err
 	}
 	p := plans[0]
-	r := Resource{Name: p.Name, Repo: repo, Path: p.Path, Ref: ref, Profiles: normalizeProfileList(addProfiles)}
+	r := Resource{Name: p.Name, Repo: repo, Path: p.Path, Ref: ref, Profiles: normalizeProfileList(o.profiles)}
 	if err := cfg.AddResource(p.Kind, r); err != nil {
 		return err
 	}
 	tracker := newSkillManifestCollisionTracker()
-	fmt.Printf("Syncing %s %q from %s (path: %s) ...\n", p.Kind, p.Name, redactURL(repo), p.Path)
-	txns, err := syncResourceFromDir(agentsDir, p.Kind, tmpDir, r, tracker)
+	o.root.infof("Syncing %s %q from %s (path: %s) ...\n", p.Kind, p.Name, redactURL(repo), p.Path)
+	txns, err := syncResourceFromDirContext(ctx, o.root.agentsDir, p.Kind, tmpDir, r, o.root.stderr(), tracker)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		return fmt.Errorf("sync failed: %w", err)
 	}
-	if err := cfg.Save(agentsDir); err != nil {
+	if err := cfg.Save(o.root.agentsDir); err != nil {
 		_ = rollbackAll(txns)
 		return err
 	}
 	if err := commitAll(txns); err != nil {
 		return err
 	}
-	fmt.Printf("  ✓ %s\n", p.Name)
-	touchLastSync(agentsDir, cfg)
-	printAddDone(1)
+	o.root.infof("  ✓ %s\n", p.Name)
+	touchLastSyncTo(o.root.agentsDir, cfg, o.root.stderr())
+	printAddDone(o.root, 1)
 	return nil
 }
 
-// installBatch installs a validated batch of resources from an already-cloned
-// tmpDir using the same transactional commit path as installLocalBatch. It
-// collapses the duplicated AddResource→sync→Save→commit loop shared by remote
-// and local batch installs.
-func installBatch(cfg *Config, items []batchItem, tmpDir string) error {
+// installBatch installs a batch of resources from an already-cloned tmpDir,
+// staging each resource and persisting sage.yaml once for the batch (or
+// flushing prior successes if an item fails mid-batch). On context cancellation,
+// uncommitted staged transactions are rolled back cleanly so no partial state
+// remains.
+func installBatch(ctx context.Context, root *rootOptions, cfg *Config, items []batchItem, tmpDir string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	tracker := newSkillManifestCollisionTracker()
-	for _, b := range items {
-		name := b.Resource.Name
-		r := b.Resource
-		if err := cfg.AddResource(b.Kind, r); err != nil {
+	idx := cfg.buildCollisionIndex()
+	var pendingTxns []installTxn
+
+	flushPending := func() error {
+		if len(pendingTxns) == 0 {
+			return nil
+		}
+		if err := cfg.Save(root.agentsDir); err != nil {
+			_ = rollbackAll(pendingTxns)
 			return err
 		}
-		fmt.Printf("  Syncing %s %q ...\n", b.Kind, name)
-		txns, err := syncResourceFromDir(agentsDir, b.Kind, tmpDir, r, tracker)
+		if err := commitAll(pendingTxns); err != nil {
+			return err
+		}
+		pendingTxns = nil
+		return nil
+	}
+
+	for _, b := range items {
+		if err := ctx.Err(); err != nil {
+			_ = rollbackAll(pendingTxns)
+			return err
+		}
+		name := b.Resource.Name
+		r := b.Resource
+		if _, err := validateResourceName(name); err != nil {
+			_ = flushPending()
+			return err
+		}
+		key := canonicalResourceName(name)
+		if err := checkCollisionAgainst(idx[key], b.Kind, r); err != nil {
+			_ = flushPending()
+			return err
+		}
+		previous, hadPrevious := findConfigResource(cfg, b.Kind, name)
+		restore := func() {
+			if hadPrevious {
+				_ = cfg.addResourceValidated(b.Kind, previous)
+				return
+			}
+			_, _ = cfg.RemoveResource(b.Kind, name)
+		}
+		if err := cfg.addResourceValidated(b.Kind, r); err != nil {
+			_ = flushPending()
+			return err
+		}
+		root.infof("  Syncing %s %q ...\n", b.Kind, name)
+		txns, err := syncResourceFromDirContext(ctx, root.agentsDir, b.Kind, tmpDir, r, root.stderr(), tracker)
 		if err != nil {
+			restore()
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				_ = rollbackAll(pendingTxns)
+				return err
+			}
+			_ = flushPending()
 			return fmt.Errorf("sync failed for %q: %w", name, err)
 		}
-		if err := cfg.Save(agentsDir); err != nil {
-			_ = rollbackAll(txns)
-			return fmt.Errorf("saving manifest for %q: %w", name, err)
-		}
-		if err := commitAll(txns); err != nil {
-			return fmt.Errorf("committing %q: %w", name, err)
-		}
-		fmt.Printf("  ✓ %s\n", name)
+		idx[key] = append(idx[key], indexedResource{kind: b.Kind, resource: r})
+		pendingTxns = append(pendingTxns, txns...)
+		root.infof("  ✓ %s\n", name)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = rollbackAll(pendingTxns)
+		return err
+	}
+	if err := flushPending(); err != nil {
+		return fmt.Errorf("saving manifest: %w", err)
 	}
 	return nil
 }
 
-func addAllKinds(cfg *Config, repo, ref, tmpDir string) error {
-	kinds, plans, err := planAllRepo(repo, tmpDir)
+func (o *addOptions) addAllKinds(ctx context.Context, cfg *Config, repo, ref, tmpDir string) error {
+	kinds, plans, err := o.planAllRepo(repo, tmpDir)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("  Found %s\n", kindSummary(kinds))
-	fmt.Println("  Installing all ...")
+	o.root.infof("  Found %s\n", kindSummary(kinds))
+	o.root.infoln("  Installing all ...")
 
 	var batch []batchItem
 	for _, p := range plans {
-		r := Resource{Name: p.Name, Repo: repo, Path: p.Path, Ref: ref, Profiles: normalizeProfileList(addProfiles)}
+		r := Resource{Name: p.Name, Repo: repo, Path: p.Path, Ref: ref, Profiles: normalizeProfileList(o.profiles)}
 		batch = append(batch, batchItem{Kind: p.Kind, Resource: r})
 	}
 	if err := validateBatch(cfg, batch); err != nil {
 		return err
 	}
-	if err := installBatch(cfg, batch, tmpDir); err != nil {
+	if err := installBatch(ctx, o.root, cfg, batch, tmpDir); err != nil {
 		return err
 	}
-	touchLastSync(agentsDir, cfg)
-	printAddDone(len(batch))
+	touchLastSyncTo(o.root.agentsDir, cfg, o.root.stderr())
+	printAddDone(o.root, len(batch))
 	return nil
 }
 
@@ -502,29 +575,35 @@ func findConfigResource(cfg *Config, kind ResourceKind, name string) (Resource, 
 }
 
 // installLocalOne installs one local resource: validates, optionally previews,
-// then links via syncLocalResource with transactional manifest handling.
+// then links via syncLocalResourceContext with transactional manifest handling.
 // srcDesc is shown in "Linking … → <srcDesc>" progress output.
-func installLocalOne(cfg *Config, kind ResourceKind, name, localPath, path, srcDesc string, tracker *skillManifestCollisionTracker) error {
-	if addPreview {
-		plan, err := localResourcePlan(kind, name, localPath, path)
+func (o *addOptions) installLocalOne(ctx context.Context, cfg *Config, kind ResourceKind, name, localPath, path, srcDesc string, tracker *skillManifestCollisionTracker) error {
+	if o.preview {
+		plan, err := localResourcePlan(o.root.agentsDir, kind, name, localPath, path)
 		if err != nil {
 			return err
 		}
-		printAddPreview(cfg, []resourcePlan{plan}, "", "")
+		o.printAddPreview(cfg, []resourcePlan{plan}, "", "")
 		return nil
 	}
-	r := Resource{Name: name, LocalPath: portableLocalPath(localPath), Path: path, Profiles: normalizeProfileList(addProfiles)}
+	before := manifestBytes(o.root.agentsDir)
+	r := Resource{Name: name, LocalPath: portableLocalPath(localPath), Path: path, Profiles: normalizeProfileList(o.profiles)}
 	if err := cfg.AddResource(kind, r); err != nil {
 		return err
 	}
-	fmt.Printf("Linking %s %q → %s\n", kind, name, srcDesc)
-	txns, err := syncLocalResource(agentsDir, kind, r, tracker)
+	o.root.infof("Linking %s %q → %s\n", kind, name, srcDesc)
+	txns, err := syncLocalResourceContext(ctx, o.root.agentsDir, kind, r, o.root.stderr(), tracker)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			_ = rollbackAll(txns)
+			_, _ = cfg.RemoveResource(kind, name)
+			return err
+		}
 		if len(txns) == 0 {
 			_, _ = cfg.RemoveResource(kind, name)
 			return err
 		}
-		if serr := cfg.Save(agentsDir); serr != nil {
+		if serr := cfg.Save(o.root.agentsDir); serr != nil {
 			_ = rollbackAll(txns)
 			_, _ = cfg.RemoveResource(kind, name)
 			return fmt.Errorf("%w (saving manifest: %v)", err, serr)
@@ -534,71 +613,116 @@ func installLocalOne(cfg *Config, kind ResourceKind, name, localPath, path, srcD
 		}
 		return err
 	}
-	if err := cfg.Save(agentsDir); err != nil {
+	if err := cfg.Save(o.root.agentsDir); err != nil {
 		_ = rollbackAll(txns)
 		return err
 	}
 	if err := commitAll(txns); err != nil {
 		return err
 	}
-	fmt.Printf("  ✓ %s\n", name)
-	touchLastSync(agentsDir, cfg)
-	printAddDone(1)
+	o.root.infof("  ✓ %s\n", name)
+	touchLastSyncIfChanged(o.root.agentsDir, cfg, before, o.root.stderr())
+	printAddDone(o.root, 1)
 	return nil
 }
-func installLocalBatch(cfg *Config, batch []batchItem, tracker *skillManifestCollisionTracker) error {
-	for _, b := range batch {
-		name := b.Resource.Name
-		r := b.Resource
-		if err := cfg.AddResource(b.Kind, r); err != nil {
+
+func installLocalBatch(ctx context.Context, root *rootOptions, cfg *Config, batch []batchItem, tracker *skillManifestCollisionTracker) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	before := manifestBytes(root.agentsDir)
+	idx := cfg.buildCollisionIndex()
+	var pendingTxns []installTxn
+
+	flushPending := func() error {
+		if len(pendingTxns) == 0 {
+			return nil
+		}
+		if err := cfg.Save(root.agentsDir); err != nil {
+			_ = rollbackAll(pendingTxns)
 			return err
 		}
-		fmt.Printf("  Linking %s %q ...\n", b.Kind, name)
-		txns, err := syncLocalResource(agentsDir, b.Kind, r, tracker)
+		if err := commitAll(pendingTxns); err != nil {
+			return err
+		}
+		pendingTxns = nil
+		return nil
+	}
+
+	for _, b := range batch {
+		if err := ctx.Err(); err != nil {
+			_ = rollbackAll(pendingTxns)
+			return err
+		}
+		name := b.Resource.Name
+		r := b.Resource
+		if _, err := validateResourceName(name); err != nil {
+			_ = flushPending()
+			return err
+		}
+		key := canonicalResourceName(name)
+		if err := checkCollisionAgainst(idx[key], b.Kind, r); err != nil {
+			_ = flushPending()
+			return err
+		}
+		previous, hadPrevious := findConfigResource(cfg, b.Kind, name)
+		restore := func() {
+			if hadPrevious {
+				_ = cfg.addResourceValidated(b.Kind, previous)
+				return
+			}
+			_, _ = cfg.RemoveResource(b.Kind, name)
+		}
+		if err := cfg.addResourceValidated(b.Kind, r); err != nil {
+			_ = flushPending()
+			return err
+		}
+		root.infof("  Linking %s %q ...\n", b.Kind, name)
+		txns, err := syncLocalResourceContext(ctx, root.agentsDir, b.Kind, r, root.stderr(), tracker)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				restore()
+				_ = rollbackAll(txns)
+				_ = rollbackAll(pendingTxns)
+				return err
+			}
 			if len(txns) == 0 {
-				_, _ = cfg.RemoveResource(b.Kind, name)
+				restore()
+				_ = flushPending()
 				return fmt.Errorf("link failed for %q: %w", name, err)
 			}
-			if serr := cfg.Save(agentsDir); serr != nil {
-				_ = rollbackAll(txns)
-				_, _ = cfg.RemoveResource(b.Kind, name)
+			pendingTxns = append(pendingTxns, txns...)
+			if serr := cfg.Save(root.agentsDir); serr != nil {
+				_ = rollbackAll(pendingTxns)
+				restore()
 				return fmt.Errorf("link failed for %q: %w (saving manifest: %v)", name, err, serr)
 			}
-			if cerr := commitAll(txns); cerr != nil {
+			if cerr := commitAll(pendingTxns); cerr != nil {
 				return fmt.Errorf("link failed for %q: %w (commit: %v)", name, err, cerr)
 			}
 			return fmt.Errorf("link failed for %q: %w", name, err)
 		}
-		if err := cfg.Save(agentsDir); err != nil {
-			_ = rollbackAll(txns)
-			return fmt.Errorf("saving manifest: %w", err)
-		}
-		if err := commitAll(txns); err != nil {
-			return fmt.Errorf("committing %q: %w", name, err)
-		}
-		fmt.Printf("  ✓ %s\n", name)
+		idx[key] = append(idx[key], indexedResource{kind: b.Kind, resource: r})
+		pendingTxns = append(pendingTxns, txns...)
+		root.infof("  ✓ %s\n", name)
 	}
+	if err := ctx.Err(); err != nil {
+		_ = rollbackAll(pendingTxns)
+		return err
+	}
+	if err := flushPending(); err != nil {
+		return fmt.Errorf("saving manifest: %w", err)
+	}
+	touchLastSyncIfChanged(root.agentsDir, cfg, before, root.stderr())
 	return nil
-}
-
-func init() {
-	addCmd.Flags().StringVar(&addPath, "path", "", "resource path within source (file or directory)")
-	addCmd.Flags().StringVar(&addName, "name", "", "local resource name (default: from path)")
-	addCmd.Flags().StringVar(&addRef, "ref", "", "git branch, tag, or commit to track")
-	addCmd.Flags().BoolVar(&addLatestTag, "latest-tag", false, "track the newest remote tag (semver-aware)")
-	addCmd.Flags().BoolVar(&addPreview, "preview", false, "show what would install without writing anything")
-	addCmd.Flags().BoolVar(&addPreviewJSON, "json", false, "output preview report as JSON (requires --preview)")
-	addCmd.Flags().StringSliceVar(&addProfiles, "profile", nil, "profile(s) to tag added resource(s) with")
-	rootCmd.AddCommand(addCmd)
 }
 
 // addLocalSource handles `sage add <local-path>`.
 // Resources are symlinked (not copied) so edits in the source are live.
 // Running `sage sync` later will discover new resources added to the directory.
-func addLocalSource(arg string) error {
-	if addName != "" {
-		if _, err := validateResourceName(addName); err != nil {
+func (o *addOptions) addLocalSource(ctx context.Context, arg string) error {
+	if o.name != "" {
+		if _, err := validateResourceName(o.name); err != nil {
 			return err
 		}
 	}
@@ -608,10 +732,10 @@ func addLocalSource(arg string) error {
 	}
 	info, err := os.Stat(absDir)
 	if err != nil {
-		return fmt.Errorf("local path %q: %w", arg, err)
+		return redactError(fmt.Errorf("local path %q: %w", redactURL(arg), err))
 	}
 
-	cfg, err := LoadConfig(agentsDir)
+	cfg, err := LoadConfig(o.root.agentsDir)
 	if err != nil {
 		return err
 	}
@@ -620,66 +744,77 @@ func addLocalSource(arg string) error {
 	// Single .md file → memory.
 	if !info.IsDir() {
 		if !strings.EqualFold(filepath.Ext(absDir), ".md") {
-			return fmt.Errorf("local path %q is not a directory or .md file", arg)
+			return usageErrorf("local path %q is not a directory or .md file", redactURL(arg))
 		}
-		name := addName
+		name := o.name
 		if name == "" {
 			name = strings.TrimSuffix(filepath.Base(absDir), filepath.Ext(absDir))
 		}
 		if _, err := validateResourceName(name); err != nil {
 			return err
 		}
-		return installLocalOne(cfg, KindMemory, name, filepath.Dir(absDir), filepath.Base(absDir), absDir, tracker)
+		return o.installLocalOne(ctx, cfg, KindMemory, name, filepath.Dir(absDir), filepath.Base(absDir), absDir, tracker)
 	}
 
 	// --path: install a specific sub-resource within absDir.
-	if addPath != "" {
-		subAbs := filepath.Join(absDir, filepath.FromSlash(addPath))
+	if o.path != "" {
+		cleanSub, err := repoRelPath(o.path)
+		if err != nil {
+			return usageError(err)
+		}
+		if filepath.IsAbs(cleanSub) {
+			return usageErrorf("path %q escapes source root", o.path)
+		}
+		subAbs := filepath.Join(absDir, cleanSub)
+		rel, rerr := filepath.Rel(absDir, subAbs)
+		if rerr != nil || escapesRel(rel) {
+			return usageErrorf("path %q escapes source root", o.path)
+		}
 		subInfo, err := os.Stat(subAbs)
 		if err != nil {
-			return fmt.Errorf("local path %q: %w", subAbs, err)
+			return redactError(fmt.Errorf("local path %q: %w", redactURL(subAbs), err))
 		}
 		if !subInfo.IsDir() {
-			if !strings.EqualFold(filepath.Ext(addPath), ".md") {
-				return fmt.Errorf("path %q is not a directory or .md file", addPath)
+			if !strings.EqualFold(filepath.Ext(o.path), ".md") {
+				return usageErrorf("path %q is not a directory or .md file", o.path)
 			}
-			name := addName
+			name := o.name
 			if name == "" {
-				name = strings.TrimSuffix(filepath.Base(addPath), filepath.Ext(addPath))
+				name = strings.TrimSuffix(filepath.Base(o.path), filepath.Ext(o.path))
 			}
 			if _, err := validateResourceName(name); err != nil {
 				return err
 			}
-			return installLocalOne(cfg, KindMemory, name, absDir, filepath.ToSlash(addPath), subAbs, tracker)
+			return o.installLocalOne(ctx, cfg, KindMemory, name, absDir, filepath.ToSlash(o.path), subAbs, tracker)
 		}
 		kind, _ := localResourceKind(subAbs)
 		if kind == "" {
 			kind = KindSkill
 		}
-		name := addName
+		name := o.name
 		if name == "" {
-			name = filepath.Base(addPath)
+			name = filepath.Base(o.path)
 		}
 		if _, err := validateResourceName(name); err != nil {
 			return err
 		}
-		return installLocalOne(cfg, kind, name, absDir, filepath.ToSlash(addPath), subAbs, tracker)
+		return o.installLocalOne(ctx, cfg, kind, name, absDir, filepath.ToSlash(o.path), subAbs, tracker)
 	}
 
 	if kind, ok := localResourceKind(absDir); ok {
-		name := addName
+		name := o.name
 		if name == "" {
 			name = filepath.Base(absDir)
 		}
 		if _, err := validateResourceName(name); err != nil {
 			return err
 		}
-		return installLocalOne(cfg, kind, name, filepath.Dir(absDir), filepath.Base(absDir), absDir, tracker)
+		return o.installLocalOne(ctx, cfg, kind, name, filepath.Dir(absDir), filepath.Base(absDir), absDir, tracker)
 	}
 
 	// Scan absDir for all resource types.
-	if !(addPreview && addPreviewJSON) {
-		fmt.Printf("Scanning %s ...\n", absDir)
+	if !o.preview || !o.previewJSON {
+		o.root.infof("Scanning %s ...\n", absDir)
 	}
 	kinds, err := detectKinds(absDir)
 	if err != nil {
@@ -688,14 +823,14 @@ func addLocalSource(arg string) error {
 
 	items := kindPathItems(kinds)
 	if len(items) == 0 {
-		return fmt.Errorf("no resources in %s (looked for SKILL.md, agent.md, task.md, memories/*.md, commands/*) — try: sage add spf13/go-skills/go --preview", absDir)
+		return notFoundErrorf("no resources in %s (looked for SKILL.md, agent.md, task.md, memories/*.md, commands/*) — try: sage add spf13/go-skills/go --preview", absDir)
 	}
 
-	if !(addPreview && addPreviewJSON) {
-		fmt.Printf("  Found %s\n", kindSummary(kinds))
+	if !o.preview || !o.previewJSON {
+		o.root.infof("  Found %s\n", kindSummary(kinds))
 	}
 
-	plans, err := planItems(absDir, items)
+	plans, err := planItems(o.root.agentsDir, o.name, absDir, items)
 	if err != nil {
 		return err
 	}
@@ -704,27 +839,26 @@ func addLocalSource(arg string) error {
 	}
 	// Preview reports the plan and exits before any mutation-adjacent
 	// validation (validateBatch/collision checks) or install progress output.
-	if addPreview {
-		printAddPreview(cfg, plans, "", "")
+	if o.preview {
+		o.printAddPreview(cfg, plans, "", "")
 		return nil
 	}
 
-	fmt.Println("  Linking all ...")
+	o.root.infoln("  Linking all ...")
 
 	var batch []batchItem
 	portableDir := portableLocalPath(absDir)
 	for _, p := range plans {
-		r := Resource{Name: p.Name, LocalPath: portableDir, Path: p.Path, Profiles: normalizeProfileList(addProfiles)}
+		r := Resource{Name: p.Name, LocalPath: portableDir, Path: p.Path, Profiles: normalizeProfileList(o.profiles)}
 		batch = append(batch, batchItem{Kind: p.Kind, Resource: r})
 	}
 	if err := validateBatch(cfg, batch); err != nil {
 		return err
 	}
 
-	if err := installLocalBatch(cfg, batch, tracker); err != nil {
+	if err := installLocalBatch(ctx, o.root, cfg, batch, tracker); err != nil {
 		return err
 	}
-	touchLastSync(agentsDir, cfg)
-	printAddDone(len(batch))
+	printAddDone(o.root, len(batch))
 	return nil
 }

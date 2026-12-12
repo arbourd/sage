@@ -1,28 +1,12 @@
 package cmd
 
 import (
-	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
-
-func captureShowStdout(t *testing.T, fn func()) string {
-	old := os.Stdout
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("pipe: %v", err)
-	}
-	os.Stdout = w
-	fn()
-	_ = w.Close()
-	os.Stdout = old
-	var buf bytes.Buffer
-	_, _ = buf.ReadFrom(r)
-	return buf.String()
-}
 
 func seedTwoResourcesForShow(t *testing.T, dir string) {
 	t.Helper()
@@ -73,13 +57,10 @@ func seedTwoResourcesForShow(t *testing.T, dir string) {
 func TestShowAllListsInstalledPaths(t *testing.T) {
 	dir := setupTestAgentsDir(t)
 	seedTwoResourcesForShow(t, dir)
-	cfg, err := LoadConfig(dir)
+	out, _, err := runCLI(t, "show")
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := captureShowStdout(t, func() {
-		_ = runShowAll(cfg, false)
-	})
 	if !strings.Contains(out, "alpha") || !strings.Contains(out, "beta") {
 		t.Fatalf("show all output missing resources: %q", out)
 	}
@@ -91,13 +72,10 @@ func TestShowAllListsInstalledPaths(t *testing.T) {
 func TestShowAllJSON(t *testing.T) {
 	dir := setupTestAgentsDir(t)
 	seedTwoResourcesForShow(t, dir)
-	cfg, err := LoadConfig(dir)
+	out, _, err := runCLI(t, "show", "--json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := captureShowStdout(t, func() {
-		_ = runShowAll(cfg, true)
-	})
 	var doc struct {
 		Entries []showEntry `json:"entries"`
 		Count   int         `json:"count"`
@@ -121,13 +99,10 @@ func TestShowAllJSON(t *testing.T) {
 func TestShowOneWhere(t *testing.T) {
 	dir := setupTestAgentsDir(t)
 	seedTwoResourcesForShow(t, dir)
-	cfg, err := LoadConfig(dir)
+	out, _, err := runCLI(t, "show", "alpha", "--where")
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := captureShowStdout(t, func() {
-		_ = runShowOne(cfg, []string{"alpha"}, false, true, false)
-	})
 	trimmed := strings.TrimSpace(out)
 	if trimmed == "" {
 		t.Fatal("show --where produced no output")
@@ -143,13 +118,10 @@ func TestShowOneWhere(t *testing.T) {
 func TestShowOneDetail(t *testing.T) {
 	dir := setupTestAgentsDir(t)
 	seedTwoResourcesForShow(t, dir)
-	cfg, err := LoadConfig(dir)
+	out, _, err := runCLI(t, "show", "alpha")
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := captureShowStdout(t, func() {
-		_ = runShowOne(cfg, []string{"alpha"}, false, false, false)
-	})
 	if !strings.Contains(out, "installed:") {
 		t.Fatalf("show detail missing installed: %q", out)
 	}
@@ -164,12 +136,8 @@ func TestShowOneDetail(t *testing.T) {
 func TestShowUnknownReturnsErrorWithHint(t *testing.T) {
 	dir := setupTestAgentsDir(t)
 	seedTwoResourcesForShow(t, dir)
-	cfg, err := LoadConfig(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
 	// Typo that should trigger Did you mean.
-	err = runShowOne(cfg, []string{"alpah"}, false, false, false)
+	_, _, err := runCLI(t, "show", "alpah")
 	if err == nil {
 		t.Fatal("expected error for unknown resource")
 	}
@@ -179,20 +147,18 @@ func TestShowUnknownReturnsErrorWithHint(t *testing.T) {
 }
 
 func TestShowEmptyManifest(t *testing.T) {
-	dir := setupTestAgentsDir(t)
-	cfg, err := LoadConfig(dir)
+	setupTestAgentsDir(t)
+	out, _, err := runCLI(t, "show")
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := captureShowStdout(t, func() {
-		_ = runShowAll(cfg, false)
-	})
 	if !strings.Contains(out, "No resources") {
 		t.Fatalf("empty show should mention no resources: %q", out)
 	}
-	jout := captureShowStdout(t, func() {
-		_ = runShowAll(cfg, true)
-	})
+	jout, _, err := runCLI(t, "show", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var doc struct {
 		Entries []showEntry `json:"entries"`
 		Count   int         `json:"count"`
@@ -208,13 +174,10 @@ func TestShowEmptyManifest(t *testing.T) {
 func TestShowSingleJSON(t *testing.T) {
 	dir := setupTestAgentsDir(t)
 	seedTwoResourcesForShow(t, dir)
-	cfg, err := LoadConfig(dir)
+	out, _, err := runCLI(t, "show", "alpha", "--json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := captureShowStdout(t, func() {
-		_ = runShowOne(cfg, []string{"alpha"}, true, false, false)
-	})
 	var doc struct {
 		Entries []showEntry `json:"entries"`
 		Count   int         `json:"count"`

@@ -40,11 +40,35 @@ var knownCodeRoots = []string{
 	"~/code",
 	"$SAGE_CODE_DIR",
 	"${SAGE_CODE_DIR}",
-	"~/code",
-	"~/code",
-	"C:~/code",
-	"~/code",
-	"~/code",
+}
+
+// configuredCodeRoots returns user-supplied cross-host code roots from
+// SAGE_CODE_ROOTS. Entries may be separated by the OS path-list separator or
+// commas so the same value works across platforms (e.g.
+// SAGE_CODE_ROOTS="/srv/code,D:/Projects/code").
+func configuredCodeRoots() []string {
+	raw := strings.TrimSpace(os.Getenv("SAGE_CODE_ROOTS"))
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, chunk := range strings.Split(raw, ",") {
+		chunk = strings.TrimSpace(chunk)
+		if chunk == "" {
+			continue
+		}
+		// Only split on filepath.ListSeparator when not a Windows drive letter like D:/...
+		if filepath.ListSeparator == ':' && len(chunk) >= 2 && chunk[1] == ':' && ((chunk[0] >= 'A' && chunk[0] <= 'Z') || (chunk[0] >= 'a' && chunk[0] <= 'z')) {
+			out = append(out, chunk)
+			continue
+		}
+		for _, part := range filepath.SplitList(chunk) {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
 }
 
 func codeRootPrefixes() []string {
@@ -54,6 +78,9 @@ func codeRootPrefixes() []string {
 		if abs, err := filepath.Abs(env); err == nil {
 			roots = append(roots, strings.TrimRight(strings.ReplaceAll(abs, `\`, "/"), "/"))
 		}
+	}
+	for _, r := range configuredCodeRoots() {
+		roots = append(roots, strings.TrimRight(strings.ReplaceAll(r, `\`, "/"), "/"))
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		roots = append(roots, strings.TrimRight(strings.ReplaceAll(filepath.Join(home, "code"), `\`, "/"), "/"))
@@ -88,7 +115,7 @@ func candidateCodeRoots() []string {
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		candidates = append(candidates, filepath.Join(home, "code"))
 	}
-	candidates = append(candidates, "~/code", `~/code`)
+	candidates = append(candidates, configuredCodeRoots()...)
 	return candidates
 }
 

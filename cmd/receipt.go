@@ -8,11 +8,6 @@ import (
 	"time"
 )
 
-// startedAt is set in root PersistentPreRunE so receipts report elapsed time
-// without threading a duration through every call-site. Tests may pin it via
-// nowFunc for determinism; zero means unknown and suppresses the suffix.
-var startedAt time.Time
-
 func shortAgentsDir(dir string) string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -34,11 +29,11 @@ func formatElapsed(d time.Duration) string {
 	return fmt.Sprintf("%.1fs", d.Seconds())
 }
 
-func elapsedSuffix() string {
-	if startedAt.IsZero() {
+func (o *rootOptions) elapsedSuffix() string {
+	if o == nil || o.startedAt.IsZero() {
 		return ""
 	}
-	d := nowFunc().Sub(startedAt)
+	d := nowFunc().Sub(o.startedAt)
 	if d < 0 {
 		d = -d
 	}
@@ -52,18 +47,18 @@ func resourceLabel(n int) string {
 	return "resources"
 }
 
-func printAddDone(n int) {
-	if n <= 0 {
+func printAddDone(o *rootOptions, n int) {
+	if n <= 0 || o.isQuiet() {
 		return
 	}
-	fmt.Printf("\n%s Installed %d %s to %s%s\n", colorCheck(), n, resourceLabel(n), shortAgentsDir(agentsDir), elapsedSuffix())
-	fmt.Println("  → sage show to open · sage list to verify · sage sync --preview to check drift")
+	_, _ = fmt.Fprintf(o.stderr(), "\n%s Installed %d %s to %s%s\n", colorCheckFor(o.stderrColor()), n, resourceLabel(n), shortAgentsDir(o.agentsDir), o.elapsedSuffix())
+	_, _ = fmt.Fprintln(o.stderr(), "  → sage show to open · sage list to verify · sage sync --preview to check drift")
 }
 
-func printSyncDone(n int) {
-	if n <= 0 {
+func printSyncDone(o *rootOptions, n int) {
+	if n <= 0 || o.isQuiet() {
 		return
 	}
-	fmt.Printf("\n%s Synced %d %s — all up to date%s.\n", colorCheck(), n, resourceLabel(n), elapsedSuffix())
-	fmt.Println("  → sage show <name> to open · sage sync --preview to verify")
+	_, _ = fmt.Fprintf(o.stderr(), "\n%s Synced %d %s — all up to date%s.\n", colorCheckFor(o.stderrColor()), n, resourceLabel(n), o.elapsedSuffix())
+	_, _ = fmt.Fprintln(o.stderr(), "  → sage show <name> to open · sage sync --preview to verify")
 }

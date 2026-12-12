@@ -1,22 +1,14 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
 )
-
-// syncPreview is set by `sage sync --preview`: report drift without changing
-// anything. That is the one and only preview spelling; no hyphenated "dry"
-// flag is registered anywhere.
-var syncPreview bool
-
-// syncPreviewJSON is set by `sage sync --preview --json`: render the preview
-// report as stable JSON rather than the human-readable table. It requires
-// --preview and is validated in RunE before any clone or comparison.
-var syncPreviewJSON bool
 
 // testSyncClone lets tests observe (and count) the clones `sage sync` performs
 // on its grouped remote path, so they can assert one clone per (repo, ref) and
@@ -151,370 +143,458 @@ func compileSelectors(selectors []string, cfg *Config) (*resourceSelector, error
 		if hint := selectorHint(unmatched, cfg); hint != "" {
 			msg += hint
 		}
-		return nil, fmt.Errorf("%s", msg)
+		return nil, notFoundError(fmt.Errorf("%s", msg), "sage list")
 	}
 	return sel, nil
 }
 
-var syncCmd = &cobra.Command{
-	Use:               "sync [<selector>...]",
-	Short:             "Re-fetch remotes and re-scan local sources (selectors narrow by name or repo)",
-	ValidArgsFunction: completeResourceNames,
-	// Selectors are positional: a name or a source repo (see compileSelectors).
-	Args: cobra.ArbitraryArgs,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		if syncPreviewJSON && !syncPreview {
-			return fmt.Errorf("--json requires --preview")
-		}
-		cfg, err := LoadConfig(agentsDir)
-		if err != nil {
-			return err
-		}
+func newSyncCmd(root *rootOptions) *cobra.Command {
+	var preview bool
+	var previewJSON bool
 
-		selector, err := compileSelectors(args, cfg)
-		if err != nil {
-			return err
-		}
+	cmd := &cobra.Command{
+		Use:               "sync [<selector>...]",
+		Short:             "Re-fetch remotes and re-scan local sources (selectors narrow by name or repo)",
+		ValidArgsFunction: completeResourceNames(root),
+		// Selectors are positional: a name or a source repo (see compileSelectors).
+		Args: cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runSync(cmd.Context(), root, args, preview, previewJSON)
+		},
+	}
 
-		total := len(cfg.Skills) + len(cfg.Agents) + len(cfg.Tasks) + len(cfg.Memories)
-		if total == 0 {
-			if len(cfg.ActiveProfiles) > 0 && !isGlobalAgentsDir(agentsDir) {
-				return runLocalProfileSync(agentsDir, cfg, syncPreview, syncPreviewJSON, cmd.OutOrStdout())
-			}
-			fmt.Println("No resources in manifest. Use 'sage add' to add one.")
-			fmt.Println()
-			fmt.Println(emptyOnboardingHint())
+	cmd.Flags().BoolVarP(&preview, "preview", "n", false, "report drift without changing anything (read-only; exit 1 on drift)")
+	cmd.Flags().BoolVar(&previewJSON, "json", false, "output preview report as JSON (requires --preview)")
+	return cmd
+}
+
+func runSync(ctx context.Context, root *rootOptions, args []string, preview, previewJSON bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if previewJSON && !preview {
+		return usageErrorf("--json requires --preview")
+	}
+	cfg, err := LoadConfig(root.agentsDir)
+	if err != nil {
+		return err
+	}
+
+	selector, err := compileSelectors(args, cfg)
+	if err != nil {
+		return err
+	}
+
+	total := len(cfg.Skills) + len(cfg.Agents) + len(cfg.Tasks) + len(cfg.Memories)
+	if total == 0 {
+		if len(cfg.ActiveProfiles) > 0 && !isGlobalAgentsDir(root.agentsDir) {
+			return runLocalProfileSync(root, root.agentsDir, cfg, preview, previewJSON)
+		}
+		if preview && previewJSON {
+			printSyncPlanJSONTo(root.stdout(), nil, syncPlanSummary{})
 			return nil
 		}
+		root.infoln("No resources in manifest. Use 'sage add' to add one.")
+		root.infoln()
+		root.infoln(emptyOnboardingHint())
+		return nil
+	}
 
-		if syncPreview {
-			if selector.empty() {
-				return runSyncPreviewWithJSON(agentsDir, cfg, syncPreviewJSON)
-			}
-			return runSyncPreviewWithJSON(agentsDir, cfg, syncPreviewJSON, selector.matches)
+	if preview {
+		if selector.empty() {
+			return runSyncPreviewContext(ctx, root.stdout(), root.stdoutColor(), root.agentsDir, cfg, previewJSON)
 		}
+		return runSyncPreviewContext(ctx, root.stdout(), root.stdoutColor(), root.agentsDir, cfg, previewJSON, selector.matches)
+	}
 
-		var failed int
-		var syncedCount int
+	var failed int
+	var syncedCount int
 
-		if selector.empty() && isGlobalAgentsDir(agentsDir) {
-			if err := ensureRealSkillsDirsForSync(agentsDir); err != nil {
-				fmt.Printf("✗ repairing skills directories: %s\n", err)
-				failed++
-			}
+	if selector.empty() && isGlobalAgentsDir(root.agentsDir) {
+		if err := ensureRealSkillsDirsForSync(root.agentsDir); err != nil {
+			root.warnf("✗ repairing skills directories: %s\n", err)
+			failed++
 		}
+	}
 
-		syncTargetDir := syncInstallRoot(agentsDir, cfg)
-		if len(cfg.ActiveProfiles) > 0 {
-			if err := seedCatalogFromActive(agentsDir, cfg); err != nil {
-				fmt.Printf("✗ seeding catalog: %s\n", err)
-				failed++
-			}
+	syncTargetDir := syncInstallRoot(root.agentsDir, cfg)
+	if len(cfg.ActiveProfiles) > 0 {
+		if err := seedCatalogFromActive(root.agentsDir, cfg); err != nil {
+			root.warnf("✗ seeding catalog: %s\n", err)
+			failed++
 		}
-		tracker := newSkillManifestCollisionTracker()
+	}
+	tracker := newSkillManifestCollisionTracker()
 
-		type entry struct {
-			kind ResourceKind
-			res  Resource
-		}
-		var all []entry
-		for _, r := range cfg.Skills {
-			all = append(all, entry{KindSkill, r})
-		}
-		for _, r := range cfg.Agents {
-			all = append(all, entry{KindAgent, r})
-		}
-		for _, r := range cfg.Tasks {
-			all = append(all, entry{KindTask, r})
-		}
-		for _, r := range cfg.Memories {
-			all = append(all, entry{KindMemory, r})
-		}
+	type entry struct {
+		kind ResourceKind
+		res  Resource
+	}
+	var all []entry
+	for _, r := range cfg.Skills {
+		all = append(all, entry{KindSkill, r})
+	}
+	for _, r := range cfg.Agents {
+		all = append(all, entry{KindAgent, r})
+	}
+	for _, r := range cfg.Tasks {
+		all = append(all, entry{KindTask, r})
+	}
+	for _, r := range cfg.Memories {
+		all = append(all, entry{KindMemory, r})
+	}
 
-		// Narrow the set to the selected resources before the local/remote
-		// split, so unselected sources are neither re-scanned nor cloned. The
-		// zero-arg path skips this entirely: no selector, no filtering, no
-		// behavior change.
-		if !selector.empty() {
-			kept := make([]entry, 0, len(all))
-			for _, e := range all {
-				if selector.matches(e.res) {
-					kept = append(kept, e)
-				}
-			}
-			all = kept
-		}
-
-		// Separate local (symlinked) resources from remote (git) resources.
-		type localKey string
-		localGroups := make(map[localKey][]entry)
-		var localOrder []localKey
-		var remoteAll []entry
-
+	// Narrow the set to the selected resources before the local/remote
+	// split, so unselected sources are neither re-scanned nor cloned. The
+	// zero-arg path skips this entirely: no selector, no filtering, no
+	// behavior change.
+	if !selector.empty() {
+		kept := make([]entry, 0, len(all))
 		for _, e := range all {
-			if e.res.LocalPath != "" {
-				k := localKey(portableLocalPath(e.res.LocalPath))
-				if _, seen := localGroups[k]; !seen {
-					localOrder = append(localOrder, k)
-				}
-				localGroups[k] = append(localGroups[k], e)
-			} else {
-				remoteAll = append(remoteAll, e)
+			if selector.matches(e.res) {
+				kept = append(kept, e)
 			}
 		}
+		all = kept
+	}
 
-		// --- Local resources ---
-		for _, k := range localOrder {
-			entries := localGroups[k]
-			localDir := string(k)
-			resolvedDir, rerr := resolveLocalPath(localDir)
-			if rerr != nil || resolvedDir == "" {
-				resolvedDir = localDir
-			}
-			fmt.Printf("Syncing local source %s ...\n", localDir)
+	// Separate local (symlinked) resources from remote (git) resources.
+	type localKey string
+	localGroups := make(map[localKey][]entry)
+	var localOrder []localKey
+	var remoteAll []entry
 
-			// Re-create symlinks for all known resources under this source.
-			for _, e := range entries {
-				fmt.Printf("  Linking %s %q ...\n", e.kind, e.res.Name)
-				txns, err := syncLocalResource(syncTargetDir, e.kind, e.res, tracker)
-				if err != nil {
-					// Install roots are independent: keep whatever linked successfully.
-					_ = commitAll(txns)
-					fmt.Printf("    ✗ %s\n", err)
-					failed++
-				} else {
-					if err := commitAll(txns); err != nil {
-						fmt.Printf("    ✗ commit failed: %s\n", err)
-						failed++
-					} else {
-						fmt.Printf("    ✓ %s\n", e.res.Name)
-						syncedCount++
-					}
-				}
+	for _, e := range all {
+		if e.res.LocalPath != "" {
+			k := localKey(portableLocalPath(e.res.LocalPath))
+			if _, seen := localGroups[k]; !seen {
+				localOrder = append(localOrder, k)
 			}
-			// Discovery of resources that appeared since `sage add` is a
-			// full-sync concern: a selective sync must visit exactly the
-			// selected set, so it never adopts unselected siblings here.
-			if !selector.empty() {
-				continue
-			}
-			// Re-scan for resources that were added since the last `sage add`.
-			// Only do this when we have "container" entries (path != "."),
-			// meaning the whole directory was originally registered.
-			hasContainer := false
-			for _, e := range entries {
-				if e.res.Path != "." && e.res.Path != "" {
-					hasContainer = true
-					break
-				}
-			}
-			if !hasContainer {
-				continue
-			}
+			localGroups[k] = append(localGroups[k], e)
+		} else {
+			remoteAll = append(remoteAll, e)
+		}
+	}
 
-			kinds, err := detectKinds(resolvedDir)
+	// --- Local resources ---
+	for _, k := range localOrder {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries := localGroups[k]
+		localDir := string(k)
+		resolvedDir, rerr := resolveLocalPath(localDir)
+		if rerr != nil || resolvedDir == "" {
+			resolvedDir = localDir
+		}
+		root.infof("Syncing local source %s ...\n", localDir)
+		root.verbosef("  resolved local path: %s\n", resolvedDir)
+
+		// Re-create symlinks for all known resources under this source.
+		for _, e := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			root.infof("  Linking %s %q ...\n", e.kind, e.res.Name)
+			txns, err := syncLocalResourceContext(ctx, syncTargetDir, e.kind, e.res, root.stderr(), tracker)
 			if err != nil {
-				fmt.Printf("  ✗ re-scan failed: %s\n", err)
-				failed++
-				continue
-			}
-
-			// Build the set of paths already tracked for this source.
-			tracked := make(map[string]bool)
-			for _, e := range entries {
-				tracked[e.res.Path] = true
-			}
-
-			type newItem struct {
-				kind ResourceKind
-				path string
-			}
-			var newItems []newItem
-			for _, k := range allResourceKinds {
-				for _, p := range kinds[k] {
-					if !tracked[p] {
-						newItems = append(newItems, newItem{k, p})
-					}
-				}
-			}
-
-			var newBatch []batchItem
-			portableDir := portableLocalPath(localDir)
-			for _, it := range newItems {
-				name := kindResourceName(it.kind, it.path, resolvedDir)
-				if _, err := validateResourceName(name); err != nil {
-					fmt.Printf("  warning: skipping unportable %s directory %q: %v\n", it.kind, name, err)
-					continue
-				}
-				r := Resource{Name: name, LocalPath: portableDir, Path: it.path}
-				newBatch = append(newBatch, batchItem{Kind: it.kind, Resource: r})
-			}
-
-			// Reject colliding entries up front (both sides of a within-batch
-			// collision) while still syncing the source's unrelated new resources.
-			accepted, rejectedErrs := partitionBatch(cfg, newBatch)
-			for _, rerr := range rejectedErrs {
-				fmt.Printf("  ✗ %s\n", rerr)
-				failed++
-			}
-			for _, b := range accepted {
-				r := b.Resource
-				name := r.Name
-				previous, hadPrevious := findConfigResource(cfg, b.Kind, name)
-				if err := cfg.AddResource(b.Kind, r); err != nil {
-					fmt.Printf("  ✗ %s\n", err)
-					failed++
-					continue
-				}
-				// undoInstall restores the config half of the transaction.
-				undoInstall := func() {
-					if hadPrevious {
-						_ = cfg.AddResource(b.Kind, previous)
-						return
-					}
-					_, _ = cfg.RemoveResource(b.Kind, name)
-				}
-				fmt.Printf("  New %s %q found, linking ...\n", b.Kind, name)
-				txns, err := syncLocalResource(syncTargetDir, b.Kind, r, tracker)
-				if err != nil {
-					fmt.Printf("    ✗ %s\n", err)
-					failed++
-					if len(txns) == 0 {
-						// Nothing installed on any root; do not persist an entry.
-						undoInstall()
-						continue
-					}
-					// Install roots are independent: keep whatever installed and
-					// record it, so a partial install is tracked, not orphaned.
-					// Save first: a failed save must not leave a committed link.
-					if serr := cfg.Save(agentsDir); serr != nil {
-						_ = rollbackAll(txns)
-						undoInstall()
-						fmt.Printf("    ✗ saving manifest: %s\n", serr)
-						failed++
-						continue
-					}
-					if cerr := commitAll(txns); cerr != nil {
-						fmt.Printf("    ✗ commit failed: %s\n", cerr)
-						failed++
-					}
-					continue
-				}
-				if err := cfg.Save(agentsDir); err != nil {
-					// Nothing was persisted, so undo the filesystem half too.
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					_ = rollbackAll(txns)
-					undoInstall()
-					fmt.Printf("    ✗ saving manifest: %s\n", err)
-					failed++
-					continue
+					return err
 				}
+				// Install roots are independent: keep whatever linked successfully.
+				_ = commitAll(txns)
+				root.warnf("    ✗ %s\n", err)
+				failed++
+			} else {
 				if err := commitAll(txns); err != nil {
-					fmt.Printf("    ✗ commit failed: %s\n", err)
+					root.warnf("    ✗ commit failed: %s\n", err)
 					failed++
 				} else {
-					fmt.Printf("    ✓ %s\n", name)
+					root.infof("    ✓ %s\n", e.res.Name)
 					syncedCount++
 				}
 			}
 		}
-
-		// --- Remote resources ---
-		// Group by (repo, ref) so each repo is cloned at most once.
-		type repoKey struct{ repo, ref string }
-		groups := make(map[repoKey][]entry)
-		var order []repoKey
-		for _, e := range remoteAll {
-			k := repoKey{e.res.Repo, e.res.Ref}
-			if _, seen := groups[k]; !seen {
-				order = append(order, k)
+		// Discovery of resources that appeared since `sage add` is a
+		// full-sync concern: a selective sync must visit exactly the
+		// selected set, so it never adopts unselected siblings here.
+		if !selector.empty() {
+			continue
+		}
+		// Re-scan for resources that were added since the last `sage add`.
+		// Only do this when we have "container" entries (path != "."),
+		// meaning the whole directory was originally registered.
+		hasContainer := false
+		for _, e := range entries {
+			if e.res.Path != "." && e.res.Path != "" {
+				hasContainer = true
+				break
 			}
-			groups[k] = append(groups[k], e)
+		}
+		if !hasContainer {
+			continue
 		}
 
-		for _, k := range order {
-			entries := groups[k]
-			if len(entries) == 1 {
-				e := entries[0]
-				fmt.Printf("Syncing %s %q from %s ...\n", e.kind, e.res.Name, redactURL(e.res.Repo))
-				txns, err := syncResource(syncTargetDir, e.kind, e.res, tracker)
-				if err != nil {
-					fmt.Printf("  ✗ %s\n", redactError(err))
-					failed++
-				} else {
-					if err := commitAll(txns); err != nil {
-						fmt.Printf("  ✗ commit failed: %s\n", err)
-						failed++
-					} else {
-						fmt.Printf("  ✓ %s\n", e.res.Name)
-						syncedCount++
-					}
-				}
-				continue
-			}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		kinds, err := detectKinds(resolvedDir)
+		if err != nil {
+			root.warnf("  ✗ re-scan failed: %s\n", err)
+			failed++
+			continue
+		}
 
-			fmt.Printf("Cloning %s (for %d resources) ...\n", redactURL(k.repo), len(entries))
-			clone := cloneRepo
-			if testSyncClone != nil {
-				clone = testSyncClone
-			}
-			tmpDir, err := clone(k.repo, k.ref)
-			if err != nil {
-				fmt.Printf("  ✗ clone failed: %s\n", redactError(err))
-				failed += len(entries)
-				continue
-			}
+		// Build the set of paths already tracked for this source.
+		tracked := make(map[string]bool)
+		for _, e := range entries {
+			tracked[e.res.Path] = true
+		}
 
-			for _, e := range entries {
-				fmt.Printf("  Syncing %s %q ...\n", e.kind, e.res.Name)
-				txns, err := syncResourceFromDir(syncTargetDir, e.kind, tmpDir, e.res, tracker)
-				if err != nil {
-					fmt.Printf("    ✗ %s\n", redactError(err))
-					failed++
-				} else {
-					if err := commitAll(txns); err != nil {
-						fmt.Printf("    ✗ commit failed: %s\n", err)
-						failed++
-					} else {
-						fmt.Printf("    ✓ %s\n", e.res.Name)
-						syncedCount++
-					}
+		type newItem struct {
+			kind ResourceKind
+			path string
+		}
+		var newItems []newItem
+		for _, k := range allResourceKinds {
+			for _, p := range kinds[k] {
+				if !tracked[p] {
+					newItems = append(newItems, newItem{k, p})
 				}
 			}
-			os.RemoveAll(tmpDir)
 		}
 
-		if len(cfg.ActiveProfiles) > 0 {
-			if _, err := reconcileGlobalActiveProfiles(agentsDir, cfg, false); err != nil {
-				fmt.Printf("✗ reconciling active profiles: %s\n", err)
-				failed++
+		var newBatch []batchItem
+		portableDir := portableLocalPath(localDir)
+		for _, it := range newItems {
+			name := kindResourceName(it.kind, it.path, resolvedDir)
+			if _, err := validateResourceName(name); err != nil {
+				root.warnf("  warning: skipping unportable %s directory %q: %v\n", it.kind, name, err)
+				continue
 			}
+			r := Resource{Name: name, LocalPath: portableDir, Path: it.path}
+			newBatch = append(newBatch, batchItem{Kind: it.kind, Resource: r})
 		}
 
-		if err := mirrorExistingSkills(agentsDir); err != nil {
-			fmt.Printf("✗ mirroring existing skills to Gemini: %s\n", err)
+		// Reject colliding entries up front (both sides of a within-batch
+		// collision) while still syncing the source's unrelated new resources.
+		accepted, rejectedErrs := partitionBatch(cfg, newBatch)
+		for _, rerr := range rejectedErrs {
+			root.warnf("  ✗ %s\n", rerr)
 			failed++
 		}
-
-		if isGlobalAgentsDir(agentsDir) {
-			if err := syncHostHarnesses(agentsDir, cmd.OutOrStdout()); err != nil {
-				fmt.Printf("✗ syncing host harnesses: %s\n", err)
-				failed++
+		var batchTxns []installTxn
+		var batchUndos []func()
+		var batchSucceeded int
+		rollbackBatch := func() {
+			_ = rollbackAll(batchTxns)
+			for i := len(batchUndos) - 1; i >= 0; i-- {
+				batchUndos[i]()
 			}
 		}
-
-		if failed > 0 {
-			return fmt.Errorf("%d resource(s) failed to sync", failed)
+		for _, b := range accepted {
+			if err := ctx.Err(); err != nil {
+				rollbackBatch()
+				return err
+			}
+			r := b.Resource
+			name := r.Name
+			previous, hadPrevious := findConfigResource(cfg, b.Kind, name)
+			if err := cfg.addResourceValidated(b.Kind, r); err != nil {
+				root.warnf("  ✗ %s\n", err)
+				failed++
+				continue
+			}
+			// undoInstall restores the config half of the transaction.
+			undoInstall := func() {
+				if hadPrevious {
+					_ = cfg.addResourceValidated(b.Kind, previous)
+					return
+				}
+				_, _ = cfg.RemoveResource(b.Kind, name)
+			}
+			root.infof("  New %s %q found, linking ...\n", b.Kind, name)
+			txns, err := syncLocalResourceContext(ctx, syncTargetDir, b.Kind, r, root.stderr(), tracker)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					_ = rollbackAll(txns)
+					undoInstall()
+					rollbackBatch()
+					return err
+				}
+				root.warnf("    ✗ %s\n", err)
+				failed++
+				if len(txns) == 0 {
+					// Nothing installed on any root; do not persist an entry.
+					undoInstall()
+					continue
+				}
+				// Install roots are independent: keep whatever installed and
+				// record it, so a partial install is tracked, not orphaned.
+				batchTxns = append(batchTxns, txns...)
+				batchUndos = append(batchUndos, undoInstall)
+				continue
+			}
+			batchTxns = append(batchTxns, txns...)
+			batchUndos = append(batchUndos, undoInstall)
+			batchSucceeded++
+			root.infof("    ✓ %s\n", name)
 		}
-		if selector.empty() {
-			touchLastSync(agentsDir, cfg)
+		if len(batchTxns) > 0 {
+			if err := ctx.Err(); err != nil {
+				rollbackBatch()
+				return err
+			}
+			if err := cfg.Save(root.agentsDir); err != nil {
+				rollbackBatch()
+				root.warnf("    ✗ saving manifest: %s\n", err)
+				failed += max(1, batchSucceeded)
+			} else if err := commitAll(batchTxns); err != nil {
+				root.warnf("    ✗ commit failed: %s\n", err)
+				failed++
+			} else {
+				syncedCount += batchSucceeded
+			}
 		}
-		printSyncDone(syncedCount)
-		return nil
-	},
-}
+	}
 
-func init() {
-	syncCmd.Flags().BoolVar(&syncPreview, "preview", false, "report drift without changing anything (read-only; exit 1 on drift)")
-	syncCmd.Flags().BoolVar(&syncPreviewJSON, "json", false, "output preview report as JSON (requires --preview)")
-	rootCmd.AddCommand(syncCmd)
+	// --- Remote resources ---
+	// Group by (repo, ref) so each repo is cloned at most once.
+	type repoKey struct{ repo, ref string }
+	groups := make(map[repoKey][]entry)
+	var order []repoKey
+	for _, e := range remoteAll {
+		k := repoKey{e.res.Repo, e.res.Ref}
+		if _, seen := groups[k]; !seen {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], e)
+	}
+
+	for _, k := range order {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries := groups[k]
+		if len(entries) == 1 {
+			e := entries[0]
+			root.infof("Syncing %s %q from %s ...\n", e.kind, e.res.Name, redactURL(e.res.Repo))
+			txns, err := syncResourceContext(ctx, syncTargetDir, e.kind, e.res, root.stderr(), tracker)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					_ = rollbackAll(txns)
+					return err
+				}
+				root.warnf("  ✗ %s\n", redactError(err))
+				failed++
+			} else {
+				if err := commitAll(txns); err != nil {
+					root.warnf("  ✗ commit failed: %s\n", err)
+					failed++
+				} else {
+					root.infof("  ✓ %s\n", e.res.Name)
+					syncedCount++
+				}
+			}
+			continue
+		}
+
+		root.infof("Cloning %s (for %d resources) ...\n", redactURL(k.repo), len(entries))
+		cloneFn := func(repo, ref string) (string, error) {
+			if testSyncClone != nil {
+				return testSyncClone(repo, ref)
+			}
+			return cloneRepoContext(ctx, repo, ref)
+		}
+		tmpDir, err := cloneFn(k.repo, k.ref)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			root.warnf("  ✗ clone failed: %s\n", redactError(err))
+			failed += len(entries)
+			continue
+		}
+
+		if err := func() error {
+			defer func() { _ = os.RemoveAll(tmpDir) }()
+			for _, e := range entries {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				root.infof("  Syncing %s %q ...\n", e.kind, e.res.Name)
+				txns, err := syncResourceFromDirContext(ctx, syncTargetDir, e.kind, tmpDir, e.res, root.stderr(), tracker)
+				if err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						_ = rollbackAll(txns)
+						return err
+					}
+					root.warnf("    ✗ %s\n", redactError(err))
+					failed++
+				} else {
+					if err := commitAll(txns); err != nil {
+						root.warnf("    ✗ commit failed: %s\n", err)
+						failed++
+					} else {
+						root.infof("    ✓ %s\n", e.res.Name)
+						syncedCount++
+					}
+				}
+			}
+			return nil
+		}(); err != nil {
+			return err
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if len(cfg.ActiveProfiles) > 0 {
+		if _, err := reconcileGlobalActiveProfiles(root.agentsDir, cfg, false); err != nil {
+			root.warnf("✗ reconciling active profiles: %s\n", err)
+			failed++
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := mirrorExistingSkillsContext(ctx, root.agentsDir, root.stderr()); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		root.warnf("✗ mirroring existing skills to Gemini: %s\n", err)
+		failed++
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if isGlobalAgentsDir(root.agentsDir) {
+		root.verbosef("syncing host harnesses for %s\n", root.agentsDir)
+		if err := syncHostHarnessesContext(ctx, root.agentsDir, root.stderr()); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			root.warnf("✗ syncing host harnesses: %s\n", err)
+			failed++
+		}
+	}
+
+	if failed > 0 {
+		return fmt.Errorf("%d resource(s) failed to sync", failed)
+	}
+	if selector.empty() {
+		touchLastSyncTo(root.agentsDir, cfg, root.stderr())
+	}
+	printSyncDone(root, syncedCount)
+	return nil
 }

@@ -68,8 +68,8 @@ func TestShellRoundTrip(t *testing.T) {
 }
 
 func TestImportPreviewDoesNotMutate(t *testing.T) {
-	agentsDir := setupTestAgentsDir(t)
-	cfg, err := LoadConfig(agentsDir)
+	dir := setupTestAgentsDir(t)
+	cfg, err := LoadConfig(dir)
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
@@ -81,36 +81,30 @@ func TestImportPreviewDoesNotMutate(t *testing.T) {
 	})
 	repoURL := previewFileURL(t, repoDir)
 	data := []byte("sage add " + repoURL + "\n")
+	sources, _ := parseImportSources(data)
 
-	prevPreview, prevJSON := importPreview, importPreviewJSON
-	importPreview = true
-	importPreviewJSON = false
-	t.Cleanup(func() { importPreview, importPreviewJSON = prevPreview, prevJSON })
-
-	_ = captureStdout(t, func() {
-		sources, _ := parseImportSources(data)
-		_ = runImportPreview(sources)
-	})
-
-	agentsDir2, _ := LoadConfig(agentsDir)
-	if len(agentsDir2.Skills) != len(before) {
-		t.Fatalf("preview mutated manifest: got %d skills, want %d", len(agentsDir2.Skills), len(before))
+	var out bytes.Buffer
+	root := &rootOptions{agentsDir: dir, out: &out, err: &bytes.Buffer{}}
+	if err := runImportPreview(t.Context(), root, sources, false); err != nil {
+		t.Fatalf("runImportPreview: %v", err)
 	}
-	assertDirEmpty(t, agentsDir)
+
+	cfgAfter, _ := LoadConfig(dir)
+	if len(cfgAfter.Skills) != len(before) {
+		t.Fatalf("preview mutated manifest: got %d skills, want %d", len(cfgAfter.Skills), len(before))
+	}
+	assertDirEmpty(t, dir)
 }
 
 func TestImportPreviewJSONRequiresPreview(t *testing.T) {
 	setupTestAgentsDir(t)
-	importPreview = false
-	importPreviewJSON = true
-	t.Cleanup(func() { importPreviewJSON = false })
-	if err := importCmd.RunE(importCmd, nil); err == nil || !strings.Contains(err.Error(), "--json requires --preview") {
+	if _, _, err := runCLI(t, "import", "--json"); err == nil || !strings.Contains(err.Error(), "--json requires --preview") {
 		t.Fatalf("expected --json requires --preview, got: %v", err)
 	}
 }
 
 func TestImportPreviewJSONShape(t *testing.T) {
-	agentsDir := setupTestAgentsDir(t)
+	dir := setupTestAgentsDir(t)
 
 	repoDir := t.TempDir()
 	initPreviewRepo(t, repoDir, map[string]string{
@@ -120,20 +114,17 @@ func TestImportPreviewJSONShape(t *testing.T) {
 	data := []byte("sage add " + repoURL + "\n")
 	sources, _ := parseImportSources(data)
 
-	prevPreview, prevJSON := importPreview, importPreviewJSON
-	importPreview = true
-	importPreviewJSON = true
-	t.Cleanup(func() { importPreview, importPreviewJSON = prevPreview, prevJSON })
-
-	out := captureStdout(t, func() {
-		_ = runImportPreviewJSON(sources)
-	})
+	var out bytes.Buffer
+	root := &rootOptions{agentsDir: dir, out: &out, err: &bytes.Buffer{}}
+	if err := runImportPreview(t.Context(), root, sources, true); err != nil {
+		t.Fatalf("runImportPreview JSON: %v", err)
+	}
 	var doc struct {
 		Entries []importPreviewEntry `json:"entries"`
 		Count   int                  `json:"count"`
 	}
-	if err := json.Unmarshal([]byte(out), &doc); err != nil {
-		t.Fatalf("unmarshal: %v\noutput: %s", err, out)
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("unmarshal: %v\noutput: %s", err, out.String())
 	}
 	if doc.Count != 1 {
 		t.Errorf("count = %d, want 1", doc.Count)
@@ -144,7 +135,6 @@ func TestImportPreviewJSONShape(t *testing.T) {
 	if doc.Entries[0].Status != "would_install" {
 		t.Errorf("status = %q, want would_install", doc.Entries[0].Status)
 	}
-	_ = agentsDir
 }
 
 func TestImportEmptyInputReturnsEmpty(t *testing.T) {
@@ -158,22 +148,19 @@ func TestImportEmptyInputReturnsEmpty(t *testing.T) {
 }
 
 func TestImportLocalSkippedInPreviewJSON(t *testing.T) {
-	setupTestAgentsDir(t)
+	dir := setupTestAgentsDir(t)
 	sources := []string{"/tmp/local-dir"}
 
-	prevPreview, prevJSON := importPreview, importPreviewJSON
-	importPreview = true
-	importPreviewJSON = true
-	t.Cleanup(func() { importPreview, importPreviewJSON = prevPreview, prevJSON })
-
-	out := captureStdout(t, func() {
-		_ = runImportPreviewJSON(sources)
-	})
+	var out bytes.Buffer
+	root := &rootOptions{agentsDir: dir, out: &out, err: &bytes.Buffer{}}
+	if err := runImportPreview(t.Context(), root, sources, true); err != nil {
+		t.Fatalf("runImportPreview JSON: %v", err)
+	}
 	var doc struct {
 		Entries []importPreviewEntry `json:"entries"`
 		Count   int                  `json:"count"`
 	}
-	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	if len(doc.Entries) != 1 || doc.Entries[0].Status != "skipped_local" {
@@ -182,7 +169,7 @@ func TestImportLocalSkippedInPreviewJSON(t *testing.T) {
 }
 
 func TestImportIntegration_RoundTrip(t *testing.T) {
-	agentsDir := setupTestAgentsDir(t)
+	dir := setupTestAgentsDir(t)
 
 	repoDir := t.TempDir()
 	initPreviewRepo(t, repoDir, map[string]string{
@@ -191,13 +178,11 @@ func TestImportIntegration_RoundTrip(t *testing.T) {
 	})
 	repoURL := previewFileURL(t, repoDir)
 
-	var addErr error
-	_ = captureStdout(t, func() { addErr = addCmd.RunE(addCmd, []string{repoURL}) })
-	if addErr != nil {
-		t.Fatalf("add: %v", addErr)
+	if _, _, err := runCLI(t, "add", repoURL); err != nil {
+		t.Fatalf("add: %v", err)
 	}
 
-	cfg, _ := LoadConfig(agentsDir)
+	cfg, _ := LoadConfig(dir)
 	lines := buildExportLines(cfg)
 	if len(lines) != 2 {
 		t.Fatalf("export lines = %v, want 2", lines)
@@ -227,14 +212,10 @@ func TestImportIntegration_RoundTrip(t *testing.T) {
 	if len(sources2) != 2 {
 		t.Fatalf("JSON sources = %v, want 2", sources2)
 	}
-	_ = bytes.NewBufferString("")
 }
 
 func TestImportUsesTempDir(t *testing.T) {
 	dir := t.TempDir()
-	prevAgentsDir := agentsDir
-	agentsDir = dir
-	t.Cleanup(func() { agentsDir = prevAgentsDir })
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
 	}

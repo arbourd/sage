@@ -5,15 +5,38 @@ import (
 	"strings"
 )
 
-// colorEnabled reports whether ANSI color should be emitted. It respects the
-// NO_COLOR standard (https://no-color.org) and TERM=dumb, and allows an
-// explicit SAGE_COLOR override for scripting. No TTY probe is made so output
-// stays deterministic inside tests and pipes unless suppressed.
-func colorEnabled() bool {
-	if noColor {
+// stdoutIsTTY reports whether os.Stdout is an interactive terminal. Overridden
+// in tests to verify both TTY and piped behavior deterministically.
+var stdoutIsTTY = func() bool {
+	return fileIsTTY(os.Stdout)
+}
+
+// stderrIsTTY reports whether os.Stderr is an interactive terminal. Overridden
+// in tests to verify per-stream TTY detection deterministically.
+var stderrIsTTY = func() bool {
+	return fileIsTTY(os.Stderr)
+}
+
+func fileIsTTY(f *os.File) bool {
+	if f == nil {
 		return false
 	}
-	if _, ok := os.LookupEnv("NO_COLOR"); ok {
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+// colorEnabledFor reports whether ANSI color should be emitted on a stream. It
+// respects --no-color, NO_COLOR (https://no-color.org), TERM=dumb, explicit
+// SAGE_COLOR overrides ("always"/"never"), and the stream's TTY check so piped
+// output stays free of ANSI escape sequences by default.
+func colorEnabledFor(noColorFlag bool, isTTY func() bool) bool {
+	if noColorFlag {
+		return false
+	}
+	if val, ok := os.LookupEnv("NO_COLOR"); ok && val != "" {
 		return false
 	}
 	if strings.EqualFold(os.Getenv("TERM"), "dumb") {
@@ -25,7 +48,10 @@ func colorEnabled() bool {
 	case "always", "on", "true", "1":
 		return true
 	default:
-		return true
+		if isTTY == nil {
+			return false
+		}
+		return isTTY()
 	}
 }
 
@@ -38,16 +64,16 @@ const (
 	ansiDim    = "\x1b[2m"
 )
 
-func colorize(s, code string) string {
-	if !colorEnabled() {
+func colorizeFor(s, code string, enabled bool) string {
+	if !enabled {
 		return s
 	}
 	return code + s + ansiReset
 }
 
-// colorStatus returns the status word colorized for drift output.
-func colorStatus(st syncPlanStatus) string {
-	if !colorEnabled() {
+// colorStatusFor returns the status word colorized for drift output.
+func colorStatusFor(st syncPlanStatus, enabled bool) string {
+	if !enabled {
 		return string(st)
 	}
 	switch st {
@@ -66,10 +92,10 @@ func colorStatus(st syncPlanStatus) string {
 	}
 }
 
-func colorCheck() string {
-	return colorize("✓", ansiGreen)
+func colorCheckFor(enabled bool) string {
+	return colorizeFor("✓", ansiGreen, enabled)
 }
 
-func colorCross() string {
-	return colorize("✗", ansiRed)
+func colorCrossFor(enabled bool) string {
+	return colorizeFor("✗", ansiRed, enabled)
 }

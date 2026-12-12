@@ -8,13 +8,6 @@ import (
 	"testing"
 )
 
-func withRemoveFlags(t *testing.T, preview, asJSON bool) {
-	t.Helper()
-	oldPreview, oldJSON := removePreview, removePreviewJSON
-	removePreview, removePreviewJSON = preview, asJSON
-	t.Cleanup(func() { removePreview, removePreviewJSON = oldPreview, oldJSON })
-}
-
 func seedLocalSkillForRemove(t *testing.T, dir string) string {
 	t.Helper()
 	srcDir := filepath.Join(t.TempDir(), "src")
@@ -48,10 +41,6 @@ func seedLocalSkillForRemove(t *testing.T, dir string) string {
 
 func TestRemovePreviewDoesNotMutate(t *testing.T) {
 	dir := t.TempDir()
-	agentsDirBak := agentsDir
-	agentsDir = dir
-	t.Cleanup(func() { agentsDir = agentsDirBak })
-
 	seedLocalSkillForRemove(t, dir)
 
 	beforeCFG, _ := LoadConfig(dir)
@@ -61,12 +50,10 @@ func TestRemovePreviewDoesNotMutate(t *testing.T) {
 		t.Fatalf("pre-preview dest missing: %v", err)
 	}
 
-	withRemoveFlags(t, true, false)
-	out := captureStdout(t, func() {
-		if err := skillsRemoveCmd.RunE(skillsRemoveCmd, []string{"my-skill"}); err != nil {
-			t.Fatalf("remove --preview: %v", err)
-		}
-	})
+	out, _, err := runCLI(t, "--agents-dir", dir, "skills", "remove", "my-skill", "--preview")
+	if err != nil {
+		t.Fatalf("remove --preview: %v", err)
+	}
 	if !strings.Contains(out, "Preview only") {
 		t.Errorf("preview output missing trailer, got %q", out)
 	}
@@ -89,20 +76,14 @@ func TestRemovePreviewDoesNotMutate(t *testing.T) {
 
 func TestRemovePreviewJSONDoesNotMutate(t *testing.T) {
 	dir := t.TempDir()
-	agentsDirBak := agentsDir
-	agentsDir = dir
-	t.Cleanup(func() { agentsDir = agentsDirBak })
-
 	seedLocalSkillForRemove(t, dir)
 
 	beforeYAML, _ := os.ReadFile(filepath.Join(dir, "sage.yaml"))
 
-	withRemoveFlags(t, true, true)
-	out := captureStdout(t, func() {
-		if err := skillsRemoveCmd.RunE(skillsRemoveCmd, []string{"my-skill"}); err != nil {
-			t.Fatalf("remove --preview --json: %v", err)
-		}
-	})
+	out, _, err := runCLI(t, "--agents-dir", dir, "skills", "remove", "my-skill", "--preview", "--json")
+	if err != nil {
+		t.Fatalf("remove --preview --json: %v", err)
+	}
 	var doc removePlanOutput
 	if err := json.Unmarshal([]byte(out), &doc); err != nil {
 		t.Fatalf("invalid JSON: %v\n%s", err, out)
@@ -124,63 +105,59 @@ func TestRemovePreviewJSONDoesNotMutate(t *testing.T) {
 }
 
 func TestRemovePreviewJSONRequiresPreview(t *testing.T) {
-	withRemoveFlags(t, false, true)
-	if err := skillsRemoveCmd.RunE(skillsRemoveCmd, []string{"my-skill"}); err == nil || !strings.Contains(err.Error(), "--json requires --preview") {
+	dir := t.TempDir()
+	_, _, err := runCLI(t, "--agents-dir", dir, "skills", "remove", "my-skill", "--json")
+	if err == nil || !strings.Contains(err.Error(), "--json requires --preview") {
 		t.Fatalf("want --json requires --preview, got %v", err)
 	}
 }
 
 func TestRemoveNonexistentReturnsError(t *testing.T) {
 	dir := t.TempDir()
-	agentsDirBak := agentsDir
-	agentsDir = dir
-	t.Cleanup(func() { agentsDir = agentsDirBak })
-
-	withRemoveFlags(t, true, false)
-	if err := skillsRemoveCmd.RunE(skillsRemoveCmd, []string{"nope"}); err == nil || !strings.Contains(err.Error(), "not found in manifest") {
+	_, _, err := runCLI(t, "--agents-dir", dir, "skills", "remove", "nope", "--preview")
+	if err == nil || !strings.Contains(err.Error(), "not found in manifest") {
 		t.Fatalf("want not found, got %v", err)
 	}
 }
 
 func TestRemoveReceiptIncludesUndo(t *testing.T) {
 	dir := t.TempDir()
-	agentsDirBak := agentsDir
-	agentsDir = dir
-	t.Cleanup(func() { agentsDir = agentsDirBak })
-
 	seedLocalSkillForRemove(t, dir)
 
-	withRemoveFlags(t, false, false)
-	out := captureStdout(t, func() {
-		if err := skillsRemoveCmd.RunE(skillsRemoveCmd, []string{"my-skill"}); err != nil {
-			t.Fatalf("remove: %v", err)
-		}
-	})
-	if !strings.Contains(out, "Removed") {
-		t.Errorf("missing Removed line, got %q", out)
+	stdout, stderr, err := runCLI(t, "--agents-dir", dir, "skills", "remove", "my-skill")
+	if err != nil {
+		t.Fatalf("remove: %v", err)
 	}
-	if !strings.Contains(out, "Undo:") {
-		t.Errorf("missing Undo hint, got %q", out)
+	if stdout != "" {
+		t.Errorf("expected empty stdout on live remove, got %q", stdout)
+	}
+	if !strings.Contains(stderr, "Removed") {
+		t.Errorf("missing Removed line on stderr, got %q", stderr)
+	}
+	if !strings.Contains(stderr, "Undo:") {
+		t.Errorf("missing Undo hint on stderr, got %q", stderr)
 	}
 }
 
 func TestRemovePreviewRegistered(t *testing.T) {
-	if skillsRemoveCmd.Flags().Lookup("preview") == nil {
-		t.Fatal("skills remove does not register --preview")
-	}
-	if skillsRemoveCmd.Flags().Lookup("json") == nil {
-		t.Fatal("skills remove does not register --json")
-	}
-	if agentsRemoveCmd.Flags().Lookup("preview") == nil {
-		t.Fatal("agents remove does not register --preview")
-	}
-	if tasksRemoveCmd.Flags().Lookup("preview") == nil {
-		t.Fatal("tasks remove does not register --preview")
-	}
-	if memoriesRemoveCmd.Flags().Lookup("preview") == nil {
-		t.Fatal("memories remove does not register --preview")
-	}
-	if skillsRemoveCmd.Flags().Lookup("dry-run") != nil {
-		t.Fatal("must not expose --dry-run; the only preview spelling is --preview")
+	root := NewRootCmd()
+	for _, group := range []string{"skills", "agents", "tasks", "memories"} {
+		cmd, _, err := root.Find([]string{group, "remove"})
+		if err != nil || cmd == nil {
+			t.Fatalf("find %s remove: %v", group, err)
+		}
+		f := cmd.Flags().Lookup("preview")
+		if f == nil {
+			t.Fatalf("%s remove does not register --preview", group)
+		}
+		if f.Shorthand != "n" {
+			t.Errorf("%s remove --preview shorthand = %q, want %q", group, f.Shorthand, "n")
+		}
+		if cmd.Flags().Lookup("json") == nil {
+			t.Fatalf("%s remove does not register --json", group)
+		}
+		if cmd.Flags().Lookup("dry-run") != nil {
+			t.Fatalf("%s remove must not expose --dry-run", group)
+		}
 	}
 }

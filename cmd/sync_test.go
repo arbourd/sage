@@ -8,25 +8,17 @@ import (
 )
 
 func TestSyncMirrorsExistingAgentsSkillsToGemini(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	previousAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = previousAgentsDir })
+	dir := setupTestAgentsDir(t)
+	home := filepath.Dir(dir)
 
 	source := t.TempDir()
 	mkFile(t, source, "tracked/SKILL.md", "---\nname: tracked\n---\ntracked skill")
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
+	if err := (&Config{Skills: []Resource{{Name: "tracked", LocalPath: source, Path: "tracked"}}}).Save(dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&Config{Skills: []Resource{{Name: "tracked", LocalPath: source, Path: "tracked"}}}).Save(agentsDir); err != nil {
-		t.Fatal(err)
-	}
-	mkFile(t, agentsDir, "skills/legacy/SKILL.md", "legacy skill")
+	mkFile(t, dir, "skills/legacy/SKILL.md", "legacy skill")
 
-	if err := syncCmd.RunE(syncCmd, nil); err != nil {
+	if _, _, err := runCLI(t, "sync"); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 
@@ -41,23 +33,15 @@ func TestSyncMirrorsExistingAgentsSkillsToGemini(t *testing.T) {
 }
 
 func TestSyncMirrorFailsOnAncestorSymlink(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	previousAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = previousAgentsDir })
+	dir := setupTestAgentsDir(t)
+	home := filepath.Dir(dir)
 
 	source := t.TempDir()
 	mkFile(t, source, "tracked/SKILL.md", "---\nname: tracked\n---\ntracked skill")
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
+	if err := (&Config{Skills: []Resource{{Name: "tracked", LocalPath: source, Path: "tracked"}}}).Save(dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&Config{Skills: []Resource{{Name: "tracked", LocalPath: source, Path: "tracked"}}}).Save(agentsDir); err != nil {
-		t.Fatal(err)
-	}
-	mkFile(t, agentsDir, "skills/legacy/SKILL.md", "legacy skill")
+	mkFile(t, dir, "skills/legacy/SKILL.md", "legacy skill")
 
 	// Create .gemini with a symlinked skills directory pointing outside
 	outside := t.TempDir()
@@ -69,13 +53,13 @@ func TestSyncMirrorFailsOnAncestorSymlink(t *testing.T) {
 		t.Skipf("symlinks not supported: %v", err)
 	}
 
-	if err := mirrorExistingSkills(agentsDir); err == nil {
+	if err := mirrorExistingSkills(dir); err == nil {
 		t.Fatal("expected mirrorExistingSkills to fail on symlink ancestor, got nil")
 	}
 
-	err := syncCmd.RunE(syncCmd, nil)
+	_, _, err := runCLI(t, "sync")
 	if err == nil {
-		t.Fatal("expected syncCmd to fail when destination has symlinked ancestor, got nil")
+		t.Fatal("expected sync to fail when destination has symlinked ancestor, got nil")
 	}
 	if !strings.Contains(err.Error(), "failed to sync") {
 		t.Errorf("expected 'failed to sync' error, got: %v", err)
@@ -83,27 +67,19 @@ func TestSyncMirrorFailsOnAncestorSymlink(t *testing.T) {
 }
 
 func TestSyncSkipsUnportableSkillWithWarningAndMirrorsValidSkills(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	previousAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = previousAgentsDir })
+	dir := setupTestAgentsDir(t)
+	home := filepath.Dir(dir)
 
 	source := t.TempDir()
 	mkFile(t, source, "tracked/SKILL.md", "---\nname: tracked\n---\ntracked skill")
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := (&Config{Skills: []Resource{{Name: "tracked", LocalPath: source, Path: "tracked"}}}).Save(agentsDir); err != nil {
+	if err := (&Config{Skills: []Resource{{Name: "tracked", LocalPath: source, Path: "tracked"}}}).Save(dir); err != nil {
 		t.Fatal(err)
 	}
 	// Legitimate legacy valid skill directory
-	mkFile(t, agentsDir, "skills/legacy-valid/SKILL.md", "valid legacy skill")
+	mkFile(t, dir, "skills/legacy-valid/SKILL.md", "valid legacy skill")
 	// Unportable legacy directory (leading space) that predates name validation
-	mkFile(t, agentsDir, "skills/ legacy/SKILL.md", "legacy with leading space")
-	if err := syncCmd.RunE(syncCmd, nil); err != nil {
+	mkFile(t, dir, "skills/ legacy/SKILL.md", "legacy with leading space")
+	if _, _, err := runCLI(t, "sync"); err != nil {
 		t.Fatalf("sync failed due to unportable legacy skill: %v", err)
 	}
 
@@ -125,20 +101,11 @@ func TestSyncSkipsUnportableSkillWithWarningAndMirrorsValidSkills(t *testing.T) 
 }
 
 func TestSyncSkipsUnportableLocalSourceWithWarning(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	previousAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = previousAgentsDir })
+	dir := setupTestAgentsDir(t)
 
 	source := t.TempDir()
 	mkFile(t, source, "tracked/SKILL.md", "---\nname: tracked\n---\ntracked skill")
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := (&Config{Skills: []Resource{{Name: "tracked", LocalPath: source, Path: "tracked"}}}).Save(agentsDir); err != nil {
+	if err := (&Config{Skills: []Resource{{Name: "tracked", LocalPath: source, Path: "tracked"}}}).Save(dir); err != nil {
 		t.Fatal(err)
 	}
 
@@ -147,24 +114,24 @@ func TestSyncSkipsUnportableLocalSourceWithWarning(t *testing.T) {
 	// Unportable directory in the local source directory (leading space)
 	mkFile(t, source, " legacy/SKILL.md", "---\nname: legacy\n---\nunportable local skill")
 
-	if err := syncCmd.RunE(syncCmd, nil); err != nil {
+	if _, _, err := runCLI(t, "sync"); err != nil {
 		t.Fatalf("sync failed due to unportable local skill: %v", err)
 	}
 
 	// The valid new skill must be linked
-	newValidLink := filepath.Join(agentsDir, "skills", "new-valid")
+	newValidLink := filepath.Join(dir, "skills", "new-valid")
 	if _, err := os.Stat(newValidLink); err != nil {
 		t.Errorf("expected new-valid to be linked at %s: %v", newValidLink, err)
 	}
 
 	// The unportable skill must not be linked
-	unportableLink := filepath.Join(agentsDir, "skills", " legacy")
+	unportableLink := filepath.Join(dir, "skills", " legacy")
 	if _, err := os.Stat(unportableLink); !os.IsNotExist(err) {
 		t.Errorf("expected unportable skill to not be linked at %s", unportableLink)
 	}
 
 	// The manifest must have recorded new-valid, but not " legacy"
-	cfg, err := LoadConfig(agentsDir)
+	cfg, err := LoadConfig(dir)
 	if err != nil {
 		t.Fatalf("loading config: %v", err)
 	}
@@ -187,31 +154,23 @@ func TestSyncSkipsUnportableLocalSourceWithWarning(t *testing.T) {
 // successfully, the successful install is kept, finalized, and recorded in the
 // manifest rather than being rolled back or orphaned.
 func TestSyncLocalRescanKeepsAndTracksPartialInstall(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	previousAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = previousAgentsDir })
+	dir := setupTestAgentsDir(t)
+	home := filepath.Dir(dir)
 
 	source := t.TempDir()
 	mkFile(t, source, "tracked/SKILL.md", "---\nname: tracked\n---\ntracked skill")
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := (&Config{Skills: []Resource{{Name: "tracked", LocalPath: source, Path: "tracked"}}}).Save(agentsDir); err != nil {
+	if err := (&Config{Skills: []Resource{{Name: "tracked", LocalPath: source, Path: "tracked"}}}).Save(dir); err != nil {
 		t.Fatal(err)
 	}
 
 	// The first install root (~/.agents) is occupied by a real directory, so the
 	// mirror root (~/.gemini) still installs.
 	mkFile(t, source, "partial/SKILL.md", "---\nname: partial\n---\npartial skill")
-	if err := os.MkdirAll(filepath.Join(agentsDir, "skills", "partial"), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "skills", "partial"), 0755); err != nil {
 		t.Fatal(err)
 	}
 
-	_ = syncCmd.RunE(syncCmd, nil)
+	_, _, _ = runCLI(t, "sync")
 
 	mirror := filepath.Join(home, ".gemini", "config", "skills", "partial")
 	if _, err := os.Lstat(mirror); err != nil {
@@ -221,7 +180,7 @@ func TestSyncLocalRescanKeepsAndTracksPartialInstall(t *testing.T) {
 		t.Fatalf("mirror backup left behind after commit (err=%v)", err)
 	}
 
-	cfg, err := LoadConfig(agentsDir)
+	cfg, err := LoadConfig(dir)
 	if err != nil {
 		t.Fatalf("loading config: %v", err)
 	}

@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to `sage` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and `sage` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Security hardening across host harness mirroring, profile resolution, and local `--path` handling:
+  - Full symlink-chain containment checks (`readContainedFile`) on harness config, rule, command, and MCP reads.
+  - Strict filename validation before deleting stale files recorded in `.sage-commands.json` and `.sage-rules.json`.
+  - Path containment checks on `ProfileSpec.DetectFiles`, `ProfileSpec.DetectGrep`, `ProfileSpec.Agents`, and `sage add --path`.
+  - Consistent credential redaction across `sage list --json`, `sage show`, `sage export`, `sage add --preview --json`, `sage <kind> remove`, and shell completions.
+  - Mode `0600` on newly written secret-bearing harness configs (`models.yml`, `mcp.json`, `mcp_config.json`) and stripping of group/world write bits (`&^ 0o022`) on copied remote files.
+  - Native Go fuzz tests (`cmd/fuzz_test.go`) covering `SKILL.md` frontmatter, `sage.yaml`, scoped rules, URL/redaction parsing, and bootstrap import parsing.
+  - Comprehensive Threat Model section in `SECURITY.md`.
+- Configurable environment variables replacing personal defaults: `SAGE_CODE_ROOTS` for cross-host code roots, `SAGE_GEMINI_PLUGIN` for Gemini/Antigravity plugin target directory, and generic `${ENV_VAR}` expansion with per-YAML-path secret preservation in `omp/models.yml`.
+- 400-skill catalog benchmark suite (`cmd/bench_test.go`) and core sync test suite (`cmd/sync_core_test.go`).
+- Starter configuration and resource examples under `examples/`.
+- `golangci-lint` CI job in `.github/workflows/ci.yml`.
+- **CLI Style & Scriptability (v0.1.0 stabilization):**
+  - **Semantic exit codes (`0`–`5`, `130`, `143`):** `0` success, `1` runtime failure (plus `sage sync --preview` drift and `sage validate` failures), `2` usage/flag/argument errors (including `--json` without `--preview`, invalid names, and credentialed URLs), `3` authentication/permission errors, `4` missing resource/profile/ref/path, `5` conflict/state/manifest schema errors, `130` `SIGINT`, and `143` `SIGTERM`. Documented in `sage --help` and `README.md`.
+  - **Structured JSON errors on `stderr`:** failing invocations with `--json` emit `{"error":{"code","exit_code","message","run","retryable"}}` on `stderr` (leaving `stdout` empty for error exits; `sage sync --preview --json` drift and `sage validate --json` findings continue emitting their JSON reports on `stdout` with exit `1`).
+  - **Consistent short flags (`-n`, `-q`, `-v`):** added `-n` shorthand to `--preview` across every preview-capable command (`add`, `sync`, `import`, `<kind> add|remove`, `profile use|clear|init-hook`), and persistent `-q`/`--quiet` and `-v`/`--verbose` flags (`-v` overrides `-q`; `--version` remains unchanged).
+  - **`profiles` plural alias:** `sage profiles` now aliases `sage profile` across all subcommands.
+  - **`cmd.NewRootCmd()` factory & clean signal cancellation:** removed package-level command/flag globals and wired `SIGINT`/`SIGTERM` cancellation through `ExecuteContext`, aborting mid-sync clones and file copies cleanly with staged rollback and zero `.sage-stage`/`.sage-backup` residue.
+
+### Changed
+- **Stdout/stderr stream separation:** primary data, previews/diffs, and `--json` payloads write exclusively to `stdout`; progress updates, install/sync receipts, warnings, `SKILL.md` repair notices, live profile activation logs, onboarding/navigation hints, and errors write to `stderr`. Color auto-detection now inspects `stdout` and `stderr` TTY state independently.
+- `sage sync --preview --json` with an empty manifest now emits valid empty JSON on `stdout` instead of a plain-text status line.
+- **Performance (400-skill catalog):**
+  - Single-pass `detectKinds` walk (~5.3× faster, ~79% less memory).
+  - Indexed `O(N + M)` batch collision checks in `validateBatch` (~99× faster) and `partitionBatch` (~158× faster).
+  - Single transactional manifest write per batch in `installBatch`, `installLocalBatch`, and local rescan (~29× faster, ~98% less memory).
+  - Precomputed profile lookup sets in `sage profile use` (~1.4× faster).
+- `colorEnabled()` now auto-detects stdout TTY so piped output contains no ANSI escape sequences unless `SAGE_COLOR=always` is set.
+- `sage version --json` writes through Cobra's `cmd.OutOrStdout()`.
+- Upgraded `golang.org/x/net`, `golang.org/x/crypto`, and `golang.org/x/sys` to resolve all module-level `govulncheck` advisories.
+
+### Fixed
+- Typo in `LICENSE` MIT license header text.
+- Preserved existing tracked manifest entries when a mid-batch re-add fails during `installBatch` / `installLocalBatch`.
+- Transient read errors in `syncScopedRules`, `syncMarkdownFiles`, and `syncHostMCPConfig` now abort loudly instead of pruning previously mirrored files.
+
+## [0.1.0] - Unreleased (Pre-Release Candidate)
+
+### Added
+- Core CLI commands: `sage add`, `sage sync`, `sage list`, `sage show`, `sage validate`, `sage export`, `sage import`, `sage version`, `sage completion`, and per-kind `skills`/`agents`/`tasks`/`memories` subcommands.
+- Profile-scoped loading (`sage profile list|show|detect|use|clear|init-hook`) with two-tier `~/.agents/catalog/` storage and repository auto-detection.
+- Read-only `--preview` and `--json` support across mutating and inspection commands.
+- Multi-harness global mirroring (Claude Code, Gemini CLI / Antigravity, Codex, OMP, OpenCode).
+- Strict `sage.yaml` schema (`schema_version: 1`, `KnownFields(true)`), portable resource name validation, transactional staged updates with rollback and crash recovery, and deterministic `SKILL.md` frontmatter name repair on installed copies.
+- Cross-platform GoReleaser configuration and checksum verifier (`hack/verify-checksums`).

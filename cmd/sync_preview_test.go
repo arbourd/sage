@@ -86,7 +86,7 @@ func previewInstall(t *testing.T, agentsDir, repo, name, path string, kind Resou
 	if err != nil {
 		t.Fatalf("clone %s: %v", repo, err)
 	}
-	defer os.RemoveAll(tmp)
+	defer func() { _ = os.RemoveAll(tmp) }()
 
 	txns, err := syncResourceFromDir(agentsDir, kind, tmp, Resource{Name: name, Repo: repo, Path: path})
 	if err != nil {
@@ -271,7 +271,9 @@ func TestPrintSyncPlanShowsEveryStatusAndTrailer(t *testing.T) {
 	}
 	summary := syncPlanSummary{Changed: 1, Identical: 1, New: 1, Removed: 1, Live: 1}
 
-	out := captureStdout(t, func() { printSyncPlan(entries, summary) })
+	var buf bytes.Buffer
+	printSyncPlanTo(&buf, entries, summary, false)
+	out := buf.String()
 
 	// New grid: "● changed    skill   a  repo-a" etc. Assert per-token so
 	// spacing/alignment tweaks don't break the test.
@@ -358,18 +360,13 @@ func TestSyncPreviewExitCodes(t *testing.T) {
 
 func TestSyncPreviewEmptyManifestExitsZero(t *testing.T) {
 	dir := t.TempDir()
-	prevAgents, prevPreview := agentsDir, syncPreview
-	agentsDir = dir
-	syncPreview = true
-	t.Cleanup(func() { agentsDir = prevAgents; syncPreview = prevPreview })
 
-	out := captureStdout(t, func() {
-		if err := syncCmd.RunE(syncCmd, nil); err != nil {
-			t.Fatalf("sync --preview on an empty manifest returned an error: %v", err)
-		}
-	})
-	if !strings.Contains(out, "No resources") {
-		t.Errorf("empty-manifest output = %q, want the existing 'No resources' notice", out)
+	_, stderr, err := runCLI(t, "--agents-dir", dir, "sync", "--preview")
+	if err != nil {
+		t.Fatalf("sync --preview on an empty manifest returned an error: %v", err)
+	}
+	if !strings.Contains(stderr, "No resources") {
+		t.Errorf("empty-manifest stderr = %q, want the existing 'No resources' notice", stderr)
 	}
 }
 
@@ -437,8 +434,17 @@ func TestSyncPreviewDoesNotMutate(t *testing.T) {
 // --- flag safety ------------------------------------------------------------
 
 func TestSyncPreviewFlagRegisteredAndNoDryRun(t *testing.T) {
-	if f := syncCmd.Flags().Lookup("preview"); f == nil {
+	root := NewRootCmd()
+	syncCmd, _, err := root.Find([]string{"sync"})
+	if err != nil || syncCmd == nil || syncCmd == root {
+		t.Fatalf("find sync: %v", err)
+	}
+	f := syncCmd.Flags().Lookup("preview")
+	if f == nil {
 		t.Fatal("sync does not register --preview")
+	}
+	if f.Shorthand != "n" {
+		t.Errorf("sync --preview shorthand = %q, want %q", f.Shorthand, "n")
 	}
 	// Build the forbidden name from parts so this source file never contains
 	// the literal flag spelling, while still failing if any flag matches it.
@@ -499,8 +505,8 @@ func previewTreeHash(t *testing.T, root string) string {
 
 	h := sha256.New()
 	for _, line := range lines {
-		io.WriteString(h, line)
-		io.WriteString(h, "\n")
+		_, _ = io.WriteString(h, line)
+		_, _ = io.WriteString(h, "\n")
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -510,7 +516,7 @@ func previewHashFile(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {

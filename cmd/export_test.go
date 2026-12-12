@@ -130,27 +130,17 @@ func TestShellQuote(t *testing.T) {
 func TestExportCommand(t *testing.T) {
 	t.Run("prints header and nothing when manifest is empty", func(t *testing.T) {
 		dir := t.TempDir()
-		previous := agentsDir
-		agentsDir = dir
-		t.Cleanup(func() { agentsDir = previous })
-
-		var buf bytes.Buffer
-		exportCmd.SetOut(&buf)
-		defer exportCmd.SetOut(nil)
-		if err := exportCmd.RunE(exportCmd, nil); err != nil {
+		out, _, err := runCLI(t, "--agents-dir", dir, "export")
+		if err != nil {
 			t.Fatalf("export: %v", err)
 		}
-		if !strings.Contains(buf.String(), "nothing to export") {
-			t.Errorf("output = %q, want nothing-to-export comment", buf.String())
+		if !strings.Contains(out, "nothing to export") {
+			t.Errorf("output = %q, want nothing-to-export comment", out)
 		}
 	})
 
 	t.Run("prints sage add lines from manifest", func(t *testing.T) {
 		dir := t.TempDir()
-		previous := agentsDir
-		agentsDir = dir
-		t.Cleanup(func() { agentsDir = previous })
-
 		cfg := &Config{
 			SchemaVersion: CurrentSchemaVersion,
 			Skills: []Resource{
@@ -162,40 +152,28 @@ func TestExportCommand(t *testing.T) {
 			t.Fatalf("Save: %v", err)
 		}
 
-		var buf bytes.Buffer
-		exportCmd.SetOut(&buf)
-		defer exportCmd.SetOut(nil)
-		if err := exportCmd.RunE(exportCmd, nil); err != nil {
+		out, _, err := runCLI(t, "--agents-dir", dir, "export")
+		if err != nil {
 			t.Fatalf("export: %v", err)
 		}
-		out := buf.String()
 		if !strings.Contains(out, "sage add https://github.com/owner/repo/remote-b@v2") {
 			t.Errorf("missing remote line in %q", out)
 		}
 		if !strings.Contains(out, "sage add /tmp/case-local") {
 			t.Errorf("missing local line in %q", out)
 		}
-		// Must not read or write the live agentsDir; verify by checking a file that would
-		// exist only if something were written outside dir.
 		if _, err := filepath.Glob(filepath.Join(dir, "skills", "*")); err != nil {
 			t.Fatalf("glob: %v", err)
 		}
 	})
 
 	t.Run("uses t.TempDir isolation", func(t *testing.T) {
-		// Ensure the command never touches the real HOME.
 		dir := t.TempDir()
-		previous := agentsDir
-		agentsDir = dir
-		t.Cleanup(func() { agentsDir = previous })
-
-		var buf bytes.Buffer
-		exportCmd.SetOut(&buf)
-		defer exportCmd.SetOut(nil)
-		if err := exportCmd.RunE(exportCmd, nil); err != nil {
+		out, _, err := runCLI(t, "--agents-dir", dir, "export")
+		if err != nil {
 			t.Fatalf("export: %v", err)
 		}
-		if _, err := bytes.NewReader(buf.Bytes()).WriteTo(&bytes.Buffer{}); err != nil {
+		if _, err := bytes.NewReader([]byte(out)).WriteTo(&bytes.Buffer{}); err != nil {
 			t.Fatalf("buffer: %v", err)
 		}
 	})
@@ -204,26 +182,17 @@ func TestExportCommand(t *testing.T) {
 func TestExportJSON(t *testing.T) {
 	t.Run("empty manifest yields count 0 and empty entries", func(t *testing.T) {
 		dir := t.TempDir()
-		previous := agentsDir
-		agentsDir = dir
-		t.Cleanup(func() { agentsDir = previous })
-
-		// Save empty manifest
 		cfg := &Config{SchemaVersion: CurrentSchemaVersion}
 		if err := cfg.Save(dir); err != nil {
 			t.Fatalf("Save: %v", err)
 		}
 
-		exportJSON = true
-		t.Cleanup(func() { exportJSON = false })
-
-		// Capture stdout: printExportJSON writes to os.Stdout, so test via helper
-		entries := exportEntries(cfg)
-		if len(entries) != 0 {
-			t.Fatalf("entries = %v, want empty", entries)
+		out, _, err := runCLI(t, "--agents-dir", dir, "export", "--json")
+		if err != nil {
+			t.Fatalf("export --json: %v", err)
 		}
-		if entries == nil {
-			t.Fatalf("entries is nil, want non-nil empty slice")
+		if !strings.Contains(out, `"entries":[]`) || !strings.Contains(out, `"count":0`) {
+			t.Fatalf("unexpected empty export JSON: %q", out)
 		}
 	})
 
@@ -269,9 +238,6 @@ func TestExportJSON(t *testing.T) {
 
 	t.Run("--json is readonly and t.TempDir isolated", func(t *testing.T) {
 		dir := t.TempDir()
-		previous := agentsDir
-		agentsDir = dir
-		t.Cleanup(func() { agentsDir = previous })
 		cfg := &Config{
 			SchemaVersion: CurrentSchemaVersion,
 			Skills:        []Resource{{Name: "remote-b", Repo: "https://github.com/owner/repo", Path: "remote-b"}},
@@ -279,10 +245,7 @@ func TestExportJSON(t *testing.T) {
 		if err := cfg.Save(dir); err != nil {
 			t.Fatalf("Save: %v", err)
 		}
-		exportJSON = true
-		t.Cleanup(func() { exportJSON = false })
-		// RunE with --json should not write files outside dir
-		if err := exportCmd.RunE(exportCmd, nil); err != nil {
+		if _, _, err := runCLI(t, "--agents-dir", dir, "export", "--json"); err != nil {
 			t.Fatalf("export --json: %v", err)
 		}
 		if _, err := filepath.Glob(filepath.Join(dir, "skills", "*")); err != nil {

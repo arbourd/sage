@@ -1,0 +1,15 @@
+schema_version: 1
+skills:
+  - name: go
+    repo: https://github.com/spf13/go-skills
+    path: go
+    ref: main
+  - name: my-local-skill
+    repo: ""
+    path: skills/my-local-skill
+    local_path: ~/code/my-skills
+memories:
+  - name: architecture-decisions
+    repo: ""
+    path: memories/architecture-decisions.md
+    local_path: ~/code/my-skills

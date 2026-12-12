@@ -8,18 +8,10 @@ import (
 )
 
 func TestSkillsRemoveRemovesGeminiMirror(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	previousAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = previousAgentsDir })
+	agentsDir := setupTestAgentsDir(t)
+	home := filepath.Dir(agentsDir)
 
 	r := Resource{Name: "cobra-viper", Repo: "https://example.com/skills", Path: "cobra-viper"}
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
 	if err := (&Config{Skills: []Resource{r}}).Save(agentsDir); err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +21,7 @@ func TestSkillsRemoveRemovesGeminiMirror(t *testing.T) {
 	mkFile(t, agentsDir, filepath.Join("skills", r.Name, "SKILL.md"), "skill instructions")
 	mkFile(t, filepath.Join(home, ".gemini", "config"), filepath.Join("skills", r.Name, "SKILL.md"), "skill instructions")
 
-	if err := skillsRemoveCmd.RunE(skillsRemoveCmd, []string{r.Name}); err != nil {
+	if _, _, err := runCLI(t, "skills", "remove", r.Name); err != nil {
 		t.Fatalf("skills remove: %v", err)
 	}
 
@@ -41,17 +33,7 @@ func TestSkillsRemoveRemovesGeminiMirror(t *testing.T) {
 }
 
 func TestSkillsRemoveLegacyInvalidEntryEscapeHatch(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	previousAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = previousAgentsDir })
-
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
+	agentsDir := setupTestAgentsDir(t)
 
 	// Write a manifest directly with two legacy-invalid entries and one valid entry.
 	manifest := "skills:\n  - name: aux\n    repo: https://example.com/aux\n    path: .\n  - name: \"bad:skill\"\n    repo: https://example.com/bad\n    path: .\n  - name: good-skill\n    repo: https://example.com/good\n    path: .\n"
@@ -73,7 +55,7 @@ func TestSkillsRemoveLegacyInvalidEntryEscapeHatch(t *testing.T) {
 	}
 
 	// 2. Remove the first invalid entry ("aux") via CLI command.
-	if err := skillsRemoveCmd.RunE(skillsRemoveCmd, []string{"aux"}); err != nil {
+	if _, _, err := runCLI(t, "skills", "remove", "aux"); err != nil {
 		t.Fatalf("skills remove aux failed: %v", err)
 	}
 
@@ -91,7 +73,7 @@ func TestSkillsRemoveLegacyInvalidEntryEscapeHatch(t *testing.T) {
 	}
 
 	// 4. Remove the second invalid entry ("bad:skill") via CLI command.
-	if err := skillsRemoveCmd.RunE(skillsRemoveCmd, []string{"bad:skill"}); err != nil {
+	if _, _, err := runCLI(t, "skills", "remove", "bad:skill"); err != nil {
 		t.Fatalf("skills remove bad:skill failed: %v", err)
 	}
 
@@ -105,25 +87,17 @@ func TestSkillsRemoveLegacyInvalidEntryEscapeHatch(t *testing.T) {
 	}
 
 	// 6. Normal CLI command (list) must succeed now.
-	if err := skillsListCmd.RunE(skillsListCmd, nil); err != nil {
+	if _, _, err := runCLI(t, "skills", "list"); err != nil {
 		t.Fatalf("skills list failed after repair: %v", err)
 	}
 }
 
 func TestSkillsRemoveCaseInsensitiveDeletesOnDiskDirectory(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	previousAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = previousAgentsDir })
+	agentsDir := setupTestAgentsDir(t)
+	home := filepath.Dir(agentsDir)
 
 	storedName := "Cobra-Viper"
 	r := Resource{Name: storedName, Repo: "https://example.com/skills", Path: "Cobra-Viper"}
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
 	if err := (&Config{Skills: []Resource{r}}).Save(agentsDir); err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +119,7 @@ func TestSkillsRemoveCaseInsensitiveDeletesOnDiskDirectory(t *testing.T) {
 
 	// Remove using different casing: "cobra-viper"
 	cliArg := strings.ToLower(storedName)
-	if err := skillsRemoveCmd.RunE(skillsRemoveCmd, []string{cliArg}); err != nil {
+	if _, _, err := runCLI(t, "skills", "remove", cliArg); err != nil {
 		t.Fatalf("skills remove %q: %v", cliArg, err)
 	}
 
@@ -218,13 +192,8 @@ func TestRemoveResourceReturnsStoredName(t *testing.T) {
 // deletion: when a later install root fails containment, nothing may have been
 // removed from an earlier root yet.
 func TestSkillsRemoveValidatesAllRootsBeforeDeleting(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	previousAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = previousAgentsDir })
+	agentsDir := setupTestAgentsDir(t)
+	home := filepath.Dir(agentsDir)
 
 	skillDir := filepath.Join(agentsDir, "skills", "my-skill")
 	if err := os.MkdirAll(skillDir, 0755); err != nil {
@@ -249,7 +218,7 @@ func TestSkillsRemoveValidatesAllRootsBeforeDeleting(t *testing.T) {
 		t.Skipf("symlink creation not supported: %v", err)
 	}
 
-	if err := skillsRemoveCmd.RunE(skillsRemoveCmd, []string{"my-skill"}); err == nil {
+	if _, _, err := runCLI(t, "skills", "remove", "my-skill"); err == nil {
 		t.Fatal("expected remove to fail when a later install root fails containment")
 	}
 	if _, err := os.Stat(skillDir); err != nil {
@@ -261,13 +230,8 @@ func TestSkillsRemoveValidatesAllRootsBeforeDeleting(t *testing.T) {
 // where a partially installed local skill is tracked while one root is occupied
 // by a real directory the user owns: removal must not delete that directory.
 func TestSkillsRemoveLeavesUnmanagedRealDirectoryInPlace(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	previousAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = previousAgentsDir })
+	agentsDir := setupTestAgentsDir(t)
+	home := filepath.Dir(agentsDir)
 
 	source := t.TempDir()
 	mkFile(t, source, "partial/SKILL.md", "local source skill")
@@ -292,9 +256,6 @@ func TestSkillsRemoveLeavesUnmanagedRealDirectoryInPlace(t *testing.T) {
 		t.Skipf("symlink creation not supported: %v", err)
 	}
 
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
 	cfg := &Config{Skills: []Resource{{Name: "partial", LocalPath: source, Path: "partial"}}}
 	if err := cfg.Save(agentsDir); err != nil {
 		t.Fatal(err)
@@ -302,7 +263,7 @@ func TestSkillsRemoveLeavesUnmanagedRealDirectoryInPlace(t *testing.T) {
 
 	// Different case than the stored entry: the guard must still resolve the
 	// tracked record (the removal matcher is case-insensitive).
-	if err := skillsRemoveCmd.RunE(skillsRemoveCmd, []string{"PARTIAL"}); err != nil {
+	if _, _, err := runCLI(t, "skills", "remove", "PARTIAL"); err != nil {
 		t.Fatalf("skills remove failed: %v", err)
 	}
 

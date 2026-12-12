@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -188,15 +189,21 @@ func recoverAbandonedInRoots(agentsDir string) error {
 	return nil
 }
 
-// syncResource clones the repo, copies the resource path into
+// syncResourceContext clones the repo, copies the resource path into
 // agentsDir/<subDir(kind)>/<name>, and cleans up the temp clone.
-func syncResource(agentsDir string, kind ResourceKind, r Resource, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
-	tmpDir, err := cloneRepo(r.Repo, r.Ref)
+func syncResourceContext(ctx context.Context, agentsDir string, kind ResourceKind, r Resource, errOut io.Writer, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	tmpDir, err := cloneRepoContext(ctx, r.Repo, r.Ref)
 	if err != nil {
 		return nil, redactError(err)
 	}
-	defer os.RemoveAll(tmpDir)
-	return syncResourceFromDir(agentsDir, kind, tmpDir, r, tracker...)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	return syncResourceFromDirContext(ctx, agentsDir, kind, tmpDir, r, errOut, tracker...)
 }
 
 // syncResourceFromDir copies the resource from an already-cloned tmpDir.
@@ -213,6 +220,16 @@ func syncResource(agentsDir string, kind ResourceKind, r Resource, tracker ...*s
 //  3. Type mismatch: if destination exists as a file when incoming is a directory,
 //     or vice versa, an explicit conflict error is returned.
 func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r Resource, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
+	return syncResourceFromDirContext(context.Background(), agentsDir, kind, tmpDir, r, os.Stderr, tracker...)
+}
+
+func syncResourceFromDirContext(ctx context.Context, agentsDir string, kind ResourceKind, tmpDir string, r Resource, errOut io.Writer, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cleanTmp, err := filepath.Abs(tmpDir)
 	if err != nil {
 		cleanTmp = filepath.Clean(tmpDir)
@@ -237,10 +254,10 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 			return nil, fmt.Errorf("checking path %q in repo: %w", r.Path, lerr)
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("unsupported symlink in remote resource: %s", curr)
+			return nil, conflictErrorf("unsupported symlink in remote resource: %s", curr)
 		}
 		if !fi.Mode().IsRegular() && !fi.IsDir() {
-			return nil, fmt.Errorf("unsupported special file (%s): %s", specialFileType(fi.Mode()), curr)
+			return nil, conflictErrorf("unsupported special file (%s): %s", specialFileType(fi.Mode()), curr)
 		}
 	}
 
@@ -250,13 +267,13 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 	}
 	lstatInfo, err := os.Lstat(srcPath)
 	if err != nil {
-		return nil, fmt.Errorf("path %q not found in repo: %w", r.Path, err)
+		return nil, notFoundError(fmt.Errorf("path %q not found in repo: %w", r.Path, err))
 	}
 	if lstatInfo.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("unsupported symlink in remote resource: %s", srcPath)
+		return nil, conflictErrorf("unsupported symlink in remote resource: %s", srcPath)
 	}
 	if !lstatInfo.Mode().IsRegular() && !lstatInfo.IsDir() {
-		return nil, fmt.Errorf("unsupported special file (%s): %s", specialFileType(lstatInfo.Mode()), srcPath)
+		return nil, conflictErrorf("unsupported special file (%s): %s", specialFileType(lstatInfo.Mode()), srcPath)
 	}
 	info := lstatInfo
 	var skillRepair skillManifestRepair
@@ -266,6 +283,13 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 	var txns []installTxn
 
 	for _, root := range roots {
+		if err := ctx.Err(); err != nil {
+			_ = rollbackAll(txns)
+			if tr := firstCollisionTracker(tracker); tr != nil {
+				tr.forget(skillRepair)
+			}
+			return nil, err
+		}
 		dest, err := containedResourceDestination(root, kind, r.Name)
 		if err != nil {
 			_ = rollbackAll(txns)
@@ -291,14 +315,14 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 					if tr := firstCollisionTracker(tracker); tr != nil {
 						tr.forget(skillRepair)
 					}
-					return nil, fmt.Errorf("destination %s already exists as a file, but incoming resource is a directory", dest)
+					return nil, conflictErrorf("destination %s already exists as a file, but incoming resource is a directory", dest)
 				}
 				if !info.IsDir() && fi.IsDir() {
 					_ = rollbackAll(txns)
 					if tr := firstCollisionTracker(tracker); tr != nil {
 						tr.forget(skillRepair)
 					}
-					return nil, fmt.Errorf("destination %s already exists as a directory, but incoming resource is a file", dest)
+					return nil, conflictErrorf("destination %s already exists as a directory, but incoming resource is a file", dest)
 				}
 			}
 			hadDest = true
@@ -324,23 +348,38 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 		}
 
 		if info.IsDir() {
-			if err := copyDir(srcPath, staging); err != nil {
+			if err := copyDirContext(ctx, srcPath, staging); err != nil {
 				_ = os.RemoveAll(staging)
 				_ = rollbackAll(txns)
 				if tr := firstCollisionTracker(tracker); tr != nil {
 					tr.forget(skillRepair)
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return nil, err
 				}
 				return nil, fmt.Errorf("staging %s: %w", dest, err)
 			}
 		} else {
-			if err := copyFile(srcPath, staging); err != nil {
+			if err := copyFileContext(ctx, srcPath, staging); err != nil {
 				_ = os.RemoveAll(staging)
 				_ = rollbackAll(txns)
 				if tr := firstCollisionTracker(tracker); tr != nil {
 					tr.forget(skillRepair)
 				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return nil, err
+				}
 				return nil, fmt.Errorf("staging %s: %w", dest, err)
 			}
+		}
+
+		if err := ctx.Err(); err != nil {
+			_ = os.RemoveAll(staging)
+			_ = rollbackAll(txns)
+			if tr := firstCollisionTracker(tracker); tr != nil {
+				tr.forget(skillRepair)
+			}
+			return nil, err
 		}
 
 		if kind == KindSkill && info.IsDir() {
@@ -369,11 +408,20 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 					if err := tr.check(skillRepair); err != nil {
 						_ = os.RemoveAll(staging)
 						_ = rollbackAll(txns)
-						return nil, err
+						return nil, conflictError(err)
 					}
 					checkedTracker = true
 				}
 			}
+		}
+
+		if err := ctx.Err(); err != nil {
+			_ = os.RemoveAll(staging)
+			_ = rollbackAll(txns)
+			if tr := firstCollisionTracker(tracker); tr != nil && checkedTracker {
+				tr.forget(skillRepair)
+			}
+			return nil, err
 		}
 
 		txn := installTxn{
@@ -424,8 +472,8 @@ func syncResourceFromDir(agentsDir string, kind ResourceKind, tmpDir string, r R
 		txns = append(txns, txn)
 	}
 
-	if kind == KindSkill && skillRepair.Applied {
-		fmt.Printf("repaired skill manifest name %q -> %q\n", skillRepair.OriginalName, skillRepair.SanitizedName)
+	if kind == KindSkill && skillRepair.Applied && errOut != nil {
+		_, _ = fmt.Fprintf(errOut, "repaired skill manifest name %q -> %q\n", skillRepair.OriginalName, skillRepair.SanitizedName)
 	}
 
 	return txns, nil
@@ -447,6 +495,16 @@ func resourceInstallRoots(agentsDir string, kind ResourceKind) []string {
 }
 
 func mirrorExistingSkills(agentsDir string) error {
+	return mirrorExistingSkillsContext(context.Background(), agentsDir, os.Stderr)
+}
+
+func mirrorExistingSkillsContext(ctx context.Context, agentsDir string, errOut io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	roots := resourceInstallRoots(agentsDir, KindSkill)
 	if len(roots) < 2 {
 		return nil
@@ -462,6 +520,9 @@ func mirrorExistingSkills(agentsDir string) error {
 	}
 
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		source := filepath.Join(sourceRoot, entry.Name())
 		info, err := os.Stat(source)
 		if os.IsNotExist(err) {
@@ -481,9 +542,10 @@ func mirrorExistingSkills(agentsDir string) error {
 
 		dest, err := containedResourceDestination(roots[1], KindSkill, entry.Name())
 		if err != nil {
-			var valErr *validationError
-			if errors.As(err, &valErr) {
-				fmt.Printf("warning: skipping unportable skill directory: %v\n", err)
+			if _, ok := errors.AsType[*validationError](err); ok {
+				if errOut != nil {
+					_, _ = fmt.Fprintf(errOut, "warning: skipping unportable skill directory: %v\n", err)
+				}
 				continue
 			}
 			return fmt.Errorf("resolving mirror destination for %q: %w", entry.Name(), err)
@@ -508,7 +570,23 @@ func mirrorExistingSkills(agentsDir string) error {
 			}
 			continue
 		}
-		if err := copyDir(source, dest); err != nil {
+		// Stage copy into a sibling directory and atomically rename so an
+		// interruption never leaves a half-written skill directory in dest.
+		staging := dest + ".sage-stage"
+		_ = os.RemoveAll(staging)
+		if err := os.MkdirAll(filepath.Dir(dest), dirMode); err != nil {
+			return err
+		}
+		if err := copyDirContext(ctx, source, staging); err != nil {
+			_ = os.RemoveAll(staging)
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			_ = os.RemoveAll(staging)
+			return err
+		}
+		if err := os.Rename(staging, dest); err != nil {
+			_ = os.RemoveAll(staging)
 			return err
 		}
 	}
@@ -568,12 +646,20 @@ func removalHint(kind ResourceKind, name string) string {
 // existingDestinationError reports a destination sage refuses to overwrite,
 // together with the exact command that clears it.
 func existingDestinationError(kind ResourceKind, dst string) error {
-	return fmt.Errorf(
-		"%s already exists as a real file/directory.\n"+
-			"To replace it with a local link, remove it first:\n"+
-			"  %s\n"+
-			"  (or rm -rf %s)",
-		dst, removalHint(kind, filepath.Base(dst)), dst,
+	hint := removalHint(kind, filepath.Base(dst))
+	run := ""
+	if kind != KindCommand {
+		run = hint
+	}
+	return conflictError(
+		fmt.Errorf(
+			"%s already exists as a real file/directory.\n"+
+				"To replace it with a local link, remove it first:\n"+
+				"  %s\n"+
+				"  (or rm -rf %s)",
+			dst, hint, dst,
+		),
+		run,
 	)
 }
 
@@ -612,6 +698,16 @@ func linkPath(src, dst string, kind ResourceKind) error {
 //     to .sage-backup, linking to the new local path, and retaining the backup
 //     until caller commits. Rollback restores the prior symlink.
 func syncLocalResource(agentsDir string, kind ResourceKind, r Resource, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
+	return syncLocalResourceContext(context.Background(), agentsDir, kind, r, os.Stderr, tracker...)
+}
+
+func syncLocalResourceContext(ctx context.Context, agentsDir string, kind ResourceKind, r Resource, errOut io.Writer, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	resolvedLocal, err := resolveLocalPath(r.LocalPath)
 	if err != nil {
 		return nil, fmt.Errorf("local source %q: %w", r.LocalPath, err)
@@ -628,16 +724,12 @@ func syncLocalResource(agentsDir string, kind ResourceKind, r Resource, tracker 
 	var sourceHadManifest bool
 	var skillRepair skillManifestRepair
 	if kind == KindSkill && info.IsDir() {
-		had, err := hasSkillManifest(src)
+		rep, had, err := inspectSkillManifestRepair(src)
 		if err != nil {
 			return nil, err
 		}
 		sourceHadManifest = had
 		if sourceHadManifest {
-			rep, err := inspectSkillManifestRepair(src)
-			if err != nil {
-				return nil, err
-			}
 			skillRepair = rep
 			tr := firstCollisionTracker(tracker)
 			if tr != nil {
@@ -655,6 +747,13 @@ func syncLocalResource(agentsDir string, kind ResourceKind, r Resource, tracker 
 
 	if needsMirror {
 		for _, root := range resourceInstallRoots(agentsDir, kind) {
+			if err := ctx.Err(); err != nil {
+				_ = rollbackAll(txns)
+				if tr := firstCollisionTracker(tracker); tr != nil {
+					tr.forget(skillRepair)
+				}
+				return nil, err
+			}
 			dst, err := containedResourceDestination(root, kind, r.Name)
 			if err != nil {
 				if firstErr == nil {
@@ -711,12 +810,28 @@ func syncLocalResource(agentsDir string, kind ResourceKind, r Resource, tracker 
 				continue
 			}
 
-			if err := copyDir(src, staging); err != nil {
+			if err := copyDirContext(ctx, src, staging); err != nil {
 				_ = os.RemoveAll(staging)
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					_ = rollbackAll(txns)
+					if tr := firstCollisionTracker(tracker); tr != nil {
+						tr.forget(skillRepair)
+					}
+					return nil, err
+				}
 				if firstErr == nil {
 					firstErr = fmt.Errorf("staging %s: %w", dst, err)
 				}
 				continue
+			}
+
+			if err := ctx.Err(); err != nil {
+				_ = os.RemoveAll(staging)
+				_ = rollbackAll(txns)
+				if tr := firstCollisionTracker(tracker); tr != nil {
+					tr.forget(skillRepair)
+				}
+				return nil, err
 			}
 
 			if _, err := repairCopiedSkillManifest(staging, true); err != nil {
@@ -781,6 +896,10 @@ func syncLocalResource(agentsDir string, kind ResourceKind, r Resource, tracker 
 		}
 	} else {
 		for _, root := range resourceInstallRoots(agentsDir, kind) {
+			if err := ctx.Err(); err != nil {
+				_ = rollbackAll(txns)
+				return nil, err
+			}
 			dst, err := containedResourceDestination(root, kind, r.Name)
 			if err != nil {
 				if firstErr == nil {
@@ -909,8 +1028,8 @@ func syncLocalResource(agentsDir string, kind ResourceKind, r Resource, tracker 
 		return nil, firstErr
 	}
 
-	if skillRepair.Applied && len(txns) > 0 {
-		fmt.Printf("repaired skill manifest name %q -> %q\n", skillRepair.OriginalName, skillRepair.SanitizedName)
+	if skillRepair.Applied && len(txns) > 0 && errOut != nil {
+		_, _ = fmt.Fprintf(errOut, "repaired skill manifest name %q -> %q\n", skillRepair.OriginalName, skillRepair.SanitizedName)
 	}
 
 	return txns, firstErr
@@ -961,8 +1080,19 @@ func managedDestinations(agentsDir string, kind ResourceKind, r Resource) (manag
 
 // copyDir recursively copies src to dst.
 func copyDir(src, dst string) error {
+	return copyDirContext(context.Background(), src, dst)
+}
+
+// copyDirContext recursively copies src to dst while honoring ctx cancellation.
+func copyDirContext(ctx context.Context, src, dst string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 
@@ -977,18 +1107,42 @@ func copyDir(src, dst string) error {
 		}
 
 		if d.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("unsupported symlink in remote resource: %s", path)
+			return conflictErrorf("unsupported symlink in remote resource: %s", path)
 		}
 		if !d.Type().IsRegular() {
-			return fmt.Errorf("unsupported special file (%s): %s", specialFileType(d.Type()), path)
+			return conflictErrorf("unsupported special file (%s): %s", specialFileType(d.Type()), path)
 		}
 
-		return copyFile(path, target)
+		return copyFileContext(ctx, path, target)
 	})
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 // copyFile copies a single file from src to dst.
 func copyFile(src, dst string) error {
+	return copyFileContext(context.Background(), src, dst)
+}
+
+// copyFileContext copies a single file from src to dst, aborting promptly when
+// ctx is canceled and removing any partially written destination file.
+func copyFileContext(ctx context.Context, src, dst string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if testCopyFileHook != nil {
 		if err := testCopyFileHook(src, dst); err != nil {
 			return err
@@ -1000,13 +1154,13 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	if srcInfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("unsupported symlink in remote resource: %s", src)
+		return conflictErrorf("unsupported symlink in remote resource: %s", src)
 	}
 	if !srcInfo.Mode().IsRegular() {
-		return fmt.Errorf("unsupported special file (%s): %s", specialFileType(srcInfo.Mode()), src)
+		return conflictErrorf("unsupported special file (%s): %s", specialFileType(srcInfo.Mode()), src)
 	}
 
-	mode := srcInfo.Mode().Perm()
+	mode := srcInfo.Mode().Perm() &^ 0o022
 	if mode == 0 {
 		mode = fileMode
 	}
@@ -1015,7 +1169,7 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 	if err := os.MkdirAll(filepath.Dir(dst), dirMode); err != nil {
 		return err
 	}
@@ -1036,13 +1190,17 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
+	cleanupPartial := true
 	defer func() {
 		if out != nil {
 			_ = out.Close()
 		}
+		if cleanupPartial {
+			_ = os.Remove(dst)
+		}
 	}()
 
-	if _, err := io.Copy(out, in); err != nil {
+	if _, err := io.Copy(out, contextReader{ctx: ctx, r: in}); err != nil {
 		return err
 	}
 
@@ -1052,5 +1210,9 @@ func copyFile(src, dst string) error {
 	}
 	out = nil
 
-	return os.Chmod(dst, mode)
+	if err := os.Chmod(dst, mode); err != nil {
+		return err
+	}
+	cleanupPartial = false
+	return nil
 }

@@ -40,6 +40,50 @@ as signed-off archives per release. Version tags are never moved and never
 deleted: if a release turns out to be bad, it is retracted and a new version is
 published, so a version you pinned always means the same bytes.
 
+## Threat model
+
+### Assets protected
+
+- **User home directory outside managed roots.** Arbitrary files outside
+  `<agents-dir>` and explicitly documented harness mirror targets must never be
+  read, modified, overwritten, or deleted.
+- **User-authored harness files.** Hand-written commands, rules, skills, and
+  existing directories in `~/.claude`, `~/.codex`, `~/.gemini`, `~/.omp`, and
+  `~/.config/opencode` must never be silently clobbered.
+- **Credentials and tokens.** GitHub tokens (`GITHUB_TOKEN`, `GH_TOKEN`,
+  `gh auth token`), URL credentials, and host-local provider API keys in
+  `models.yml` or MCP configs must never leak into stdout, stderr, error
+  messages, JSON reports, or `sage.yaml`.
+
+### Trust boundaries
+
+| Boundary | Trust assumption | Enforcement |
+|---|---|---|
+| Remote git repositories (`sage add`, `sage sync`, `sage import`) | **Untrusted.** May contain symlinks, special files, path-traversal names, malformed YAML, oversized files, or hostile git hooks/filters. | Pure-Go `go-git` clone (no external `git` binary, so hooks/smudge filters/fsmonitor never execute); `Lstat` refusal of symlinks and special files; portable name validation + `securejoin`; `O_NOFOLLOW` on Unix writes; group/world write bits stripped (`&^ 0o022`); bounded manifest reads. |
+| Skill frontmatter & rule markdown (`SKILL.md`, `rules/*.md`) | **Untrusted.** May contain malformed YAML, multi-line scalars, or oversized inputs. | Strict YAML node inspection, 2 MiB size cap on `SKILL.md`, 10 MiB cap on config/rule files, fuzz-tested parsers. |
+| Harness mirror manifests (`.sage-commands.json`, `.sage-rules.json`, `.sage-profile-links`) and env vars (`SAGE_HOSTNAME`, `SAGE_GEMINI_PLUGIN`) | **Untrusted for path safety.** May be tampered with or misconfigured. | Every filename and identifier validated through `validateResourceName` and ancestor-symlink checks before read, write, or delete; host-local secret configs (`models.yml`, `mcp.json`, `mcp_config.json`) always written with mode `0600` (tightening any pre-existing wider mode). |
+| Local operator & `<agents-dir>/sage.yaml` | **Trusted operator intent**, validated fail-closed. | Strict YAML decoding (`KnownFields(true)`), single-document enforcement, schema version check, profile detection rules confined to the target repo root, atomic `fileflow` writes. |
+
+### No code execution on sync
+
+`sage add`, `sage sync`, `sage validate`, `sage list`, `sage show`, and `sage export`
+never execute scripts, hooks, or binaries found inside any cloned or local
+resource. Because git operations run in-process via `go-git`, git hooks and
+clean/smudge filters in untrusted repositories cannot run. External commands are
+invoked only in narrow, explicit paths: `gh auth token` (fixed arguments for
+GitHub HTTPS auth), `git rev-parse --git-common-dir` (only on `sage profile
+init-hook`), Windows `mklink /J` (directory junction fallback), and the user's
+configured editor/opener (only when the user explicitly passes `sage show --open`).
+
+### Residual risks (by design)
+
+- Prompt injection or malicious instructions inside a skill/agent markdown file
+  are interpreted by the user's AI tool, not by `sage`.
+- Helper scripts or binaries shipped inside a skill execute if the user or AI
+  agent later runs them.
+- Unpinned remote resources follow their upstream default branch on `sage sync`;
+  pin a tag or commit SHA with `--ref` or `@<ref>` when immutability is required.
+
 ## In scope
 
 Report anything that breaks one of these promises. Each entry names the code

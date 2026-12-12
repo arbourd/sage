@@ -112,7 +112,7 @@ func TestUnimplementedClaims(t *testing.T) {
 		},
 		{
 			name: "the live root description is clean",
-			text: rootCmd.Long,
+			text: NewRootCmd().Long,
 			want: nil,
 		},
 		{
@@ -175,17 +175,18 @@ func TestHelpTextAdvertisesNoUnimplementedCapability(t *testing.T) {
 			walk(sub)
 		}
 	}
-	walk(rootCmd)
+	walk(NewRootCmd())
 }
 
 // TestRootLongDescribesInstalledResourceTypes requires the top-level description
 // to name the resource types sage actually installs. Path-like tokens are
 // stripped first so that "agents" in ".agents/" cannot satisfy the check.
 func TestRootLongDescribesInstalledResourceTypes(t *testing.T) {
-	claims := pathToken.ReplaceAllString(rootCmd.Long, " ")
+	root := NewRootCmd()
+	claims := pathToken.ReplaceAllString(root.Long, " ")
 	for _, kind := range resourceTypes {
 		if !regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(kind) + `\b`).MatchString(claims) {
-			t.Errorf("root command Long description does not mention the %s it installs: %q", kind, rootCmd.Long)
+			t.Errorf("root command Long description does not mention the %s it installs: %q", kind, root.Long)
 		}
 	}
 }
@@ -194,6 +195,7 @@ func TestRootLongDescribesInstalledResourceTypes(t *testing.T) {
 // the CLI does not implement. Each hint is resolved against the live command
 // tree, so renaming a subcommand breaks this test instead of shipping a dead end.
 func TestRemovalHintsNameRealCommands(t *testing.T) {
+	root := NewRootCmd()
 	for _, kind := range allResourceKinds {
 		hint := removalHint(kind, "example")
 		if kind == KindCommand {
@@ -212,8 +214,8 @@ func TestRemovalHintsNameRealCommands(t *testing.T) {
 		if len(parts) != 4 || parts[0] != "sage" || parts[2] != "remove" {
 			t.Fatalf("unexpected removal hint shape for %s: %q", kind, hint)
 		}
-		cmd, _, err := rootCmd.Find([]string{parts[1], parts[2]})
-		if err != nil || cmd == nil || cmd == rootCmd {
+		cmd, _, err := root.Find([]string{parts[1], parts[2]})
+		if err != nil || cmd == nil || cmd == root {
 			t.Errorf("removal hint for %s names a command that does not exist: %q", kind, hint)
 		}
 	}

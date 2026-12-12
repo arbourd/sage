@@ -67,15 +67,11 @@ func TestResolveBuildMetadata(t *testing.T) {
 func executeRoot(t *testing.T, args ...string) string {
 	t.Helper()
 	buf := &bytes.Buffer{}
-	rootCmd.SetOut(buf)
-	rootCmd.SetErr(buf)
-	rootCmd.SetArgs(args)
-	t.Cleanup(func() {
-		rootCmd.SetOut(nil)
-		rootCmd.SetErr(nil)
-		rootCmd.SetArgs(nil)
-	})
-	if err := rootCmd.Execute(); err != nil {
+	root := NewRootCmd()
+	root.SetOut(buf)
+	root.SetErr(buf)
+	root.SetArgs(args)
+	if err := root.ExecuteContext(t.Context()); err != nil {
 		t.Fatalf("sage %s: %v", strings.Join(args, " "), err)
 	}
 	return buf.String()

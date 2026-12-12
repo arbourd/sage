@@ -15,8 +15,11 @@ var invalidSkillNameChars = regexp.MustCompile(`[^\p{L}\p{M}\p{N}._ -]+`)
 var repeatedSeparators = regexp.MustCompile(`[- ]{2,}`)
 var skillManifestNameLine = regexp.MustCompile(`^(\s*(?:"name"|'name'|name)\s*:\s*)(.*)$`)
 
-const utf8BOM = "\uFEFF"
-const localMirroredSkillInstallMarkerName = ".sage-local-mirrored-skill-install"
+const (
+	utf8BOM                             = "\uFEFF"
+	localMirroredSkillInstallMarkerName = ".sage-local-mirrored-skill-install"
+	maxSkillManifestBytes               = 2 << 20 // 2 MiB cap for SKILL.md frontmatter parsing
+)
 
 type skillManifestRepair struct {
 	Applied       bool
@@ -365,7 +368,7 @@ func formatSkillManifestNameValue(value string, style yaml.Style, quote byte) st
 func writeLocalMirroredSkillInstallMarker(skillDir, srcPath string) error {
 	markerPath := filepath.Join(skillDir, localMirroredSkillInstallMarkerName)
 	data := []byte(fmt.Sprintf("managed-by: sage\nkind: skill\ninstall-mode: local-mirror-fallback\nsource: %s\n", srcPath))
-	if err := os.WriteFile(markerPath, data, 0644); err != nil {
+	if err := writeFileAtomic(markerPath, data, fileMode); err != nil {
 		return fmt.Errorf("writing %s: %w", markerPath, err)
 	}
 	return nil
@@ -417,7 +420,7 @@ func readSkillManifest(skillDir string) ([]byte, string, error) {
 	for _, entry := range entries {
 		if strings.EqualFold(entry.Name(), "SKILL.md") {
 			manifestPath := filepath.Join(skillDir, entry.Name())
-			data, err := os.ReadFile(manifestPath)
+			data, err := readBoundedFile(manifestPath, maxSkillManifestBytes)
 			if err != nil {
 				return nil, "", fmt.Errorf("reading %s: %w", manifestPath, err)
 			}
@@ -427,16 +430,19 @@ func readSkillManifest(skillDir string) ([]byte, string, error) {
 	return nil, "", nil
 }
 
-func inspectSkillManifestRepair(skillDir string) (skillManifestRepair, error) {
+func inspectSkillManifestRepair(skillDir string) (skillManifestRepair, bool, error) {
 	data, manifestPath, err := readSkillManifest(skillDir)
-	if err != nil || manifestPath == "" {
-		return skillManifestRepair{}, err
+	if err != nil {
+		return skillManifestRepair{}, false, err
+	}
+	if manifestPath == "" {
+		return skillManifestRepair{}, false, nil
 	}
 	_, repair, err := rewriteSkillManifestName(data)
 	if err != nil {
-		return skillManifestRepair{}, fmt.Errorf("inspecting %s: %w", manifestPath, err)
+		return skillManifestRepair{}, true, fmt.Errorf("inspecting %s: %w", manifestPath, err)
 	}
-	return repair, nil
+	return repair, true, nil
 }
 
 func repairCopiedSkillManifest(skillDir string, sourceHadManifest bool) (skillManifestRepair, error) {
@@ -462,7 +468,7 @@ func repairCopiedSkillManifest(skillDir string, sourceHadManifest bool) (skillMa
 	if !repair.Applied {
 		return repair, nil
 	}
-	if err := os.WriteFile(manifestPath, rewritten, 0644); err != nil {
+	if err := writeFileAtomic(manifestPath, rewritten, fileMode); err != nil {
 		return skillManifestRepair{}, fmt.Errorf("writing %s: %w", manifestPath, err)
 	}
 	return repair, nil

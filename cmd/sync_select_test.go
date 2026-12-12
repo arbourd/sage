@@ -46,9 +46,8 @@ func selectCountingClone(t *testing.T) *int {
 
 func selectRunSync(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	var err error
-	out := captureStdout(t, func() { err = syncCmd.RunE(syncCmd, args) })
-	return out, err
+	stdout, stderr, err := runCLI(t, append([]string{"sync"}, args...)...)
+	return stdout + stderr, err
 }
 
 // --- 1. name selector: exactly one resource updated -------------------------
@@ -405,14 +404,10 @@ func TestSyncSelectorPreviewThroughCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prevPreview := syncPreview
-	syncPreview = true
-	t.Cleanup(func() { syncPreview = prevPreview })
-
-	if _, err := selectRunSync(t, "clean"); err != nil {
+	if _, err := selectRunSync(t, "--preview", "clean"); err != nil {
 		t.Fatalf("preview clean selection exited non-zero: %v", err)
 	}
-	if _, err := selectRunSync(t, "drift"); err == nil {
+	if _, err := selectRunSync(t, "--preview", "drift"); err == nil {
 		t.Fatal("preview drifted selection exited zero, want non-zero")
 	}
 }
@@ -444,13 +439,7 @@ func TestSyncZeroArgsSelectsEverything(t *testing.T) {
 // A selective sync must visit exactly the selected set, so it must not adopt an
 // untracked sibling or re-link an unselected tracked one.
 func TestSyncSelectorLocalContainerDoesNotAdoptUnselectedSiblings(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	previousAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = previousAgentsDir })
+	agentsDir := setupTestAgentsDir(t)
 
 	source := t.TempDir()
 	mkFile(t, source, "tracked/SKILL.md", "---\nname: tracked\n---\ntracked skill")

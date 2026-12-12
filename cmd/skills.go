@@ -3,15 +3,11 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
-	"os"
+	"io"
 	"path/filepath"
 
 	"github.com/spf13/cobra"
 )
-
-// removePreview controls preview modes for `sage <kind> remove`.
-var removePreview bool
-var removePreviewJSON bool
 
 // removePlan is one row of the remove preview report.
 type removePlan struct {
@@ -28,7 +24,7 @@ type removePlanOutput struct {
 	Count int          `json:"count"`
 }
 
-func buildRemovePlan(cfg *Config, kind ResourceKind, name string) (removePlan, error) {
+func buildRemovePlan(agentsDir string, cfg *Config, kind ResourceKind, name string) (removePlan, error) {
 	tracked, ok := findConfigResource(cfg, kind, name)
 	if !ok {
 		spec := kindSpecFor(kind)
@@ -40,16 +36,17 @@ func buildRemovePlan(cfg *Config, kind ResourceKind, name string) (removePlan, e
 		if hint := didYouMean(name, names); hint != "" {
 			msg += hint
 		}
-		return removePlan{}, fmt.Errorf("%s", msg)
+		return removePlan{}, notFoundError(fmt.Errorf("%s", msg), fmt.Sprintf("sage %s list", spec.Plural))
 	}
-	source := tracked.Repo
+	redactedRepo := redactURL(tracked.Repo)
+	source := redactedRepo
 	if tracked.LocalPath != "" {
 		source = tracked.LocalPath
 		if tracked.Path != "" && tracked.Path != "." {
 			source = tracked.LocalPath + "/" + tracked.Path
 		}
 	} else if tracked.Path != "" && tracked.Path != "." {
-		source = tracked.Repo + "/" + tracked.Path
+		source = redactedRepo + "/" + tracked.Path
 	}
 	dests, skipped, err := managedDestinations(agentsDir, kind, tracked)
 	if err != nil {
@@ -59,18 +56,18 @@ func buildRemovePlan(cfg *Config, kind ResourceKind, name string) (removePlan, e
 	return removePlan{Kind: kind, Name: tracked.Name, Source: source, Dests: dests}, nil
 }
 
-func printRemovePreview(plan removePlan) {
-	fmt.Printf("Would remove %s %q (source: %s)\n", plan.Kind, plan.Name, plan.Source)
+func printRemovePreviewTo(out io.Writer, plan removePlan) {
+	_, _ = fmt.Fprintf(out, "Would remove %s %q (source: %s)\n", plan.Kind, plan.Name, plan.Source)
 	if len(plan.Dests) == 0 {
-		fmt.Println("  (no filesystem destinations found)")
+		_, _ = fmt.Fprintln(out, "  (no filesystem destinations found)")
 	} else {
 		for _, d := range plan.Dests {
-			fmt.Printf("  would remove %s\n", d)
+			_, _ = fmt.Fprintf(out, "  would remove %s\n", d)
 		}
 	}
-	fmt.Printf("Would remove %d resource(s) from manifest. Preview only - nothing changed.\n", 1)
+	_, _ = fmt.Fprintf(out, "Would remove %d resource(s) from manifest. Preview only - nothing changed.\n", 1)
 	if plan.Source != "" {
-		fmt.Printf("  Undo: %s\n", removalUndoHint(plan))
+		_, _ = fmt.Fprintf(out, "  Undo: %s\n", removalUndoHint(plan))
 	}
 }
 
@@ -78,32 +75,25 @@ func removalUndoHint(plan removePlan) string {
 	return fmt.Sprintf("sage add %s  (re-add %s %q)", shellQuote(plan.Source), plan.Kind, plan.Name)
 }
 
-func printRemovePreviewJSON(plan removePlan) {
-	out := removePlanOutput{Plans: []removePlan{plan}, Count: 1}
-	enc := json.NewEncoder(os.Stdout)
+func printRemovePreviewJSONTo(out io.Writer, plan removePlan) {
+	doc := removePlanOutput{Plans: []removePlan{plan}, Count: 1}
+	enc := json.NewEncoder(out)
 	enc.SetEscapeHTML(false)
-	_ = enc.Encode(out)
+	_ = enc.Encode(doc)
 }
 
-var skillsCmd = &cobra.Command{
-	Use:     "skills",
-	Aliases: []string{"skill"},
-	Short:   "Manage skills",
-}
+func newSkillsCmd(root *rootOptions) *cobra.Command {
+	spec := kindSpecFor(KindSkill)
+	skillsCmd := &cobra.Command{
+		Use:     "skills",
+		Aliases: []string{"skill"},
+		Short:   "Manage skills",
+	}
 
-var (
-	addPath string
-	addName string
-	addRef  string
-)
-
-var skillSpec = kindSpecFor(KindSkill)
-
-var skillsAddCmd = func() *cobra.Command {
-	cmd := newKindAddCmd(skillSpec, &addPath, &addName, &addRef)
-	cmd.Use = "add <repo|local-path>"
-	cmd.Short = "Add a skill from a git repository or local directory"
-	cmd.Long = `Add a skill from a git repository or local directory.
+	addCmd := newKindAddCmd(root, spec, "path to skill directory within repo", "local skill name (default: from path)")
+	addCmd.Use = "add <repo|local-path>"
+	addCmd.Short = "Add a skill from a git repository or local directory"
+	addCmd.Long = `Add a skill from a git repository or local directory.
 
 Local directory (symlinked - edits are live):
   sage skills add ~/code/my-skills
@@ -127,25 +117,13 @@ Accepted formats for remote <repo>:
   npx install command (paste directly from a skill's README):
     sage skills add npx skills@latest add owner/repo/skill-name
     sage skills add npx skills@latest add spf13/go-skills/cobra-viper`
-	return cmd
-}()
-var skillsListCmd = newKindListCmd(skillSpec)
-var skillsRemoveCmd = newKindRemoveCmd(skillSpec)
 
-func init() {
-	skillsAddCmd.Flags().StringVar(&addPath, "path", "", "path to skill directory within repo")
-	skillsAddCmd.Flags().StringVar(&addName, "name", "", "local skill name (default: from path)")
-	skillsAddCmd.Flags().StringVar(&addRef, "ref", "", "git branch, tag, or commit to track")
-	skillsAddCmd.Flags().BoolVar(&addPreview, "preview", false, "show what would install without writing anything")
-	skillsAddCmd.Flags().BoolVar(&addPreviewJSON, "json", false, "output preview report as JSON (requires --preview)")
-
-	skillsRemoveCmd.Flags().BoolVar(&removePreview, "preview", false, "show what would remove without changing anything")
-	skillsRemoveCmd.Flags().BoolVar(&removePreviewJSON, "json", false, "output preview report as JSON (requires --preview)")
-
-	skillsCmd.AddCommand(skillsAddCmd)
-	skillsCmd.AddCommand(skillsListCmd)
-	skillsCmd.AddCommand(skillsRemoveCmd)
-	rootCmd.AddCommand(skillsCmd)
+	skillsCmd.AddCommand(
+		addCmd,
+		newKindListCmd(root, spec),
+		newKindRemoveCmd(root, spec),
+	)
+	return skillsCmd
 }
 
 // repoName extracts a name from a repo URL.

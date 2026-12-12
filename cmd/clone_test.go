@@ -365,6 +365,16 @@ func TestParseRepoArg(t *testing.T) {
 			wantPath: "",
 		},
 		{
+			// A collapsed "//" leaves "user:pw" before the "@"; splitting it as
+			// ref sugar would strand the credential in a fragment no redactor
+			// can see.
+			name:     "collapsed-slash credential source is not ref sugar",
+			arg:      "https:/user:pw@example.invalid/x",
+			wantRepo: "https:/user:pw@example.invalid/x",
+			wantRef:  "",
+			wantPath: "",
+		},
+		{
 			name:     "local path is returned verbatim",
 			arg:      "./my-skills",
 			flagPath: "sub",
@@ -1039,10 +1049,10 @@ func TestOpenOutputFile(t *testing.T) {
 		t.Fatalf("openOutputFile on new file: %v", err)
 	}
 	if _, err := f.WriteString("initial content"); err != nil {
-		f.Close()
+		_ = f.Close()
 		t.Fatalf("writing to file: %v", err)
 	}
-	f.Close()
+	_ = f.Close()
 
 	// 2. Truncate existing file.
 	f2, err := openOutputFile(target, fileMode)
@@ -1050,10 +1060,10 @@ func TestOpenOutputFile(t *testing.T) {
 		t.Fatalf("openOutputFile on existing file: %v", err)
 	}
 	if _, err := f2.WriteString("replaced"); err != nil {
-		f2.Close()
+		_ = f2.Close()
 		t.Fatalf("writing to truncated file: %v", err)
 	}
-	f2.Close()
+	_ = f2.Close()
 
 	content, err := os.ReadFile(target)
 	if err != nil {
@@ -1076,7 +1086,7 @@ func TestOpenOutputFile(t *testing.T) {
 
 		fSym, err := openOutputFile(symlinkTarget, fileMode)
 		if err == nil {
-			fSym.Close()
+			_ = fSym.Close()
 			t.Errorf("expected openOutputFile to fail on symlink leaf with O_NOFOLLOW on Unix, got nil")
 		}
 	}
@@ -1745,13 +1755,13 @@ func TestRejectCredentialBearingURL(t *testing.T) {
 				t.Fatalf("expected error to mention credentials, got: %v", err)
 			}
 
-			// Also test addCmd.RunE
-			addErr := addCmd.RunE(addCmd, []string{tc.url})
+			// Also test `sage add` through NewRootCmd
+			_, _, addErr := runCLI(t, "add", tc.url)
 			if addErr == nil {
-				t.Fatal("expected addCmd to reject credential-bearing URL, got nil")
+				t.Fatal("expected add to reject credential-bearing URL, got nil")
 			}
 			if strings.Contains(addErr.Error(), fakeToken) {
-				t.Fatalf("addCmd error echoed credentials: %v", addErr)
+				t.Fatalf("add error echoed credentials: %v", addErr)
 			}
 		})
 	}
@@ -1774,6 +1784,16 @@ func TestRedactURL(t *testing.T) {
 		{"git+ssh://git@github.com/owner/repo.git", "git+ssh://git@github.com/owner/repo.git"},
 		{"git+ssh://user:pass@host/repo", "git+ssh://host/repo"},
 		{"git+ssh://user@host/repo", "git+ssh://user@host/repo"},
+		// Malformed sources: one slash (filepath.Clean) or no scheme at all.
+		{"https:/user:pw@example.invalid/x", "https:/example.invalid/x"},
+		{"https:/token_only@example.invalid/x", "https:/example.invalid/x"},
+		{"user:pw@example.invalid/x", "example.invalid/x"},
+		{"https:/user:pw@example.invalid/x?token=abc123", "https:/example.invalid/x?token=REDACTED"},
+		// Ordinary local paths keep their "@" (and Windows drive prefixes their colon).
+		{"/home/me/skills@v1", "/home/me/skills@v1"},
+		{"./build@2024/out.md", "./build@2024/out.md"},
+		{"~/code/repo@main", "~/code/repo@main"},
+		{"C:/Users/me/docs/x@y", "C:/Users/me/docs/x@y"},
 	}
 	for _, tc := range cases {
 		got := redactURL(tc.input)
@@ -1841,6 +1861,26 @@ func TestRedactCredURLs(t *testing.T) {
 			name:  "ssh with non-git username in regex fallback",
 			input: "error: ssh://customuser@ssh.example.com/repo.git connection refused",
 			want:  "error: ssh://customuser@ssh.example.com/repo.git connection refused",
+		},
+		{
+			name:  "collapsed-slash userinfo in a stat error",
+			input: fmt.Sprintf("local path \"https://example.invalid/x\": stat /tmp/https:/user:%s@example.invalid/x: no such file or directory", fakePassword),
+			want:  "local path \"https://example.invalid/x\": stat /tmp/https:/example.invalid/x: no such file or directory",
+		},
+		{
+			name:  "scheme-less userinfo in a clone error",
+			input: fmt.Sprintf("fatal: unable to access user:%s@example.invalid/x", fakePassword),
+			want:  "fatal: unable to access example.invalid/x",
+		},
+		{
+			name:  "credential query in a stat path is redacted",
+			input: fmt.Sprintf("stat /tmp/https:/example.invalid/x?private_token=%s: no such file or directory", fakeToken),
+			want:  "stat /tmp/https:/example.invalid/x?private_token=REDACTED no such file or directory",
+		},
+		{
+			name:  "ordinary local paths keep their at sign",
+			input: "warning: skipping /share/code/repo@main/skills/x.md and ./vendor@2.0/out",
+			want:  "warning: skipping /share/code/repo@main/skills/x.md and ./vendor@2.0/out",
 		},
 	}
 
@@ -1989,11 +2029,10 @@ skills:
 		t.Fatal(err)
 	}
 
-	output := captureStdout(t, func() {
-		if err := listCmd.RunE(listCmd, nil); err != nil {
-			t.Fatalf("listCmd failed: %v", err)
-		}
-	})
+	output, _, err := runCLI(t, "list")
+	if err != nil {
+		t.Fatalf("list failed: %v", err)
+	}
 
 	if strings.Contains(output, fakeToken) {
 		t.Fatalf("list output contains secret token: %q", output)
@@ -2155,7 +2194,7 @@ func TestSpecialFileRejected_Socket(t *testing.T) {
 		}
 		t.Fatalf("creating test unix socket: %v", err)
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 
 	// 1. Socket inside directory resource.
 	r := Resource{Name: "socket-skill", Path: "socket-skill"}

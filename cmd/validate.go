@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,12 +13,12 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var validateJSON bool
-
-var validateCmd = &cobra.Command{
-	Use:   "validate [<dir>]",
-	Short: "Validate local skill directories without installing anything",
-	Long: `Validate every skill found under <dir> against the Agent Skills essentials.
+func newValidateCmd(root *rootOptions) *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "validate [<dir>]",
+		Short: "Validate local skill directories without installing anything",
+		Long: `Validate every skill found under <dir> against the Agent Skills essentials.
 
 Discovery reuses the same walk as ` + "`sage add`" + `: any directory containing a
 SKILL.md is a skill, and scaffolding, fixture, vendored, and dependency trees
@@ -29,19 +30,18 @@ standard, and an allowed-tools field that is a string rather than a list.
 
 Nothing is written, no manifest is touched, and no network is used.
 When <dir> is omitted it defaults to the current directory.`,
-	Args: cobra.MaximumNArgs(1),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		dir := "."
-		if len(args) > 0 {
-			dir = args[0]
-		}
-		return runValidateWithJSON(dir, validateJSON)
-	},
-}
-
-func init() {
-	validateCmd.Flags().BoolVar(&validateJSON, "json", false, "output report as JSON")
-	rootCmd.AddCommand(validateCmd)
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir := "."
+			if len(args) > 0 {
+				dir = args[0]
+			}
+			root.verbosef("validating skills under %s\n", redactURL(dir))
+			return runValidateTo(root.stdout(), dir, asJSON, root.stdoutColor())
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "output report as JSON")
+	return cmd
 }
 
 // validateResult is one skill's verdict: its directory name and, when it
@@ -75,7 +75,7 @@ type validateJSONOutput struct {
 	Error   string              `json:"error,omitempty"`
 }
 
-func printValidateJSON(results []validateResult, passed, failed int, errMsg string) {
+func printValidateJSON(w io.Writer, results []validateResult, passed, failed int, errMsg string) {
 	entries := make([]validateJSONEntry, 0, len(results))
 	for _, r := range results {
 		e := validateJSONEntry{Name: r.name, OK: len(r.reasons) == 0}
@@ -89,7 +89,7 @@ func printValidateJSON(results []validateResult, passed, failed int, errMsg stri
 		Summary: validateJSONSummary{Passed: passed, Failed: failed, Total: passed + failed},
 		Error:   errMsg,
 	}
-	enc := json.NewEncoder(os.Stdout)
+	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(out)
 }
@@ -100,22 +100,26 @@ func runValidate(dirArg string) error {
 	return runValidateWithJSON(dirArg, false)
 }
 
-// runValidateWithJSON discovers every skill under dirArg, checks each one,
-// and prints either the human report or a stable JSON document. It never
-// writes to disk or the manifest and never uses the network. An error (exit
-// 1) is returned when any skill fails or when no skills are found, so CI can
-// gate on exit status while also parsing JSON from stdout.
 func runValidateWithJSON(dirArg string, asJSON bool) error {
+	return runValidateTo(os.Stdout, dirArg, asJSON, colorEnabledFor(false, stdoutIsTTY))
+}
+
+// runValidateTo discovers every skill under dirArg, checks each one, and
+// prints either the human report or a stable JSON document to out. It never
+// writes to disk or the manifest and never uses the network. An error (exit 1)
+// is returned when any skill fails or when no skills are found, so CI can gate
+// on exit status while also parsing JSON from stdout.
+func runValidateTo(out io.Writer, dirArg string, asJSON, useColor bool) error {
 	root, err := expandPath(dirArg)
 	if err != nil {
 		return err
 	}
 	info, err := os.Stat(root)
 	if err != nil {
-		return fmt.Errorf("local path %q: %w", dirArg, err)
+		return redactError(fmt.Errorf("local path %q: %w", redactURL(dirArg), err))
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("local path %q is not a directory", dirArg)
+		return usageErrorf("local path %q is not a directory", redactURL(dirArg))
 	}
 
 	skills, err := findSkills(root)
@@ -123,16 +127,14 @@ func runValidateWithJSON(dirArg string, asJSON bool) error {
 		return err
 	}
 	if len(skills) == 0 {
-		msg := fmt.Sprintf("no skills found under %s", dirArg)
+		msg := fmt.Sprintf("no skills found under %s", redactURL(dirArg))
 		if asJSON {
-			printValidateJSON(nil, 0, 0, msg)
-			fmt.Fprintln(os.Stderr, msg)
-			fmt.Fprintln(os.Stderr, "(looked for SKILL.md — run 'sage validate' on a directory containing a skill, or 'sage add spf13/go-skills/go --preview' for a remote starter)")
+			printValidateJSON(out, nil, 0, 0, msg)
 		} else {
-			fmt.Printf("no skills found under %s\n", dirArg)
-			fmt.Println("(looked for SKILL.md — run 'sage validate' on a directory containing a skill, or 'sage add spf13/go-skills/go --preview' for a remote starter)")
+			_, _ = fmt.Fprintf(out, "no skills found under %s\n", redactURL(dirArg))
+			_, _ = fmt.Fprintln(out, "(looked for SKILL.md — run 'sage validate' on a directory containing a skill, or 'sage add spf13/go-skills/go --preview' for a remote starter)")
 		}
-		return fmt.Errorf("no skills found under %s", dirArg)
+		return fmt.Errorf("no skills found under %s", redactURL(dirArg))
 	}
 	slices.Sort(skills)
 
@@ -150,19 +152,19 @@ func runValidateWithJSON(dirArg string, asJSON bool) error {
 	}
 
 	if asJSON {
-		printValidateJSON(results, passed, failed, "")
+		printValidateJSON(out, results, passed, failed, "")
 	} else {
 		for _, r := range results {
 			if len(r.reasons) == 0 {
-				fmt.Printf("%s ok %s\n", colorCheck(), colorize(r.name, ansiGreen))
+				_, _ = fmt.Fprintf(out, "%s ok %s\n", colorCheckFor(useColor), colorizeFor(r.name, ansiGreen, useColor))
 				continue
 			}
-			fmt.Printf("%s FAIL %s: %s\n", colorCross(), colorize(r.name, ansiRed), strings.Join(r.reasons, "; "))
+			_, _ = fmt.Fprintf(out, "%s FAIL %s: %s\n", colorCrossFor(useColor), colorizeFor(r.name, ansiRed, useColor), strings.Join(r.reasons, "; "))
 		}
 		if failed > 0 {
-			fmt.Printf("%s %d passed, %d failed  —  fix and re-run: sage validate %s\n", colorCross(), passed, failed, root)
+			_, _ = fmt.Fprintf(out, "%s %d passed, %d failed  —  fix and re-run: sage validate %s\n", colorCrossFor(useColor), passed, failed, root)
 		} else {
-			fmt.Printf("%s %d passed, %d failed  —  sage add %s --preview to install\n", colorCheck(), passed, failed, root)
+			_, _ = fmt.Fprintf(out, "%s %d passed, %d failed  —  sage add %s --preview to install\n", colorCheckFor(useColor), passed, failed, root)
 		}
 	}
 

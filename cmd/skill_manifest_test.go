@@ -292,17 +292,15 @@ func TestSyncResourceFromDirRepairsInvalidSkillManifestName(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	var txns []installTxn
-	output := captureStdout(t, func() {
-		var err error
-		txns, err = syncResourceFromDir(agentsDir, KindSkill, tmpDir, Resource{
-			Name: "design",
-			Path: "remote-skill",
-		})
-		if err != nil {
-			t.Fatalf("syncResourceFromDir: %v", err)
-		}
-	})
+	var errBuf bytes.Buffer
+	txns, err := syncResourceFromDirContext(t.Context(), agentsDir, KindSkill, tmpDir, Resource{
+		Name: "design",
+		Path: "remote-skill",
+	}, &errBuf)
+	if err != nil {
+		t.Fatalf("syncResourceFromDir: %v", err)
+	}
+	output := errBuf.String()
 	if err := commitAll(txns); err != nil {
 		t.Fatalf("commitAll: %v", err)
 	}
@@ -337,17 +335,15 @@ func TestSyncResourceFromDirRepairsBOMPrefixedSkillManifestName(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	var txns []installTxn
-	output := captureStdout(t, func() {
-		var err error
-		txns, err = syncResourceFromDir(agentsDir, KindSkill, tmpDir, Resource{
-			Name: "design",
-			Path: "remote-skill",
-		})
-		if err != nil {
-			t.Fatalf("syncResourceFromDir: %v", err)
-		}
-	})
+	var errBuf bytes.Buffer
+	txns, err := syncResourceFromDirContext(t.Context(), agentsDir, KindSkill, tmpDir, Resource{
+		Name: "design",
+		Path: "remote-skill",
+	}, &errBuf)
+	if err != nil {
+		t.Fatalf("syncResourceFromDir: %v", err)
+	}
+	output := errBuf.String()
 	if err := commitAll(txns); err != nil {
 		t.Fatalf("commitAll: %v", err)
 	}
@@ -385,17 +381,15 @@ func TestSyncResourceFromDirRepairsQuotedSkillManifestNameKey(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	var txns []installTxn
-	output := captureStdout(t, func() {
-		var err error
-		txns, err = syncResourceFromDir(agentsDir, KindSkill, tmpDir, Resource{
-			Name: "design",
-			Path: "remote-skill",
-		})
-		if err != nil {
-			t.Fatalf("syncResourceFromDir: %v", err)
-		}
-	})
+	var errBuf bytes.Buffer
+	txns, err := syncResourceFromDirContext(t.Context(), agentsDir, KindSkill, tmpDir, Resource{
+		Name: "design",
+		Path: "remote-skill",
+	}, &errBuf)
+	if err != nil {
+		t.Fatalf("syncResourceFromDir: %v", err)
+	}
+	output := errBuf.String()
 	if err := commitAll(txns); err != nil {
 		t.Fatalf("commitAll: %v", err)
 	}
@@ -625,18 +619,16 @@ func TestSyncLocalResourceMirrorsAndRepairsInvalidSkill(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	var txns []installTxn
-	output := captureStdout(t, func() {
-		var err error
-		txns, err = syncLocalResource(agentsDir, KindSkill, Resource{
-			Name:      "design",
-			LocalPath: srcRoot,
-			Path:      "local-skill",
-		})
-		if err != nil {
-			t.Fatalf("syncLocalResource: %v", err)
-		}
-	})
+	var errBuf bytes.Buffer
+	txns, err := syncLocalResourceContext(t.Context(), agentsDir, KindSkill, Resource{
+		Name:      "design",
+		LocalPath: srcRoot,
+		Path:      "local-skill",
+	}, &errBuf)
+	if err != nil {
+		t.Fatalf("syncLocalResource: %v", err)
+	}
+	output := errBuf.String()
 	if err := commitAll(txns); err != nil {
 		t.Fatalf("commitAll: %v", err)
 	}
@@ -1423,7 +1415,7 @@ func TestSyncResourceFromDirForgetsTrackerOnInstallFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenFile: %v", err)
 	}
-	defer lockFile.Close()
+	defer func() { _ = lockFile.Close() }()
 
 	tracker := newSkillManifestCollisionTracker()
 
@@ -1445,9 +1437,7 @@ func TestSyncResourceFromDirForgetsTrackerOnInstallFailure(t *testing.T) {
 
 func TestAddAllKindsRejectsCollidingSanitizedSkillManifestNames(t *testing.T) {
 	tmpDir := t.TempDir()
-	origAgentsDir := agentsDir
-	agentsDir = t.TempDir()
-	t.Cleanup(func() { agentsDir = origAgentsDir })
+	agentsDir := t.TempDir()
 
 	skill1Dir := filepath.Join(tmpDir, "skill1")
 	if err := os.MkdirAll(skill1Dir, 0755); err != nil {
@@ -1466,7 +1456,8 @@ func TestAddAllKindsRejectsCollidingSanitizedSkillManifestNames(t *testing.T) {
 	}
 
 	cfg := &Config{}
-	err := addAllKinds(cfg, "test/repo", "main", tmpDir)
+	opts := &addOptions{root: &rootOptions{agentsDir: agentsDir, quiet: true}}
+	err := opts.addAllKinds(t.Context(), cfg, "test/repo", "main", tmpDir)
 	if err == nil {
 		t.Fatal("expected addAllKinds collision error, got nil")
 	}
@@ -1476,13 +1467,7 @@ func TestAddAllKindsRejectsCollidingSanitizedSkillManifestNames(t *testing.T) {
 }
 
 func TestSyncDeterministicConvergence(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	origAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = origAgentsDir })
+	agentsDir := setupTestAgentsDir(t)
 
 	localRoot := t.TempDir()
 	// 1. Invalid local skill (will be mirrored and repaired)

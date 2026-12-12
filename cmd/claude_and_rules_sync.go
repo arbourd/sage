@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -88,6 +89,10 @@ func syncClaudeGlobalSkills(agentsDir, home string) error {
 	}
 
 	// Prune stale symlinks that pointed into <agentsDir>/skills/* and are no longer active.
+	activeCanonical := make(map[string]bool, len(active))
+	for name := range active {
+		activeCanonical[canonicalResourceName(name)] = true
+	}
 	existing, err := os.ReadDir(claudeSkills)
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", claudeSkills, err)
@@ -98,7 +103,7 @@ func syncClaudeGlobalSkills(agentsDir, home string) error {
 		if name == "synced" || strings.HasPrefix(name, ".") {
 			continue
 		}
-		if _, ok := active[name]; ok {
+		if activeCanonical[canonicalResourceName(name)] {
 			continue
 		}
 		p := filepath.Join(claudeSkills, name)
@@ -227,7 +232,7 @@ func ensureGitExcludeEntry(repoRoot, pattern string) error {
 		content += "\n"
 	}
 	content += pattern + "\n"
-	return os.WriteFile(excludePath, []byte(content), fileMode)
+	return writeFileAtomic(excludePath, []byte(content), fileMode)
 }
 
 type scopedRule struct {
@@ -323,7 +328,7 @@ func renderAntigravityScopedRule(r scopedRule) []byte {
 
 // syncScopedRules mirrors glob-scoped rules from <agentsDir>/rules/*.md into:
 //   - ~/.claude/rules/*.md (native Claude Code `paths:` rules)
-//   - ~/.gemini/config/plugins/sage-agents/rules/*.md (native AGY `trigger: glob` rules)
+//   - ~/.gemini/config/plugins/<SAGE_GEMINI_PLUGIN>/rules/*.md (native Gemini/AGY `trigger: glob` rules)
 //
 // Each destination keeps a `.sage-rules.json` manifest so removed upstream rules
 // are pruned without ever touching user-authored rule files.
@@ -337,13 +342,28 @@ func syncScopedRules(agentsDir, home string) error {
 		return fmt.Errorf("reading %s: %w", srcDir, err)
 	}
 
+	realAgentsDir, err := filepath.EvalSymlinks(agentsDir)
+	if err != nil {
+		realAgentsDir = agentsDir
+	}
+	if !linksInside(srcDir, realAgentsDir) {
+		return nil
+	}
+
 	var rules []scopedRule
 	for _, e := range entries {
 		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".md") || strings.EqualFold(e.Name(), "README.md") {
 			continue
 		}
-		data, rerr := os.ReadFile(filepath.Join(srcDir, e.Name()))
+		if _, err := validateResourceName(e.Name()); err != nil {
+			continue
+		}
+		src := filepath.Join(srcDir, e.Name())
+		data, rerr := readContainedFile(agentsDir, src, maxConfigFileBytes)
 		if rerr != nil {
+			if errors.Is(rerr, errPathEscapesRoot) {
+				continue
+			}
 			return fmt.Errorf("reading %s: %w", e.Name(), rerr)
 		}
 		if rule, ok := parseScopedRule(e.Name(), data); ok {
@@ -358,8 +378,12 @@ func syncScopedRules(agentsDir, home string) error {
 		}
 	}
 
-	agyPluginDir := filepath.Join(home, ".gemini", "config", "plugins", "sage-agents")
-	if dirExists(agyPluginDir) {
+	pluginsRoot := filepath.Join(home, ".gemini", "config", "plugins")
+	if dirExists(pluginsRoot) || strings.TrimSpace(os.Getenv("SAGE_GEMINI_PLUGIN")) != "" {
+		agyPluginDir, err := resolveGeminiPluginDir(home)
+		if err != nil {
+			return err
+		}
 		if err := mirrorScopedRulesInto(filepath.Join(agyPluginDir, "rules"), rules, renderAntigravityScopedRule); err != nil {
 			return err
 		}
@@ -373,22 +397,29 @@ func mirrorScopedRulesInto(dstDir string, rules []scopedRule, render func(scoped
 	}
 	manifestPath := filepath.Join(dstDir, ruleMirrorManifest)
 	var prev ruleMirrorState
-	if raw, err := os.ReadFile(manifestPath); err == nil {
+	if raw, err := readBoundedFile(manifestPath, maxConfigFileBytes); err == nil {
 		_ = json.Unmarshal(raw, &prev)
 	}
 
-	current := make(map[string]bool, len(rules))
+	currentCanonical := make(map[string]bool, len(rules))
 	names := make([]string, 0, len(rules))
 	for _, r := range rules {
-		current[r.Name] = true
+		currentCanonical[canonicalResourceName(r.Name)] = true
 		names = append(names, r.Name)
 		if err := writeFileAtomic(filepath.Join(dstDir, r.Name), render(r), fileMode); err != nil {
 			return err
 		}
 	}
 	for _, oldName := range prev.Files {
-		if !current[oldName] {
-			_ = os.Remove(filepath.Join(dstDir, oldName))
+		if !currentCanonical[canonicalResourceName(oldName)] {
+			if _, err := validateResourceName(oldName); err != nil {
+				continue
+			}
+			target := filepath.Join(dstDir, oldName)
+			if err := checkNoSymlinkAncestors(dstDir, target); err != nil {
+				continue
+			}
+			_ = os.Remove(target)
 		}
 	}
 	sort.Strings(names)

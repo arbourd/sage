@@ -5,7 +5,7 @@ name: Release
 # only from a pushed `v*` tag: never from a local worktree, and never by hand.
 on:
   push:
-    branches: [master]
+    branches: [main, master]
     tags: ['v*']
   pull_request:
 

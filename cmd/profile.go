@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,14 +17,6 @@ import (
 )
 
 const profileManagedMarkerFile = ".sage-profile-links"
-
-var (
-	profileJSON    bool
-	profilePreview bool
-	profileAuto    bool
-	profileGlobal  bool
-	profileQuiet   bool
-)
 
 // ProfileDiffEntry describes one resource link or prune operation during
 // `sage profile use` or `sage profile clear`.
@@ -84,10 +77,12 @@ type ProfileDetectReport struct {
 	Matches          []ProfileDetectionMatch `json:"matches"`
 }
 
-var profileCmd = &cobra.Command{
-	Use:   "profile",
-	Short: "Manage profile-scoped skill and agent loading",
-	Long: `Manage profile-scoped skill and agent loading across global (~/.agents)
+func newProfileCmd(root *rootOptions) *cobra.Command {
+	profileCmd := &cobra.Command{
+		Use:     "profile",
+		Aliases: []string{"profiles"},
+		Short:   "Manage profile-scoped skill and agent loading",
+		Long: `Manage profile-scoped skill and agent loading across global (~/.agents)
 and project-local (./.agents) workspaces.
 
 Examples:
@@ -97,272 +92,303 @@ Examples:
   sage profile use game-dev --preview
   sage profile use --auto
   sage profile use core --global`,
-}
+	}
 
-var profileListCmd = &cobra.Command{
-	Use:   "list",
-	Short: "List all available profiles and their resource counts",
-	Args:  cobra.NoArgs,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		globalDir := resolveGlobalAgentsDir()
-		globalCfg, err := LoadConfig(globalDir)
-		if err != nil {
-			return err
-		}
-		localCfg, _ := LoadConfig(".agents")
-
-		entries := buildProfileListEntries(globalCfg, localCfg)
-		out := cmd.OutOrStdout()
-		if profileJSON {
-			return writeJSON(out, entries)
-		}
-		if len(entries) == 0 {
-			fmt.Fprintln(out, "No profiles defined in manifest.")
-			return nil
-		}
-
-		w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(w, "PROFILE\tINCLUDES\tSKILLS\tAGENTS\tACTIVE\tDESCRIPTION")
-		for _, e := range entries {
-			inc := "-"
-			if len(e.Includes) > 0 {
-				inc = strings.Join(e.Includes, ",")
+	var listJSON bool
+	profileListCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List all available profiles and their resource counts",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			globalDir := root.resolveGlobalAgentsDir()
+			globalCfg, err := LoadConfig(globalDir)
+			if err != nil {
+				return err
 			}
-			active := "-"
-			switch {
-			case e.ActiveGlobal && e.ActiveLocal:
-				active = "global,local"
-			case e.ActiveGlobal:
-				active = "global"
-			case e.ActiveLocal:
-				active = "local"
+			localCfg, _ := LoadConfig(".agents")
+
+			entries := buildProfileListEntries(globalCfg, localCfg)
+			out := root.stdout()
+			if listJSON {
+				return writeJSON(out, entries)
 			}
-			fmt.Fprintf(w, "%s\t%s\t%d\t%d\t%s\t%s\n",
-				e.Name, inc, e.SkillsCount, e.AgentsCount, active, e.Description)
-		}
-		return w.Flush()
-	},
-}
-
-var profileShowCmd = &cobra.Command{
-	Use:               "show <profile>",
-	Short:             "Show skills, agents, and detection criteria for a profile",
-	Args:              cobra.ExactArgs(1),
-	ValidArgsFunction: completeProfileNames,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		globalDir := resolveGlobalAgentsDir()
-		cfg, err := LoadConfig(globalDir)
-		if err != nil {
-			return err
-		}
-		validated, err := cfg.ValidateProfiles(args[:1])
-		if err != nil {
-			return err
-		}
-		name := validated[0]
-		spec, _ := lookupProfileSpec(cfg.Profiles, name)
-		expanded := cfg.ExpandProfiles([]string{name})
-
-		report := ProfileShowReport{
-			Name:             name,
-			Description:      spec.Description,
-			Includes:         spec.Includes,
-			ExpandedProfiles: expanded,
-			DetectFiles:      spec.DetectFiles,
-			DetectGrep:       spec.DetectGrep,
-			Skills:           resourceNames(cfg.FilterResourcesByProfiles(KindSkill, []string{name})),
-			Agents:           cfg.ProfileAgentNames([]string{name}),
-			Tasks:            resourceNames(cfg.FilterResourcesByProfiles(KindTask, []string{name})),
-			Memories:         resourceNames(cfg.FilterResourcesByProfiles(KindMemory, []string{name})),
-		}
-
-		out := cmd.OutOrStdout()
-		if profileJSON {
-			return writeJSON(out, report)
-		}
-
-		fmt.Fprintf(out, "Profile: %s\n", report.Name)
-		if report.Description != "" {
-			fmt.Fprintf(out, "  Description: %s\n", report.Description)
-		}
-		if len(report.Includes) > 0 {
-			fmt.Fprintf(out, "  Includes:    %s (expanded: %s)\n", strings.Join(report.Includes, ", "), strings.Join(report.ExpandedProfiles, ", "))
-		}
-		if len(report.DetectFiles) > 0 {
-			fmt.Fprintf(out, "  DetectFiles: %s\n", strings.Join(report.DetectFiles, ", "))
-		}
-		if len(report.DetectGrep) > 0 {
-			fmt.Fprintf(out, "  DetectGrep:  %s\n", strings.Join(report.DetectGrep, ", "))
-		}
-		fmt.Fprintf(out, "  Skills (%d): %s\n", len(report.Skills), strings.Join(report.Skills, ", "))
-		fmt.Fprintf(out, "  Agents (%d): %s\n", len(report.Agents), strings.Join(report.Agents, ", "))
-		return nil
-	},
-}
-
-var profileDetectCmd = &cobra.Command{
-	Use:   "detect [dir]",
-	Short: "Detect matching profiles for a project directory",
-	Args:  cobra.MaximumNArgs(1),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		targetDir := "."
-		if len(args) == 1 {
-			targetDir = args[0]
-		}
-		absDir, err := filepath.Abs(targetDir)
-		if err != nil {
-			absDir = filepath.Clean(targetDir)
-		}
-
-		globalDir := resolveGlobalAgentsDir()
-		cfg, err := LoadConfig(globalDir)
-		if err != nil {
-			return err
-		}
-
-		matches, err := cfg.DetectProfiles(absDir)
-		if err != nil {
-			return err
-		}
-		var matchedNames []string
-		for _, m := range matches {
-			matchedNames = append(matchedNames, m.Profile)
-		}
-		expanded := cfg.ExpandProfiles(matchedNames)
-
-		report := ProfileDetectReport{
-			Directory:        absDir,
-			MatchedProfiles:  matchedNames,
-			ExpandedProfiles: expanded,
-			Matches:          matches,
-		}
-
-		out := cmd.OutOrStdout()
-		if profileJSON {
-			return writeJSON(out, report)
-		}
-		if len(matches) == 0 {
-			fmt.Fprintf(out, "No profiles detected in %s.\n", absDir)
-			return nil
-		}
-		fmt.Fprintf(out, "Detected profiles in %s: %s (expanded: %s)\n",
-			absDir, strings.Join(matchedNames, ", "), strings.Join(expanded, ", "))
-		for _, m := range matches {
-			fmt.Fprintf(out, "  ✓ %-12s (%s)\n", m.Profile, strings.Join(m.Reasons, "; "))
-		}
-		return nil
-	},
-}
-
-var profileUseCmd = &cobra.Command{
-	Use:               "use [<profile>...]",
-	Short:             "Activate one or more profiles in ./.agents (or ~/.agents with --global)",
-	Args:              cobra.ArbitraryArgs,
-	ValidArgsFunction: completeProfileNames,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		globalDir := resolveGlobalAgentsDir()
-		globalCfg, err := LoadConfig(globalDir)
-		if err != nil {
-			return err
-		}
-
-		requested := args
-		if profileAuto {
-			if len(requested) > 0 {
-				return fmt.Errorf("cannot combine positional profile names with --auto")
+			if len(entries) == 0 {
+				_, err := fmt.Fprintln(out, "No profiles defined in manifest.")
+				return err
 			}
-			// If ./.agents/sage.yaml already declares active_profiles, honor it first.
-			if localCfg, lerr := LoadConfig(".agents"); lerr == nil && len(localCfg.ActiveProfiles) > 0 {
-				requested = localCfg.ActiveProfiles
-			} else {
-				matches, derr := globalCfg.DetectProfiles(".")
-				if derr != nil {
-					return derr
+
+			w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+			_, _ = fmt.Fprintln(w, "PROFILE\tINCLUDES\tSKILLS\tAGENTS\tACTIVE\tDESCRIPTION")
+			for _, e := range entries {
+				inc := "-"
+				if len(e.Includes) > 0 {
+					inc = strings.Join(e.Includes, ",")
 				}
-				for _, m := range matches {
-					requested = append(requested, m.Profile)
+				active := "-"
+				switch {
+				case e.ActiveGlobal && e.ActiveLocal:
+					active = "global,local"
+				case e.ActiveGlobal:
+					active = "global"
+				case e.ActiveLocal:
+					active = "local"
 				}
+				_, _ = fmt.Fprintf(w, "%s\t%s\t%d\t%d\t%s\t%s\n",
+					e.Name, inc, e.SkillsCount, e.AgentsCount, active, e.Description)
 			}
-			if len(requested) == 0 {
-				if profileQuiet {
+			return w.Flush()
+		},
+	}
+	profileListCmd.Flags().BoolVar(&listJSON, "json", false, "output as JSON")
+
+	var showJSON bool
+	profileShowCmd := &cobra.Command{
+		Use:               "show <profile>",
+		Short:             "Show skills, agents, and detection criteria for a profile",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeProfileNames(root),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			globalDir := root.resolveGlobalAgentsDir()
+			cfg, err := LoadConfig(globalDir)
+			if err != nil {
+				return err
+			}
+			validated, err := cfg.ValidateProfiles(args[:1])
+			if err != nil {
+				return err
+			}
+			name := validated[0]
+			spec, _ := lookupProfileSpec(cfg.Profiles, name)
+			expanded := cfg.ExpandProfiles([]string{name})
+
+			report := ProfileShowReport{
+				Name:             name,
+				Description:      spec.Description,
+				Includes:         spec.Includes,
+				ExpandedProfiles: expanded,
+				DetectFiles:      spec.DetectFiles,
+				DetectGrep:       spec.DetectGrep,
+				Skills:           resourceNames(cfg.FilterResourcesByProfiles(KindSkill, []string{name})),
+				Agents:           cfg.ProfileAgentNames([]string{name}),
+				Tasks:            resourceNames(cfg.FilterResourcesByProfiles(KindTask, []string{name})),
+				Memories:         resourceNames(cfg.FilterResourcesByProfiles(KindMemory, []string{name})),
+			}
+
+			out := root.stdout()
+			if showJSON {
+				return writeJSON(out, report)
+			}
+
+			_, _ = fmt.Fprintf(out, "Profile: %s\n", report.Name)
+			if report.Description != "" {
+				_, _ = fmt.Fprintf(out, "  Description: %s\n", report.Description)
+			}
+			if len(report.Includes) > 0 {
+				_, _ = fmt.Fprintf(out, "  Includes:    %s (expanded: %s)\n", strings.Join(report.Includes, ", "), strings.Join(report.ExpandedProfiles, ", "))
+			}
+			if len(report.DetectFiles) > 0 {
+				_, _ = fmt.Fprintf(out, "  DetectFiles: %s\n", strings.Join(report.DetectFiles, ", "))
+			}
+			if len(report.DetectGrep) > 0 {
+				_, _ = fmt.Fprintf(out, "  DetectGrep:  %s\n", strings.Join(report.DetectGrep, ", "))
+			}
+			_, _ = fmt.Fprintf(out, "  Skills (%d): %s\n", len(report.Skills), strings.Join(report.Skills, ", "))
+			_, _ = fmt.Fprintf(out, "  Agents (%d): %s\n", len(report.Agents), strings.Join(report.Agents, ", "))
+			return nil
+		},
+	}
+	profileShowCmd.Flags().BoolVar(&showJSON, "json", false, "output as JSON")
+
+	var detectJSON bool
+	profileDetectCmd := &cobra.Command{
+		Use:   "detect [dir]",
+		Short: "Detect matching profiles for a project directory",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			targetDir := "."
+			if len(args) == 1 {
+				targetDir = args[0]
+			}
+			absDir, err := filepath.Abs(targetDir)
+			if err != nil {
+				absDir = filepath.Clean(targetDir)
+			}
+
+			globalDir := root.resolveGlobalAgentsDir()
+			cfg, err := LoadConfig(globalDir)
+			if err != nil {
+				return err
+			}
+
+			matches, err := cfg.DetectProfiles(absDir)
+			if err != nil {
+				return err
+			}
+			var matchedNames []string
+			for _, m := range matches {
+				matchedNames = append(matchedNames, m.Profile)
+			}
+			expanded := cfg.ExpandProfiles(matchedNames)
+
+			report := ProfileDetectReport{
+				Directory:        absDir,
+				MatchedProfiles:  matchedNames,
+				ExpandedProfiles: expanded,
+				Matches:          matches,
+			}
+
+			out := root.stdout()
+			if detectJSON {
+				return writeJSON(out, report)
+			}
+			if len(matches) == 0 {
+				_, err := fmt.Fprintf(out, "No profiles detected in %s.\n", absDir)
+				return err
+			}
+			_, _ = fmt.Fprintf(out, "Detected profiles in %s: %s (expanded: %s)\n",
+				absDir, strings.Join(matchedNames, ", "), strings.Join(expanded, ", "))
+			for _, m := range matches {
+				_, _ = fmt.Fprintf(out, "  ✓ %-12s (%s)\n", m.Profile, strings.Join(m.Reasons, "; "))
+			}
+			return nil
+		},
+	}
+	profileDetectCmd.Flags().BoolVar(&detectJSON, "json", false, "output as JSON")
+
+	var useAuto bool
+	var useGlobal bool
+	var usePreview bool
+	var useJSON bool
+	profileUseCmd := &cobra.Command{
+		Use:               "use [<profile>...]",
+		Short:             "Activate one or more profiles in ./.agents (or ~/.agents with --global)",
+		Args:              cobra.ArbitraryArgs,
+		ValidArgsFunction: completeProfileNames(root),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			globalDir := root.resolveGlobalAgentsDir()
+			globalCfg, err := LoadConfig(globalDir)
+			if err != nil {
+				return err
+			}
+
+			requested := args
+			if useAuto {
+				if len(requested) > 0 {
+					return usageErrorf("cannot combine positional profile names with --auto")
+				}
+				// If ./.agents/sage.yaml already declares active_profiles, honor it first.
+				if localCfg, lerr := LoadConfig(".agents"); lerr == nil && len(localCfg.ActiveProfiles) > 0 {
+					requested = localCfg.ActiveProfiles
+				} else {
+					matches, derr := globalCfg.DetectProfiles(".")
+					if derr != nil {
+						return derr
+					}
+					for _, m := range matches {
+						requested = append(requested, m.Profile)
+					}
+				}
+				if len(requested) == 0 {
+					if useJSON {
+						return writeJSON(root.stdout(), ProfileUseReport{
+							Scope:     "local",
+							AgentsDir: ".agents",
+							Preview:   usePreview,
+							Changes:   []ProfileDiffEntry{},
+						})
+					}
+					if root.isQuiet() {
+						return nil
+					}
+					if usePreview {
+						_, err := fmt.Fprintln(root.stdout(), "No matching profiles detected for current directory.")
+						return err
+					}
+					root.infoln("No matching profiles detected for current directory.")
 					return nil
 				}
-				if profileJSON {
-					return writeJSON(cmd.OutOrStdout(), ProfileUseReport{
-						Scope:     "local",
-						AgentsDir: ".agents",
-						Preview:   profilePreview,
-						Changes:   []ProfileDiffEntry{},
-					})
-				}
-				fmt.Fprintln(cmd.OutOrStdout(), "No matching profiles detected for current directory.")
-				return nil
 			}
-		}
 
-		validated, err := globalCfg.ValidateProfiles(requested)
-		if err != nil {
-			return err
-		}
+			validated, err := globalCfg.ValidateProfiles(requested)
+			if err != nil {
+				return err
+			}
 
-		if profileGlobal {
-			return executeGlobalProfileUse(globalDir, globalCfg, validated, profilePreview, profileJSON, profileQuiet, cmd.OutOrStdout())
-		}
-		targetLocalDir := ".agents"
-		if cmd.Root().PersistentFlags().Changed("agents-dir") && !isGlobalAgentsDir(agentsDir) {
-			targetLocalDir = agentsDir
-		}
-		return executeLocalProfileUse(globalDir, globalCfg, targetLocalDir, validated, profilePreview, profileJSON, profileQuiet, cmd.OutOrStdout())
-	},
-}
+			reportOut := root.stderr()
+			if useJSON || usePreview {
+				reportOut = root.stdout()
+			}
+			quiet := root.isQuiet()
+			if usePreview {
+				quiet = false
+			}
 
-var profileClearCmd = &cobra.Command{
-	Use:   "clear",
-	Short: "Clear active profiles in ./.agents (or restore all global resources with --global)",
-	Args:  cobra.NoArgs,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		globalDir := resolveGlobalAgentsDir()
-		globalCfg, err := LoadConfig(globalDir)
-		if err != nil {
-			return err
-		}
-		if profileGlobal {
-			return executeGlobalProfileClear(globalDir, globalCfg, profilePreview, profileJSON, cmd.OutOrStdout())
-		}
-		targetLocalDir := ".agents"
-		if cmd.Root().PersistentFlags().Changed("agents-dir") && !isGlobalAgentsDir(agentsDir) {
-			targetLocalDir = agentsDir
-		}
-		return executeLocalProfileClear(targetLocalDir, profilePreview, profileJSON, cmd.OutOrStdout())
-	},
-}
+			if useGlobal {
+				return executeGlobalProfileUse(globalDir, globalCfg, validated, usePreview, useJSON, quiet, reportOut)
+			}
+			targetLocalDir := ".agents"
+			if cmd.Root().PersistentFlags().Changed("agents-dir") && !isGlobalAgentsDir(root.agentsDir) {
+				targetLocalDir = root.agentsDir
+			}
+			return executeLocalProfileUse(globalDir, globalCfg, targetLocalDir, validated, usePreview, useJSON, quiet, reportOut)
+		},
+	}
+	profileUseCmd.Flags().BoolVar(&useAuto, "auto", false, "auto-detect profiles from current directory or .agents/sage.yaml")
+	profileUseCmd.Flags().BoolVar(&useGlobal, "global", false, "apply profile filter to global ~/.agents instead of ./.agents")
+	profileUseCmd.Flags().BoolVarP(&usePreview, "preview", "n", false, "show link/prune changes without modifying disk")
+	profileUseCmd.Flags().BoolVar(&useJSON, "json", false, "output report as JSON")
 
-var profileInitHookCmd = &cobra.Command{
-	Use:   "init-hook",
-	Short: "Install a git post-checkout hook for automatic Orca worktree profile materialization",
-	Args:  cobra.NoArgs,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		return installGitPostCheckoutHook(".", profilePreview, profileJSON, cmd.OutOrStdout())
-	},
-}
+	var clearGlobal bool
+	var clearPreview bool
+	var clearJSON bool
+	profileClearCmd := &cobra.Command{
+		Use:   "clear",
+		Short: "Clear active profiles in ./.agents (or restore all global resources with --global)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			globalDir := root.resolveGlobalAgentsDir()
+			globalCfg, err := LoadConfig(globalDir)
+			if err != nil {
+				return err
+			}
+			reportOut := root.stderr()
+			if clearJSON || clearPreview {
+				reportOut = root.stdout()
+			}
+			quiet := root.isQuiet() && !clearPreview
+			if clearGlobal {
+				return executeGlobalProfileClearQuiet(globalDir, globalCfg, clearPreview, clearJSON, quiet, reportOut)
+			}
+			targetLocalDir := ".agents"
+			if cmd.Root().PersistentFlags().Changed("agents-dir") && !isGlobalAgentsDir(root.agentsDir) {
+				targetLocalDir = root.agentsDir
+			}
+			return executeLocalProfileClearQuiet(targetLocalDir, clearPreview, clearJSON, quiet, reportOut)
+		},
+	}
+	profileClearCmd.Flags().BoolVar(&clearGlobal, "global", false, "clear global profile filter and restore all catalog resources")
+	profileClearCmd.Flags().BoolVarP(&clearPreview, "preview", "n", false, "show changes without modifying disk")
+	profileClearCmd.Flags().BoolVar(&clearJSON, "json", false, "output report as JSON")
 
-func init() {
-	profileListCmd.Flags().BoolVar(&profileJSON, "json", false, "output as JSON")
-	profileShowCmd.Flags().BoolVar(&profileJSON, "json", false, "output as JSON")
-	profileDetectCmd.Flags().BoolVar(&profileJSON, "json", false, "output as JSON")
-
-	profileUseCmd.Flags().BoolVar(&profileAuto, "auto", false, "auto-detect profiles from current directory or .agents/sage.yaml")
-	profileUseCmd.Flags().BoolVar(&profileGlobal, "global", false, "apply profile filter to global ~/.agents instead of ./.agents")
-	profileUseCmd.Flags().BoolVarP(&profilePreview, "preview", "n", false, "show link/prune changes without modifying disk")
-	profileUseCmd.Flags().BoolVar(&profileJSON, "json", false, "output report as JSON")
-	profileUseCmd.Flags().BoolVarP(&profileQuiet, "quiet", "q", false, "suppress non-error output")
-
-	profileClearCmd.Flags().BoolVar(&profileGlobal, "global", false, "clear global profile filter and restore all catalog resources")
-	profileClearCmd.Flags().BoolVarP(&profilePreview, "preview", "n", false, "show changes without modifying disk")
-	profileClearCmd.Flags().BoolVar(&profileJSON, "json", false, "output report as JSON")
-
-	profileInitHookCmd.Flags().BoolVarP(&profilePreview, "preview", "n", false, "preview hook installation without writing")
-	profileInitHookCmd.Flags().BoolVar(&profileJSON, "json", false, "output as JSON")
+	var hookPreview bool
+	var hookJSON bool
+	profileInitHookCmd := &cobra.Command{
+		Use:   "init-hook",
+		Short: "Install a git post-checkout hook for automatic worktree profile materialization",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			reportOut := root.stderr()
+			if hookJSON || hookPreview {
+				reportOut = root.stdout()
+			}
+			if root.isQuiet() && !hookJSON && !hookPreview {
+				reportOut = io.Discard
+			}
+			return installGitPostCheckoutHookContext(cmd.Context(), ".", hookPreview, hookJSON, reportOut)
+		},
+	}
+	profileInitHookCmd.Flags().BoolVarP(&hookPreview, "preview", "n", false, "preview hook installation without writing")
+	profileInitHookCmd.Flags().BoolVar(&hookJSON, "json", false, "output as JSON")
 
 	profileCmd.AddCommand(
 		profileListCmd,
@@ -372,18 +398,7 @@ func init() {
 		profileClearCmd,
 		profileInitHookCmd,
 	)
-	rootCmd.AddCommand(profileCmd)
-}
-
-func resolveGlobalAgentsDir() string {
-	if !localFlag && agentsDir != "" && agentsDir != ".agents" && isGlobalAgentsDir(agentsDir) {
-		return agentsDir
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return agentsDir
-	}
-	return filepath.Join(home, ".agents")
+	return profileCmd
 }
 
 // resourceActive reports whether r of kind belongs to the active resource set.
@@ -397,19 +412,6 @@ func resourceActive(kind ResourceKind, r Resource, expanded []string) bool {
 		return true
 	}
 	return kind == KindCommand && len(r.Profiles) == 0
-}
-
-// filterActiveResources returns the resources of kind in the active set for
-// requested profiles, using resourceActive's command rule.
-func (c *Config) filterActiveResources(kind ResourceKind, requested []string) []Resource {
-	expanded := c.ExpandProfiles(requested)
-	var out []Resource
-	for _, r := range c.Resources(kind) {
-		if resourceActive(kind, r, expanded) {
-			out = append(out, r)
-		}
-	}
-	return out
 }
 
 func catalogRoot(baseAgentsDir string) string {
@@ -628,6 +630,10 @@ func executeGlobalProfileUse(globalDir string, cfg *Config, profiles []string, p
 }
 
 func executeGlobalProfileClear(globalDir string, cfg *Config, preview, asJSON bool, out io.Writer) error {
+	return executeGlobalProfileClearQuiet(globalDir, cfg, preview, asJSON, false, out)
+}
+
+func executeGlobalProfileClearQuiet(globalDir string, cfg *Config, preview, asJSON, quiet bool, out io.Writer) error {
 	allProfiles := cfg.KnownProfiles()
 	cfg.ActiveProfiles = allProfiles
 	report, err := reconcileGlobalActiveProfiles(globalDir, cfg, preview)
@@ -642,7 +648,7 @@ func executeGlobalProfileClear(globalDir string, cfg *Config, preview, asJSON bo
 			return err
 		}
 	}
-	return renderProfileUseReport(out, report, asJSON, false)
+	return renderProfileUseReport(out, report, asJSON, quiet)
 }
 
 func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir string, profiles []string, preview, asJSON, quiet bool, out io.Writer) error {
@@ -662,10 +668,17 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 	}
 
 	desired := make(map[string]Resource) // "<kind>:<name>" -> Resource
+	activeByKind := make(map[ResourceKind][]Resource, len(allResourceKinds))
+	expandedSet := profileSet(expanded)
 	for _, kind := range allResourceKinds {
-		for _, r := range globalCfg.filterActiveResources(kind, profiles) {
-			desired[string(kind)+":"+r.Name] = r
+		var list []Resource
+		for _, r := range globalCfg.Resources(kind) {
+			if resourceMatchesProfileSet(r, expandedSet) || (kind == KindCommand && len(r.Profiles) == 0) {
+				list = append(list, r)
+				desired[string(kind)+":"+r.Name] = r
+			}
 		}
+		activeByKind[kind] = list
 	}
 
 	previouslyManaged := readProfileManagedMarker(absLocalDir)
@@ -673,7 +686,7 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 
 	// 1. Link desired resources.
 	for _, kind := range allResourceKinds {
-		for _, r := range globalCfg.filterActiveResources(kind, profiles) {
+		for _, r := range activeByKind[kind] {
 			key := string(kind) + ":" + r.Name
 			nextManaged = append(nextManaged, key)
 
@@ -734,17 +747,47 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 
 	// 1b. Link standalone .md agents declared in ProfileSpec.Agents from <globalDir>/agents/<name>.md.
 	for _, agentName := range globalCfg.ProfileAgentNames(profiles) {
+		if _, err := validateResourceName(agentName); err != nil {
+			report.Skipped++
+			report.Changes = append(report.Changes, ProfileDiffEntry{
+				Action:  "skip",
+				Kind:    KindAgent,
+				Name:    agentName,
+				Warning: err.Error(),
+			})
+			continue
+		}
 		key := "agent-md:" + agentName
 		if _, isDirAgent := desired[string(KindAgent)+":"+agentName]; isDirAgent {
 			continue
 		}
-		srcMD := filepath.Join(globalDir, "agents", agentName+".md")
+		srcMD, serr := containedResourceDestination(globalDir, KindAgent, agentName+".md")
+		if serr != nil {
+			report.Skipped++
+			report.Changes = append(report.Changes, ProfileDiffEntry{
+				Action:  "skip",
+				Kind:    KindAgent,
+				Name:    agentName,
+				Warning: serr.Error(),
+			})
+			continue
+		}
 		if _, serr := os.Stat(srcMD); serr != nil {
+			continue
+		}
+		dstMD, derr := containedResourceDestination(absLocalDir, KindAgent, agentName+".md")
+		if derr != nil {
+			report.Skipped++
+			report.Changes = append(report.Changes, ProfileDiffEntry{
+				Action:  "skip",
+				Kind:    KindAgent,
+				Name:    agentName,
+				Warning: derr.Error(),
+			})
 			continue
 		}
 		desired[key] = Resource{Name: agentName}
 		nextManaged = append(nextManaged, key)
-		dstMD := filepath.Join(absLocalDir, "agents", agentName+".md")
 		if fi, lerr := os.Lstat(dstMD); lerr == nil {
 			if fi.Mode()&os.ModeSymlink != 0 && sameSymlinkTarget(dstMD, srcMD) {
 				report.Unchanged++
@@ -825,6 +868,10 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 }
 
 func executeLocalProfileClear(localAgentsDir string, preview, asJSON bool, out io.Writer) error {
+	return executeLocalProfileClearQuiet(localAgentsDir, preview, asJSON, false, out)
+}
+
+func executeLocalProfileClearQuiet(localAgentsDir string, preview, asJSON, quiet bool, out io.Writer) error {
 	absLocalDir, err := filepath.Abs(localAgentsDir)
 	if err != nil {
 		absLocalDir = filepath.Clean(localAgentsDir)
@@ -873,7 +920,7 @@ func executeLocalProfileClear(localAgentsDir string, preview, asJSON bool, out i
 		removeLocalClaudeSkillsBridge(absLocalDir)
 	}
 
-	return renderProfileUseReport(out, report, asJSON, false)
+	return renderProfileUseReport(out, report, asJSON, quiet)
 }
 
 func resolveManagedKeyDestination(absLocalDir, key string) (ResourceKind, string, string, error) {
@@ -892,8 +939,8 @@ func resolveManagedKeyDestination(absLocalDir, key string) (ResourceKind, string
 	return kind, name, dst, err
 }
 
-func runLocalProfileSync(localAgentsDir string, localCfg *Config, preview, asJSON bool, out io.Writer) error {
-	globalDir := resolveGlobalAgentsDir()
+func runLocalProfileSync(root *rootOptions, localAgentsDir string, localCfg *Config, preview, asJSON bool) error {
+	globalDir := root.resolveGlobalAgentsDir()
 	globalCfg, err := LoadConfig(globalDir)
 	if err != nil {
 		return err
@@ -902,7 +949,12 @@ func runLocalProfileSync(localAgentsDir string, localCfg *Config, preview, asJSO
 	if err != nil {
 		return err
 	}
-	return executeLocalProfileUse(globalDir, globalCfg, localAgentsDir, validated, preview, asJSON, false, out)
+	out := root.stderr()
+	if asJSON || preview {
+		out = root.stdout()
+	}
+	quiet := root.isQuiet() && !preview
+	return executeLocalProfileUse(globalDir, globalCfg, localAgentsDir, validated, preview, asJSON, quiet, out)
 }
 
 func sameSymlinkTarget(linkPath, wantTarget string) bool {
@@ -966,10 +1018,10 @@ func renderProfileUseReport(out io.Writer, report ProfileUseReport, asJSON, quie
 		prefix = "Preview"
 	}
 	if len(report.Requested) == 0 {
-		fmt.Fprintf(out, "%s profile clear in %s (%s): -%d pruned\n",
+		_, _ = fmt.Fprintf(out, "%s profile clear in %s (%s): -%d pruned\n",
 			prefix, report.AgentsDir, report.Scope, report.Pruned)
 	} else {
-		fmt.Fprintf(out, "%s profiles [%s] (expanded: %s) in %s (%s): +%d linked, -%d pruned, =%d unchanged",
+		_, _ = fmt.Fprintf(out, "%s profiles [%s] (expanded: %s) in %s (%s): +%d linked, -%d pruned, =%d unchanged",
 			prefix,
 			strings.Join(report.Requested, ", "),
 			strings.Join(report.ExpandedProfiles, ", "),
@@ -980,18 +1032,18 @@ func renderProfileUseReport(out io.Writer, report ProfileUseReport, asJSON, quie
 			report.Unchanged,
 		)
 		if report.Skipped > 0 {
-			fmt.Fprintf(out, ", !%d skipped", report.Skipped)
+			_, _ = fmt.Fprintf(out, ", !%d skipped", report.Skipped)
 		}
-		fmt.Fprintln(out)
+		_, _ = fmt.Fprintln(out)
 	}
 	for _, c := range report.Changes {
 		switch c.Action {
 		case "prune":
-			fmt.Fprintf(out, "  - %s %s\n", c.Kind, c.Name)
+			_, _ = fmt.Fprintf(out, "  - %s %s\n", c.Kind, c.Name)
 		case "skip":
-			fmt.Fprintf(out, "  ! %s %s (%s)\n", c.Kind, c.Name, c.Warning)
+			_, _ = fmt.Fprintf(out, "  ! %s %s (%s)\n", c.Kind, c.Name, c.Warning)
 		default:
-			fmt.Fprintf(out, "  + %s %s\n", c.Kind, c.Name)
+			_, _ = fmt.Fprintf(out, "  + %s %s\n", c.Kind, c.Name)
 		}
 	}
 	return nil
@@ -1054,30 +1106,35 @@ func writeJSON(out io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
-func completeProfileNames(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-	cfg, err := LoadConfig(resolveGlobalAgentsDir())
-	if err != nil {
-		return nil, cobra.ShellCompDirectiveNoFileComp
-	}
-	var out []string
-	prefix := strings.ToLower(strings.TrimSpace(toComplete))
-	for _, name := range cfg.KnownProfiles() {
-		if slices.Contains(args, name) {
-			continue
+func completeProfileNames(root *rootOptions) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
+	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		cfg, err := LoadConfig(root.resolveGlobalAgentsDir())
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
-		if prefix == "" || strings.HasPrefix(name, prefix) {
-			out = append(out, name)
+		var out []string
+		prefix := strings.ToLower(strings.TrimSpace(toComplete))
+		for _, name := range cfg.KnownProfiles() {
+			if slices.Contains(args, name) {
+				continue
+			}
+			if prefix == "" || strings.HasPrefix(name, prefix) {
+				out = append(out, name)
+			}
 		}
+		return out, cobra.ShellCompDirectiveNoFileComp
 	}
-	return out, cobra.ShellCompDirectiveNoFileComp
 }
 
 const sageHookStartMarker = "# >>> sage profile post-checkout >>>"
 const sageHookEndMarker = "# <<< sage profile post-checkout <<<"
 
-func installGitPostCheckoutHook(repoDir string, preview, asJSON bool, out io.Writer) error {
+func installGitPostCheckoutHookContext(ctx context.Context, repoDir string, preview, asJSON bool, out io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	gitCommonDir := filepath.Join(repoDir, ".git")
-	if outBytes, err := exec.Command("git", "-C", repoDir, "rev-parse", "--git-common-dir").Output(); err == nil {
+	if outBytes, err := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "--git-common-dir").Output(); err == nil {
 		resolved := strings.TrimSpace(string(outBytes))
 		if resolved != "" {
 			if !filepath.IsAbs(resolved) {
@@ -1087,7 +1144,7 @@ func installGitPostCheckoutHook(repoDir string, preview, asJSON bool, out io.Wri
 		}
 	}
 	if _, err := os.Stat(gitCommonDir); err != nil {
-		return fmt.Errorf("not a git repository: %s", repoDir)
+		return conflictErrorf("not a git repository: %s", repoDir)
 	}
 
 	hookPath := filepath.Join(gitCommonDir, "hooks", "post-checkout")
@@ -1124,9 +1181,9 @@ func installGitPostCheckoutHook(repoDir string, preview, asJSON bool, out io.Wri
 		})
 	}
 	if preview {
-		fmt.Fprintf(out, "Preview post-checkout hook (%s): %s\n", action, hookPath)
-		return nil
+		_, err := fmt.Fprintf(out, "Preview post-checkout hook (%s): %s\n", action, hookPath)
+		return err
 	}
-	fmt.Fprintf(out, "✓ post-checkout hook %s at %s\n", action, hookPath)
-	return nil
+	_, err := fmt.Fprintf(out, "✓ post-checkout hook %s at %s\n", action, hookPath)
+	return err
 }

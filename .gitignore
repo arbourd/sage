@@ -2,8 +2,16 @@
 sage
 sage.exe
 
+# Test and coverage outputs
+*.test
+*.out
+coverage.*
+
 # GoReleaser output
 /dist/
+
+# Sync conflict files
+*.sync-conflict-*
 
 # OS files
 Thumbs.db
@@ -19,3 +27,4 @@ Desktop.ini
 /.worktrees/
 /.gauntlet/
 /.codegraph/
+/.kaizen/

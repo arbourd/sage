@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -79,12 +81,6 @@ func (s syncPlanSummary) Drift() bool {
 // testSwapHook / testCopyFileHook convention used elsewhere in this package.
 var testPreviewClone func(repo, ref string) (string, error)
 
-// buildSyncPlan computes the drift report for every tracked resource without
-// writing anything. Local (symlinked) resources are live; remote resources are
-// cloned at their tracked ref and compared against the installed subtree, with
-// each (repo, ref) cloned at most once. Optional filters narrow the input set
-// (used by `sage sync <selector> --preview`); a resource must pass every
-// filter to appear in the report.
 func localPreviewSource(r Resource) (string, string, error) {
 	resolved, err := resolveLocalPath(r.LocalPath)
 	if err != nil {
@@ -146,7 +142,21 @@ func localPreviewStatus(agentsDir string, kind ResourceKind, r Resource, src str
 	return syncPlanNew, nil
 }
 
+// buildSyncPlan computes the drift report for every tracked resource without
+// writing anything. Local (symlinked) resources are live; remote resources are
+// cloned at their tracked ref and compared against the installed subtree, with
+// each (repo, ref) cloned at most once. Optional filters narrow the input set
+// (used by `sage sync <selector> --preview`); a resource must pass every
+// filter to appear in the report.
 func buildSyncPlan(agentsDir string, cfg *Config, filters ...resourceFilter) ([]syncPlanEntry, syncPlanSummary) {
+	entries, summary, _ := buildSyncPlanContext(context.Background(), agentsDir, cfg, filters...)
+	return entries, summary
+}
+
+func buildSyncPlanContext(ctx context.Context, agentsDir string, cfg *Config, filters ...resourceFilter) ([]syncPlanEntry, syncPlanSummary, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var entries []syncPlanEntry
 	var summary syncPlanSummary
 
@@ -165,8 +175,11 @@ func buildSyncPlan(agentsDir string, cfg *Config, filters ...resourceFilter) ([]
 	}
 	var remote []kindRes
 
-	appendKind := func(kind ResourceKind, rs []Resource) {
+	appendKind := func(kind ResourceKind, rs []Resource) error {
 		for _, r := range rs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if !keep(r) {
 				continue
 			}
@@ -189,11 +202,21 @@ func buildSyncPlan(agentsDir string, cfg *Config, filters ...resourceFilter) ([]
 			}
 			remote = append(remote, kindRes{kind, r})
 		}
+		return nil
 	}
-	appendKind(KindSkill, cfg.Skills)
-	appendKind(KindAgent, cfg.Agents)
-	appendKind(KindTask, cfg.Tasks)
-	appendKind(KindMemory, cfg.Memories)
+	for _, pair := range []struct {
+		kind ResourceKind
+		rs   []Resource
+	}{
+		{KindSkill, cfg.Skills},
+		{KindAgent, cfg.Agents},
+		{KindTask, cfg.Tasks},
+		{KindMemory, cfg.Memories},
+	} {
+		if err := appendKind(pair.kind, pair.rs); err != nil {
+			return nil, summary, err
+		}
+	}
 
 	// Group by (repo, ref) so each repo is cloned at most once.
 	type repoKey struct{ repo, ref string }
@@ -207,15 +230,23 @@ func buildSyncPlan(agentsDir string, cfg *Config, filters ...resourceFilter) ([]
 		groups[k] = append(groups[k], e)
 	}
 
-	clone := cloneRepo
-	if testPreviewClone != nil {
-		clone = testPreviewClone
+	cloneFn := func(repo, ref string) (string, error) {
+		if testPreviewClone != nil {
+			return testPreviewClone(repo, ref)
+		}
+		return cloneRepoContext(ctx, repo, ref)
 	}
 
 	for _, k := range order {
+		if err := ctx.Err(); err != nil {
+			return nil, summary, err
+		}
 		source := redactURL(k.repo)
-		tmpDir, err := clone(k.repo, k.ref)
+		tmpDir, err := cloneFn(k.repo, k.ref)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, summary, err
+			}
 			for _, e := range groups[k] {
 				entries = append(entries, syncPlanEntry{
 					Kind:   e.kind,
@@ -228,10 +259,13 @@ func buildSyncPlan(agentsDir string, cfg *Config, filters ...resourceFilter) ([]
 			continue
 		}
 
-		func() {
-			// Always clean the clone, even if a comparison fails.
-			defer os.RemoveAll(tmpDir)
+		if err := func() error {
+			// Always clean the clone, even if a comparison fails or ctx cancels.
+			defer func() { _ = os.RemoveAll(tmpDir) }()
 			for _, e := range groups[k] {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				entry := syncPlanEntry{Kind: e.kind, Name: e.res.Name, Source: source}
 				status, cerr := compareRemoteResource(agentsDir, e.kind, e.res, tmpDir)
 				if cerr != nil {
@@ -243,10 +277,13 @@ func buildSyncPlan(agentsDir string, cfg *Config, filters ...resourceFilter) ([]
 				}
 				entries = append(entries, entry)
 			}
-		}()
+			return nil
+		}(); err != nil {
+			return nil, summary, err
+		}
 	}
 
-	return entries, summary
+	return entries, summary, nil
 }
 
 // compareRemoteResource resolves a remote resource's source path inside an
@@ -376,7 +413,7 @@ func hashResourceFile(path string) ([sha256.Size]byte, error) {
 	if err != nil {
 		return [sha256.Size]byte{}, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
@@ -389,29 +426,29 @@ func hashResourceFile(path string) ([sha256.Size]byte, error) {
 
 // previewSymbol returns the colored glyph for a status, used as the first
 // column of the preview grid. Color is layered on the glyph+word pair via
-// the word's existing colorStatus, so every line passes the cli-style
+// the word's existing colorStatusFor, so every line passes the cli-style
 // "color is enhancement, never information" rule: the symbol+word pair is
 // legible when color is stripped.
-func previewSymbol(st syncPlanStatus) string {
+func previewSymbol(st syncPlanStatus, useColor bool) string {
 	switch st {
 	case syncPlanChanged:
-		return colorize("●", ansiYellow)
+		return colorizeFor("●", ansiYellow, useColor)
 	case syncPlanNew:
-		return colorize("●", ansiGreen)
+		return colorizeFor("●", ansiGreen, useColor)
 	case syncPlanRemoved:
-		return colorize("●", ansiRed)
+		return colorizeFor("●", ansiRed, useColor)
 	case syncPlanLive:
-		return colorize("●", ansiCyan)
+		return colorizeFor("●", ansiCyan, useColor)
 	case syncPlanIdentical:
-		return colorize("○", ansiDim)
+		return colorizeFor("○", ansiDim, useColor)
 	default:
-		return colorize("●", ansiDim)
+		return colorizeFor("●", ansiDim, useColor)
 	}
 }
 
-// headerRule returns a thin rule sized to the preview's widest data row so
+// previewRule returns a thin rule sized to the preview's widest data row so
 // the header reads as one visual block.
-func previewRule(entries []syncPlanEntry) string {
+func previewRule(entries []syncPlanEntry, useColor bool) string {
 	w := 0
 	for _, e := range entries {
 		n := len(string(e.Status)) + 1 + len(string(e.Kind)) + 1 + len(e.Name) + 3 + len(e.Source) + 1
@@ -428,14 +465,14 @@ func previewRule(entries []syncPlanEntry) string {
 	if w > 120 {
 		w = 120
 	}
-	return colorize(strings.Repeat("─", w), ansiDim)
+	return colorizeFor(strings.Repeat("─", w), ansiDim, useColor)
 }
 
-// printSyncPlan renders the report. One line per resource, then a summary
-// trailer that states the run changed nothing.
-func printSyncPlan(entries []syncPlanEntry, summary syncPlanSummary) {
+// printSyncPlanTo renders the report to out. One line per resource, then a
+// summary trailer that states the run changed nothing.
+func printSyncPlanTo(out io.Writer, entries []syncPlanEntry, summary syncPlanSummary, useColor bool) {
 	if len(entries) == 0 {
-		fmt.Printf("Summary: %d changed, %d identical, %d new, %d removed, %d live. Preview only — nothing changed.\n",
+		_, _ = fmt.Fprintf(out, "Summary: %d changed, %d identical, %d new, %d removed, %d live. Preview only — nothing changed.\n",
 			summary.Changed, summary.Identical, summary.New, summary.Removed, summary.Live)
 		return
 	}
@@ -453,31 +490,31 @@ func printSyncPlan(entries []syncPlanEntry, summary syncPlanSummary) {
 	// pops in a vertical scan (F-pattern), name is the actor, source is context.
 	for _, e := range entries {
 		if e.Err != nil {
-			fmt.Printf("%s %-9s  %-*s  %-*s  %s\n",
-				colorCross(),
-				colorize("failed", ansiRed),
+			_, _ = fmt.Fprintf(out, "%s %-9s  %-*s  %-*s  %s\n",
+				colorCrossFor(useColor),
+				colorizeFor("failed", ansiRed, useColor),
 				kindW, e.Kind,
 				nameW, e.Name,
 				e.Source)
-			fmt.Printf("   %s\n", colorize("↳ "+e.Err.Error(), ansiDim))
+			_, _ = fmt.Fprintf(out, "   %s\n", colorizeFor("↳ "+e.Err.Error(), ansiDim, useColor))
 			continue
 		}
-		fmt.Printf("%s %-9s  %-*s  %-*s  %s\n",
-			previewSymbol(e.Status),
-			colorStatus(e.Status),
+		_, _ = fmt.Fprintf(out, "%s %-9s  %-*s  %-*s  %s\n",
+			previewSymbol(e.Status, useColor),
+			colorStatusFor(e.Status, useColor),
 			kindW, e.Kind,
 			nameW, e.Name,
 			e.Source)
 	}
-	fmt.Println(previewRule(entries))
+	_, _ = fmt.Fprintln(out, previewRule(entries, useColor))
 	if summary.Drift() || summary.Failed > 0 {
-		fmt.Printf("Drift: %d changed · %d new · %d removed", summary.Changed, summary.New, summary.Removed)
+		_, _ = fmt.Fprintf(out, "Drift: %d changed · %d new · %d removed", summary.Changed, summary.New, summary.Removed)
 		if summary.Failed > 0 {
-			fmt.Printf(" · %d failed", summary.Failed)
+			_, _ = fmt.Fprintf(out, " · %d failed", summary.Failed)
 		}
-		fmt.Printf(" — preview only, nothing changed. Run sage sync to apply.\n")
+		_, _ = fmt.Fprintf(out, " — preview only, nothing changed. Run sage sync to apply.\n")
 	} else {
-		fmt.Printf("All up to date: %d identical · %d live — preview only, nothing changed.\n", summary.Identical, summary.Live)
+		_, _ = fmt.Fprintf(out, "All up to date: %d identical · %d live — preview only, nothing changed.\n", summary.Identical, summary.Live)
 	}
 }
 
@@ -508,7 +545,7 @@ type syncPreviewJSONSummary struct {
 	Failed    int `json:"failed"`
 }
 
-func printSyncPlanJSON(entries []syncPlanEntry, summary syncPlanSummary) {
+func printSyncPlanJSONTo(w io.Writer, entries []syncPlanEntry, summary syncPlanSummary) {
 	je := make([]syncPreviewJSONEntry, 0, len(entries))
 	for _, e := range entries {
 		row := syncPreviewJSONEntry{Kind: e.Kind, Name: e.Name, Source: e.Source}
@@ -521,17 +558,10 @@ func printSyncPlanJSON(entries []syncPlanEntry, summary syncPlanSummary) {
 	}
 	out := syncPreviewJSONOutput{
 		Entries: je,
-		Summary: syncPreviewJSONSummary{
-			Changed:   summary.Changed,
-			Identical: summary.Identical,
-			New:       summary.New,
-			Removed:   summary.Removed,
-			Live:      summary.Live,
-			Failed:    summary.Failed,
-		},
-		Drift: summary.Drift(),
+		Summary: syncPreviewJSONSummary(summary),
+		Drift:   summary.Drift(),
 	}
-	enc := json.NewEncoder(os.Stdout)
+	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(out)
 }
@@ -539,14 +569,16 @@ func printSyncPlanJSON(entries []syncPlanEntry, summary syncPlanSummary) {
 // runSyncPreview prints the drift report and returns an error when there is
 // something to do: any drift, or any resource that could not be inspected.
 // It never writes. Optional filters restrict the report to a selection, so
-// drift outside the selection does not affect the exit status. When asJSON is
-// true the report is rendered as stable JSON; otherwise the human table is
-// used.
+// drift outside the selection does not affect the exit status.
 func runSyncPreview(agentsDir string, cfg *Config, args ...any) error {
 	return runSyncPreviewWithJSON(agentsDir, cfg, false, args...)
 }
 
 func runSyncPreviewWithJSON(agentsDir string, cfg *Config, asJSON bool, args ...any) error {
+	return runSyncPreviewContext(context.Background(), os.Stdout, colorEnabledFor(false, stdoutIsTTY), agentsDir, cfg, asJSON, args...)
+}
+
+func runSyncPreviewContext(ctx context.Context, out io.Writer, useColor bool, agentsDir string, cfg *Config, asJSON bool, args ...any) error {
 	var filters []resourceFilter
 	for _, a := range args {
 		switch v := a.(type) {
@@ -558,11 +590,14 @@ func runSyncPreviewWithJSON(agentsDir string, cfg *Config, asJSON bool, args ...
 			filters = append(filters, resourceFilter(v))
 		}
 	}
-	entries, summary := buildSyncPlan(agentsDir, cfg, filters...)
+	entries, summary, err := buildSyncPlanContext(ctx, agentsDir, cfg, filters...)
+	if err != nil {
+		return err
+	}
 	if asJSON {
-		printSyncPlanJSON(entries, summary)
+		printSyncPlanJSONTo(out, entries, summary)
 	} else {
-		printSyncPlan(entries, summary)
+		printSyncPlanTo(out, entries, summary, useColor)
 	}
 	if summary.Failed > 0 {
 		return fmt.Errorf("%d resource(s) failed to preview", summary.Failed)

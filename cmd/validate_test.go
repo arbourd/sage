@@ -165,7 +165,7 @@ func hashTree(t *testing.T, root string) string {
 		if err != nil {
 			return err
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		h := sha256.New()
 		if _, err := io.Copy(h, f); err != nil {
 			return err
@@ -180,7 +180,7 @@ func hashTree(t *testing.T, root string) string {
 	sort.Strings(lines)
 	h := sha256.New()
 	for _, l := range lines {
-		fmt.Fprintln(h, l)
+		_, _ = fmt.Fprintln(h, l)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -350,6 +350,11 @@ func captureValidateStderr(t *testing.T, fn func()) string {
 // TestValidateCommandShape checks the command is registered and allows zero
 // or one directory argument (bare `sage validate` infers the current dir).
 func TestValidateCommandShape(t *testing.T) {
+	root := NewRootCmd()
+	validateCmd, _, err := root.Find([]string{"validate"})
+	if err != nil || validateCmd == nil || validateCmd == root {
+		t.Fatalf("validate command is not registered with the root command: %v", err)
+	}
 	if validateCmd.Args == nil {
 		t.Fatal("validate has no Args validator")
 	}
@@ -362,16 +367,45 @@ func TestValidateCommandShape(t *testing.T) {
 	if err := validateCmd.Args(validateCmd, []string{"a"}); err != nil {
 		t.Errorf("validate rejected one argument: %v", err)
 	}
-	found := false
-	for _, c := range rootCmd.Commands() {
-		if c == validateCmd {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("validate command is not registered with the root command")
-	}
 	if !strings.HasPrefix(validateCmd.Use, "validate ") {
 		t.Errorf("validate Use = %q, want it to name a directory argument", validateCmd.Use)
+	}
+}
+
+// TestValidateRedactsMalformedCredentialPaths pins the residue the final review
+// found: os.Stat echoes the (filepath-cleaned) argument, collapsing "//" to "/"
+// and carrying the token query, and that text reached both the human error line
+// and the --json envelope.
+func TestValidateRedactsMalformedCredentialPaths(t *testing.T) {
+	const secret = "supersecret_validate_pass_321"
+	const token = "supersecret_validate_token_654"
+	dirArgs := []string{
+		"https://user:" + secret + "@example.invalid/skills?token=" + token,
+		"https:/user:" + secret + "@example.invalid/skills?token=" + token,
+		"user:" + secret + "@example.invalid/skills",
+	}
+	for _, arg := range dirArgs {
+		for _, asJSON := range []bool{false, true} {
+			cliArgs := []string{"validate", arg}
+			if asJSON {
+				cliArgs = append(cliArgs, "--json")
+			}
+			stdout, stderr, code := runCLIWithStdin(t, "", cliArgs...)
+			if code == ExitOK {
+				t.Fatalf("validate %q (json=%v) exit = 0, want a failure", arg, asJSON)
+			}
+			got := stdout + stderr
+			for name, leaked := range map[string]string{"password": secret, "token": token} {
+				if strings.Contains(got, leaked) {
+					t.Errorf("validate %q (json=%v) leaked the %s:\nstdout:\n%s\nstderr:\n%s", arg, asJSON, name, stdout, stderr)
+				}
+			}
+			if !strings.Contains(stderr, "example.invalid") {
+				t.Errorf("validate %q (json=%v) dropped the redacted host, got stderr:\n%s", arg, asJSON, stderr)
+			}
+			if asJSON && !strings.Contains(stderr, `"code"`) {
+				t.Errorf("validate %q should emit the JSON envelope on stderr, got:\n%s", arg, stderr)
+			}
+		}
 	}
 }

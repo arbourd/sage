@@ -20,7 +20,7 @@ claim traceable to a test, to CI, or to the `.agents` protocol specification.
 
 | Path | What lives there |
 |---|---|
-| `main.go` | entry point; calls `cmd.Execute()` |
+| `main.go` | entry point; wires signal-aware context, calls `cmd.NewRootCmd()`, and maps errors to semantic exit codes |
 | `cmd/` | one file per command group plus the shared machinery |
 | `cmd/clone.go` | fetching, path containment, transactional activation, credential redaction |
 | `cmd/name.go` | portable resource-name validation and destination resolution |

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
@@ -17,7 +18,20 @@ var githubTreeRe = regexp.MustCompile(`^https://github\.com/([^/]+/[^/]+)/tree/(
 
 var urlCredRegex = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@`)
 
-var credentialQueryRe = regexp.MustCompile(`(?i)(?:^|[&;])(access_?token|private_?token|token|api_?key|apikey|auth|authorization|password|passwd|secret|client_secret|signature|sig|credential|credentials)=([^&;]*)`)
+// schemeEditedCredRegex matches malformed sources whose "//" collapsed to "/",
+// which is exactly what filepath.Clean does to every stat/read path it echoes
+// back ("https://user:pw@host/x" -> "https:/user:pw@host/x"). The scheme needs
+// at least two characters so a Windows drive prefix ("C:/dir/file@v1") and
+// ordinary local paths never match.
+var schemeEditedCredRegex = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]{1,}):/([^/@\s]+)@`)
+
+// bareCredRegex matches scheme-less userinfo that carries a password
+// ("user:pass@host/path"). The colon inside the userinfo is the credential
+// signal: scp-style "git@github.com:owner/repo" and ordinary paths such as
+// "/home/me/skills@v1" have no colon before the "@" and stay untouched.
+var bareCredRegex = regexp.MustCompile(`(^|[\s"'(\[=,:;/])([^/@\s:]+:[^/@\s]+)@`)
+
+var credentialQueryRe = regexp.MustCompile(`(?i)(?:^|[?&;])(access_?token|private_?token|token|api_?key|apikey|auth|authorization|password|passwd|secret|client_secret|signature|sig|credential|credentials)=([^&;\s"']*)`)
 
 // parseGitHubTreeURL parses a GitHub tree URL of the form
 // https://github.com/<owner>/<repo>/tree/<branch>/<path>
@@ -44,6 +58,12 @@ func parseGitHubShorthand(s string) (repoURL, skillPath string, ok bool) {
 	}
 	parts := strings.SplitN(s, "/", 3)
 	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return
+	}
+	// "https:/user:pw@host/x" is a malformed URL whose "//" collapsed to "/",
+	// not an <owner>/<repo> shorthand; expanding it would invent a github repo
+	// named after the scheme and strand the userinfo in the path.
+	if strings.Contains(parts[0], ":") {
 		return
 	}
 	repoURL = "https://github.com/" + parts[0] + "/" + parts[1]
@@ -81,7 +101,7 @@ func parseRepoArg(arg, flagRef, flagPath string) (repo, ref, path string, err er
 
 	if isLocalPath(arg) {
 		if strings.Contains(arg, "@") {
-			return "", "", "", fmt.Errorf(`"@" ref sugar is not supported on local paths: %s`, arg)
+			return "", "", "", usageErrorf(`"@" ref sugar is not supported on local paths: %s`, arg)
 		}
 		return repo, ref, path, nil
 	}
@@ -141,12 +161,24 @@ func splitRefSugar(arg string) (base, ref string, has bool, err error) {
 		if slash := strings.IndexByte(rest, '/'); slash < 0 || at < i+3+slash {
 			return arg, "", false, nil
 		}
-	} else if !strings.Contains(arg[:at], "/") {
-		return arg, "", false, nil
+	} else {
+		before := arg[:at]
+		if !strings.Contains(before, "/") {
+			return arg, "", false, nil
+		}
+		// Malformed credentialed sources ("https:/user:pw@host/x", where the
+		// "//" collapsed to "/") keep a colon inside the userinfo. Splitting
+		// there would leave "https:/user:pw" behind as a URL fragment that no
+		// redactor can recognise; keep the whole argument instead so userinfo
+		// redaction still sees the "@". A real ref selector cannot contain ":"
+		// (git forbids it), so this never blocks legitimate "@<ref>" sugar.
+		if strings.Contains(before[strings.LastIndexByte(before, '/')+1:], ":") {
+			return arg, "", false, nil
+		}
 	}
 	ref = arg[at+1:]
 	if ref == "" {
-		return "", "", false, fmt.Errorf(`empty ref after "@"`)
+		return "", "", false, usageErrorf(`empty ref after "@"`)
 	}
 	return arg[:at], ref, true, nil
 }
@@ -178,9 +210,12 @@ func redactCredentialQuery(rawQuery string) string {
 	})
 }
 
-// redactCredURLs strips userinfo from every credentialed URL found in s.
+// redactCredURLs strips userinfo from every credentialed URL found in s,
+// including malformed forms that lost one slash ("https:/user:pw@host") or the
+// scheme entirely ("user:pw@host"), then redacts credential-carrying query
+// parameters anywhere in the text.
 func redactCredURLs(s string) string {
-	return urlCredRegex.ReplaceAllStringFunc(s, func(m string) string {
+	s = urlCredRegex.ReplaceAllStringFunc(s, func(m string) string {
 		sub := urlCredRegex.FindStringSubmatch(m)
 		if len(sub) == 3 {
 			scheme := strings.ToLower(sub[1])
@@ -194,6 +229,9 @@ func redactCredURLs(s string) string {
 		}
 		return m
 	})
+	s = schemeEditedCredRegex.ReplaceAllString(s, "$1:/")
+	s = bareCredRegex.ReplaceAllString(s, "$1")
+	return redactCredentialQuery(s)
 }
 
 // redactURL removes userinfo (credentials or tokens) from a URL string.
@@ -220,18 +258,37 @@ func redactURL(raw string) string {
 			redacted = true
 		}
 		if redacted {
-			return u.String()
+			// url.Parse only understands well-formed userinfo; run the regex
+			// fallback over the rebuilt string so a collapsed "//" (or a
+			// scheme-less source) cannot survive alongside a redacted query.
+			return redactCredURLs(u.String())
 		}
 	}
 	return redactCredURLs(raw)
 }
 
-// redactError wraps an error so any credential-bearing URLs in its message are redacted.
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
+// redactError wraps an error so any credential-bearing URLs in its message are
+// redacted while preserving typed ExitError and sentinel error matching.
 func redactError(err error) error {
 	if err == nil {
 		return nil
 	}
-	return errors.New(redactCredURLs(redactURL(err.Error())))
+	redacted := redactCredURLs(redactURL(err.Error()))
+	if exitErr, ok := errors.AsType[*ExitError](err); ok {
+		clone := *exitErr
+		clone.Message = redacted
+		clone.Err = &redactedError{msg: redacted, err: exitErr.Err}
+		return &clone
+	}
+	return &redactedError{msg: redacted, err: err}
 }
 
 // hasCredentials reports whether a source URL contains user credentials or tokens.
@@ -268,26 +325,29 @@ func hasCredentials(raw string) bool {
 	return false
 }
 
-// resolveGitHubToken returns a GitHub token from, in order:
+// resolveGitHubTokenContext returns a GitHub token from, in order:
 //  1. the GITHUB_TOKEN environment variable
 //  2. the GH_TOKEN environment variable
 //  3. the output of `gh auth token`
-func resolveGitHubToken() string {
+func resolveGitHubTokenContext(ctx context.Context) string {
 	for _, env := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
 		if t := os.Getenv(env); t != "" {
 			return t
 		}
 	}
-	out, err := exec.Command("gh", "auth", "token").Output()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	out, err := exec.CommandContext(ctx, "gh", "auth", "token").Output()
 	if err == nil {
 		return strings.TrimSpace(string(out))
 	}
 	return ""
 }
 
-func gitAuthForRepo(repo string) transport.AuthMethod {
+func gitAuthForRepoContext(ctx context.Context, repo string) transport.AuthMethod {
 	if strings.HasPrefix(repo, "https://github.com/") {
-		if token := resolveGitHubToken(); token != "" {
+		if token := resolveGitHubTokenContext(ctx); token != "" {
 			return &githttp.BasicAuth{
 				Username: "x-access-token",
 				Password: token,
@@ -298,10 +358,19 @@ func gitAuthForRepo(repo string) transport.AuthMethod {
 }
 
 func formatCloneError(repo string, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
 	cleanRepo := redactURL(repo)
 	cleanErr := redactError(err)
 	if strings.HasPrefix(repo, "https://github.com/") && isAuthError(err) {
-		return fmt.Errorf("cloning %s: authentication required: Repository not found.\n\nTo access private GitHub repositories, authenticate via one of:\n  • gh auth login\n  • export GITHUB_TOKEN=<your-token>\n  • export GH_TOKEN=<your-token>", cleanRepo)
+		return authError(
+			fmt.Errorf("cloning %s: authentication required: Repository not found.\n\nTo access private GitHub repositories, authenticate via one of:\n  • gh auth login\n  • export GITHUB_TOKEN=<your-token>\n  • export GH_TOKEN=<your-token>", cleanRepo),
+			"gh auth login",
+		)
+	}
+	if isAuthError(err) {
+		return authError(fmt.Errorf("cloning %s: %w", cleanRepo, cleanErr), "")
 	}
 	return fmt.Errorf("cloning %s: %w", cleanRepo, cleanErr)
 }

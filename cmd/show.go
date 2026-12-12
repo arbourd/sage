@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,13 +14,15 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var showJSON bool
-var showWhere bool
+func newShowCmd(root *rootOptions) *cobra.Command {
+	var asJSON bool
+	var where bool
+	var open bool
 
-var showCmd = &cobra.Command{
-	Use:   "show [<name|selector>...]",
-	Short: "Show installed resource info or open its directory",
-	Long: `Show where an installed resource lives on disk.
+	cmd := &cobra.Command{
+		Use:   "show [<name|selector>...]",
+		Short: "Show installed resource info or open its directory",
+		Long: `Show where an installed resource lives on disk.
 
 With no arguments, list every tracked resource with its installed path.
 
@@ -34,27 +37,23 @@ With --open, launch the resource in your editor/file browser ($EDITOR,
 $VISUAL, or OS default):
 
   sage show cobra-viper --open`,
-	Args: cobra.ArbitraryArgs,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, err := LoadConfig(agentsDir)
-		if err != nil {
-			return err
-		}
-		if len(args) == 0 {
-			return runShowAll(cfg, showJSON)
-		}
-		return runShowOne(cfg, args, showJSON, showWhere, showOpen)
-	},
-}
-
-var showOpen bool
-
-func init() {
-	showCmd.Flags().BoolVar(&showJSON, "json", false, "output as JSON")
-	showCmd.Flags().BoolVar(&showWhere, "where", false, "print only the installed path")
-	showCmd.Flags().BoolVar(&showOpen, "open", false, "open the resource in $EDITOR or OS default")
-	rootCmd.AddCommand(showCmd)
-	showCmd.ValidArgsFunction = completeShowNames
+		Args:              cobra.ArbitraryArgs,
+		ValidArgsFunction: completeShowNames(root),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := LoadConfig(root.agentsDir)
+			if err != nil {
+				return err
+			}
+			if len(args) == 0 {
+				return runShowAll(root, cfg, asJSON)
+			}
+			return runShowOne(cmd.Context(), root, cfg, args, asJSON, where, open)
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "output as JSON")
+	cmd.Flags().BoolVar(&where, "where", false, "print only the installed path")
+	cmd.Flags().BoolVar(&open, "open", false, "open the resource in $EDITOR or OS default")
+	return cmd
 }
 
 type showEntry struct {
@@ -68,19 +67,21 @@ type showEntry struct {
 	Ref       string       `json:"ref,omitempty"`
 }
 
-func completeShowNames(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-	cfg, err := LoadConfig(agentsDir)
-	if err != nil {
-		return nil, cobra.ShellCompDirectiveNoFileComp
-	}
-	lower := strings.ToLower(toComplete)
-	var out []string
-	for _, r := range allResources(cfg) {
-		if toComplete == "" || strings.Contains(strings.ToLower(r.Name), lower) {
-			out = append(out, r.Name)
+func completeShowNames(root *rootOptions) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
+	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		cfg, err := LoadConfig(root.agentsDir)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
+		lower := strings.ToLower(toComplete)
+		var out []string
+		for _, r := range allResources(cfg) {
+			if toComplete == "" || strings.Contains(strings.ToLower(r.Name), lower) {
+				out = append(out, r.Name)
+			}
+		}
+		return out, cobra.ShellCompDirectiveNoFileComp
 	}
-	return out, cobra.ShellCompDirectiveNoFileComp
 }
 
 func allResources(cfg *Config) []Resource {
@@ -93,7 +94,7 @@ func allResources(cfg *Config) []Resource {
 	return all
 }
 
-func allResourcesWithKind(cfg *Config) []showEntry {
+func allResourcesWithKind(agentsDir string, cfg *Config) []showEntry {
 	var out []showEntry
 	collect := func(kind ResourceKind, resources []Resource) {
 		for _, r := range resources {
@@ -106,14 +107,15 @@ func allResourcesWithKind(cfg *Config) []showEntry {
 					}
 				}
 			}
-			src := r.Repo
+			redactedRepo := redactURL(r.Repo)
+			src := redactedRepo
 			if r.LocalPath != "" {
 				src = r.LocalPath
 				if r.Path != "" && r.Path != "." {
 					src = r.LocalPath + "/" + r.Path
 				}
 			} else if r.Path != "" && r.Path != "." {
-				src = r.Repo + "/" + r.Path
+				src = redactedRepo + "/" + r.Path
 			}
 			out = append(out, showEntry{
 				Kind:      kind,
@@ -121,7 +123,7 @@ func allResourcesWithKind(cfg *Config) []showEntry {
 				Installed: dest,
 				Source:    src,
 				LocalPath: r.LocalPath,
-				Repo:      r.Repo,
+				Repo:      redactedRepo,
 				Path:      r.Path,
 				Ref:       r.Ref,
 			})
@@ -135,8 +137,9 @@ func allResourcesWithKind(cfg *Config) []showEntry {
 	return out
 }
 
-func runShowAll(cfg *Config, asJSON bool) error {
-	entries := allResourcesWithKind(cfg)
+func runShowAll(root *rootOptions, cfg *Config, asJSON bool) error {
+	out := root.stdout()
+	entries := allResourcesWithKind(root.agentsDir, cfg)
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].Kind != entries[j].Kind {
 			return entries[i].Kind < entries[j].Kind
@@ -145,31 +148,31 @@ func runShowAll(cfg *Config, asJSON bool) error {
 	})
 	if len(entries) == 0 {
 		if asJSON {
-			fmt.Fprintln(os.Stdout, `{"entries":[],"count":0}`)
-			return nil
+			_, err := fmt.Fprintln(out, `{"entries":[],"count":0}`)
+			return err
 		}
-		fmt.Println("No resources in manifest. Use 'sage add' to add one.")
-		fmt.Println()
-		fmt.Println(emptyOnboardingHint())
+		_, _ = fmt.Fprintln(out, "No resources in manifest. Use 'sage add' to add one.")
+		root.infoln()
+		root.infoln(emptyOnboardingHint())
 		return nil
 	}
 	if asJSON {
-		out := struct {
+		doc := struct {
 			Entries []showEntry `json:"entries"`
 			Count   int         `json:"count"`
 		}{Entries: entries, Count: len(entries)}
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(out)
 		enc.SetEscapeHTML(false)
-		return enc.Encode(out)
+		return enc.Encode(doc)
 	}
 	for _, e := range entries {
-		fmt.Printf("%s %q → %s\n", e.Kind, e.Name, e.Installed)
+		_, _ = fmt.Fprintf(out, "%s %q → %s\n", e.Kind, e.Name, e.Installed)
 	}
 	return nil
 }
 
-func runShowOne(cfg *Config, selectors []string, asJSON, where, open bool) error {
-	entries := allResourcesWithKind(cfg)
+func runShowOne(ctx context.Context, root *rootOptions, cfg *Config, selectors []string, asJSON, where, open bool) error {
+	entries := allResourcesWithKind(root.agentsDir, cfg)
 
 	// Match by exact name (case-insensitive) or canonical name.
 	matchEntry := func(sel string) []showEntry {
@@ -202,47 +205,48 @@ func runShowOne(cfg *Config, selectors []string, asJSON, where, open bool) error
 		if hint := didYouMean(unmatched[0], names); hint != "" {
 			msg += hint
 		}
-		return fmt.Errorf("%s", msg)
+		return notFoundError(fmt.Errorf("%s", msg), "sage list")
 	}
 
 	if open {
-		return openEntries(results)
+		return openEntries(ctx, root, results)
 	}
+	out := root.stdout()
 	if where {
 		for _, r := range results {
-			fmt.Println(r.Installed)
+			_, _ = fmt.Fprintln(out, r.Installed)
 		}
 		return nil
 	}
 	if asJSON {
-		out := struct {
+		doc := struct {
 			Entries []showEntry `json:"entries"`
 			Count   int         `json:"count"`
 		}{Entries: results, Count: len(results)}
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(out)
 		enc.SetEscapeHTML(false)
-		return enc.Encode(out)
+		return enc.Encode(doc)
 	}
 	for _, r := range results {
-		fmt.Printf("%s %q\n", r.Kind, r.Name)
-		fmt.Printf("  installed: %s\n", r.Installed)
-		fmt.Printf("  source:    %s\n", r.Source)
+		_, _ = fmt.Fprintf(out, "%s %q\n", r.Kind, r.Name)
+		_, _ = fmt.Fprintf(out, "  installed: %s\n", r.Installed)
+		_, _ = fmt.Fprintf(out, "  source:    %s\n", r.Source)
 		if r.Ref != "" {
-			fmt.Printf("  ref:       %s\n", r.Ref)
+			_, _ = fmt.Fprintf(out, "  ref:       %s\n", r.Ref)
 		}
 		// Report live status: is the installed path actually on disk?
 		if fi, err := os.Lstat(r.Installed); err == nil {
 			if fi.Mode()&os.ModeSymlink != 0 {
 				if target, err := os.Readlink(r.Installed); err == nil {
-					fmt.Printf("  live:      symlink → %s\n", target)
+					_, _ = fmt.Fprintf(out, "  live:      symlink → %s\n", target)
 				}
 			} else if fi.IsDir() {
-				fmt.Printf("  live:      directory (%d entries)\n", countDirEntries(r.Installed))
+				_, _ = fmt.Fprintf(out, "  live:      directory (%d entries)\n", countDirEntries(r.Installed))
 			} else {
-				fmt.Printf("  live:      file\n")
+				_, _ = fmt.Fprintf(out, "  live:      file\n")
 			}
 		} else {
-			fmt.Printf("  live:      not installed\n")
+			_, _ = fmt.Fprintf(out, "  live:      not installed\n")
 		}
 	}
 	return nil
@@ -256,7 +260,7 @@ func countDirEntries(dir string) int {
 	return len(entries)
 }
 
-func openEntries(entries []showEntry) error {
+func openEntries(ctx context.Context, root *rootOptions, entries []showEntry) error {
 	for _, e := range entries {
 		// Prefer local source for local resources (the editable origin), otherwise installed path.
 		target := e.Installed
@@ -275,20 +279,23 @@ func openEntries(entries []showEntry) error {
 				target = src
 			}
 		}
-		if err := openPath(target); err != nil {
+		if err := openPath(ctx, target); err != nil {
 			return fmt.Errorf("opening %q: %w", e.Name, err)
 		}
-		fmt.Printf("Opened %s %q → %s\n", e.Kind, e.Name, target)
+		root.infof("Opened %s %q → %s\n", e.Kind, e.Name, target)
 	}
 	return nil
 }
 
-func openPath(target string) error {
+func openPath(ctx context.Context, target string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// Try $VISUAL / $EDITOR first so terminal editors work inside the same session.
 	for _, envKey := range []string{"VISUAL", "EDITOR"} {
 		if editor := strings.TrimSpace(os.Getenv(envKey)); editor != "" {
 			parts := strings.Fields(editor)
-			cmd := exec.Command(parts[0], append(parts[1:], target)...)
+			cmd := exec.CommandContext(ctx, parts[0], append(parts[1:], target)...)
 			cmd.Stdin = os.Stdin
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
@@ -298,14 +305,14 @@ func openPath(target string) error {
 	// Fall back to OS default opener.
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("open", target).Run()
+		return exec.CommandContext(ctx, "open", target).Run()
 	case "windows":
-		return exec.Command("cmd", "/c", "start", "", target).Run()
+		return exec.CommandContext(ctx, "cmd", "/c", "start", "", target).Run()
 	default:
 		// Linux: try xdg-open, then sensible-editor.
 		if _, err := exec.LookPath("xdg-open"); err == nil {
-			return exec.Command("xdg-open", target).Run()
+			return exec.CommandContext(ctx, "xdg-open", target).Run()
 		}
-		return exec.Command("sensible-editor", target).Run()
+		return exec.CommandContext(ctx, "sensible-editor", target).Run()
 	}
 }

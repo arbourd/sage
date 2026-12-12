@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -23,8 +22,6 @@ var (
 	commit  = ""
 	date    = ""
 )
-
-var versionJSON bool
 
 const (
 	// develVersion is reported by a binary that carries no release version.
@@ -152,25 +149,21 @@ func printBuildMetadataJSON(w io.Writer) error {
 	return enc.Encode(m)
 }
 
-var versionCmd = &cobra.Command{
-	Use:   "version",
-	Short: "Print build version, commit, and build date",
-	Long: `Print build version, commit, and build date. With --json, emit a
+func newVersionCmd(_ *rootOptions) *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "version",
+		Short: "Print build version, commit, and build date",
+		Long: `Print build version, commit, and build date. With --json, emit a
 machine-readable document for CI and agents: sage version --json | jq .version`,
-	Args: cobra.NoArgs,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		if versionJSON {
-			return printBuildMetadataJSON(os.Stdout)
-		}
-		return printBuildMetadata(cmd.OutOrStdout())
-	},
-}
-
-func init() {
-	// Cobra renders --version from this template, so both spellings share the
-	// formatter in String().
-	rootCmd.Version = currentBuildMetadata().String()
-	rootCmd.SetVersionTemplate("{{.Version}}")
-	versionCmd.Flags().BoolVar(&versionJSON, "json", false, "output as JSON")
-	rootCmd.AddCommand(versionCmd)
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if asJSON {
+				return printBuildMetadataJSON(cmd.OutOrStdout())
+			}
+			return printBuildMetadata(cmd.OutOrStdout())
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "output as JSON")
+	return cmd
 }

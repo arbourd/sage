@@ -105,7 +105,7 @@ func TestConfigPreservesProfilesOnRoundTripAndReAdd(t *testing.T) {
 	}
 	if err := cfg.AddSkill(Resource{
 		Name:      "balance-check",
-		LocalPath: "~/code/steve-skills",
+		LocalPath: "~/code/my-skills",
 		Path:      "balance-check",
 		Profiles:  []string{"game-dev"},
 	}); err != nil {
@@ -115,7 +115,7 @@ func TestConfigPreservesProfilesOnRoundTripAndReAdd(t *testing.T) {
 	// Re-adding without Profiles must preserve existing Profiles.
 	if err := cfg.AddSkill(Resource{
 		Name:      "balance-check",
-		LocalPath: "~/code/steve-skills",
+		LocalPath: "~/code/my-skills",
 		Path:      "balance-check",
 	}); err != nil {
 		t.Fatalf("re-AddSkill: %v", err)

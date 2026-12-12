@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"cmp"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,6 +42,31 @@ func kindSpecFor(k ResourceKind) kindSpec {
 	return kindSpec{Kind: k, Plural: string(k) + "s", Singular: string(k)}
 }
 
+// kindEmptyHints holds the per-kind onboarding block printed to stderr when a
+// `sage <kind> list` finds nothing tracked.
+var kindEmptyHints = map[ResourceKind][]string{
+	KindSkill: {
+		"Try a starter skill:",
+		"  sage add spf13/go-skills/go --preview  # preview without writing",
+		"  sage add spf13/go-skills/go            # install",
+	},
+	KindAgent: {
+		"Get started with an agent:",
+		"  sage agents add owner/repo/my-agent --preview  # preview without writing",
+		"  sage agents add owner/repo/my-agent             # install",
+	},
+	KindTask: {
+		"Get started with a task:",
+		"  sage tasks add owner/repo/tasks/daily-review --preview  # preview without writing",
+		"  sage tasks add owner/repo/tasks/daily-review             # install",
+	},
+	KindMemory: {
+		"Get started with a memory:",
+		"  sage memories add owner/repo/memories/arch.md --preview  # preview without writing",
+		"  sage memories add owner/repo/memories/arch.md             # install",
+	},
+}
+
 func kindLongHelp(s kindSpec) string {
 	return fmt.Sprintf(`Add a %s from a git repository.
 
@@ -75,13 +102,28 @@ func kindResourceName(kind ResourceKind, p, repo string) string {
 	return filepath.Base(p)
 }
 
+type kindAddOptions struct {
+	root        *rootOptions
+	path        string
+	name        string
+	ref         string
+	preview     bool
+	previewJSON bool
+}
+
 // runKindAdd is the shared implementation for `sage <kind> add`.
-func runKindAdd(spec kindSpec, flagPath, flagName, flagRef *string, args []string) error {
-	if err := perKindAddPreviewJSONViolation(); err != nil {
+func runKindAdd(ctx context.Context, spec kindSpec, o *kindAddOptions, args []string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if *flagName != "" {
-		if _, err := validateResourceName(*flagName); err != nil {
+	if o.previewJSON && !o.preview {
+		return usageErrorf("--json requires --preview")
+	}
+	if o.name != "" {
+		if _, err := validateResourceName(o.name); err != nil {
 			return err
 		}
 	}
@@ -90,40 +132,53 @@ func runKindAdd(spec kindSpec, flagPath, flagName, flagRef *string, args []strin
 	if spec.Kind == KindSkill {
 		arg := strings.Join(args, " ")
 		if isLocalPath(arg) {
-			return addLocalSource(arg)
+			ao := &addOptions{
+				root:        o.root,
+				path:        o.path,
+				name:        o.name,
+				ref:         o.ref,
+				preview:     o.preview,
+				previewJSON: o.previewJSON,
+			}
+			return ao.addLocalSource(ctx, arg)
 		}
 	}
-	repo, ref, resPath, err := parseRepoArg(strings.Join(args, " "), *flagRef, *flagPath)
+	repo, ref, resPath, err := parseRepoArg(strings.Join(args, " "), o.ref, o.path)
 	if err != nil {
 		return err
 	}
 	if hasCredentials(repo) {
-		return fmt.Errorf("source URL must not contain credentials: %s", redactURL(repo))
+		return usageErrorf("source URL must not contain credentials: %s", redactURL(repo))
 	}
 	if resPath == "" {
-		fmt.Printf("Cloning %s to detect %ss ...\n", redactURL(repo), spec.Singular)
-		tmpDir, err := cloneRepo(repo, ref)
+		if !o.preview || !o.previewJSON {
+			o.root.infof("Cloning %s to detect %ss ...\n", redactURL(repo), spec.Singular)
+		}
+		tmpDir, err := cloneRepoContext(ctx, repo, ref)
 		if err != nil {
 			return redactError(err)
 		}
-		defer os.RemoveAll(tmpDir)
+		defer func() { _ = os.RemoveAll(tmpDir) }()
 		paths, err := spec.Finder(tmpDir)
 		if err != nil {
 			return fmt.Errorf("searching for %ss: %w", spec.Singular, err)
 		}
 		switch len(paths) {
 		case 0:
-			return fmt.Errorf("%s", spec.NoMarkerErr)
+			return notFoundErrorf("%s", spec.NoMarkerErr)
 		case 1:
 			resPath = paths[0]
-			fmt.Printf("  Found %s at: %s\n", spec.Singular, resPath)
-		default:
-			fmt.Printf("  Multiple %ss found:\n", spec.Plural)
-			for _, p := range paths {
-				fmt.Printf("    %s\n", filepath.Base(p))
+			if !o.preview || !o.previewJSON {
+				o.root.infof("  Found %s at: %s\n", spec.Singular, resPath)
 			}
-			fmt.Println("  Installing all ...")
-			cfg, err := LoadConfig(agentsDir)
+		default:
+			if !o.preview || !o.previewJSON {
+				o.root.infof("  Multiple %ss found:\n", spec.Plural)
+				for _, p := range paths {
+					o.root.infof("    %s\n", filepath.Base(p))
+				}
+			}
+			cfg, err := LoadConfig(o.root.agentsDir)
 			if err != nil {
 				return err
 			}
@@ -136,121 +191,102 @@ func runKindAdd(spec kindSpec, flagPath, flagName, flagRef *string, args []strin
 			if err := validateBatch(cfg, batch); err != nil {
 				return err
 			}
-			if addPreview {
+			if o.preview {
 				plans := make([]resourcePlan, 0, len(batch))
 				for _, b := range batch {
-					dest, err := containedResourceDestination(agentsDir, b.Kind, b.Resource.Name)
+					dest, err := containedResourceDestination(o.root.agentsDir, b.Kind, b.Resource.Name)
 					if err != nil {
 						return err
 					}
 					plans = append(plans, resourcePlan{Kind: b.Kind, Name: b.Resource.Name, Path: b.Resource.Path, Dest: dest})
 				}
-				printAddPreview(cfg, plans, repo, ref)
+				printAddPreviewTo(o.root.stdout(), cfg, plans, repo, ref, o.previewJSON)
 				return nil
 			}
-			if err := installBatch(cfg, batch, tmpDir); err != nil {
+			o.root.infoln("  Installing all ...")
+			if err := installBatch(ctx, o.root, cfg, batch, tmpDir); err != nil {
 				return err
 			}
-			printAddDone(len(batch))
+			printAddDone(o.root, len(batch))
 			return nil
 		}
 	}
-	name := *flagName
+	name := o.name
 	if name == "" {
 		name = kindResourceName(spec.Kind, resPath, repo)
 	}
 	if _, err := validateResourceName(name); err != nil {
 		return err
 	}
-	cfg, err := LoadConfig(agentsDir)
+	cfg, err := LoadConfig(o.root.agentsDir)
 	if err != nil {
 		return err
 	}
 	r := Resource{Name: name, Repo: repo, Path: resPath, Ref: ref}
-	if addPreview {
-		if !addPreviewJSON {
-			fmt.Printf("Cloning %s ...\n", redactURL(repo))
+	if o.preview {
+		if !o.previewJSON {
+			o.root.infof("Cloning %s ...\n", redactURL(repo))
 		}
-		tmpDir, err := cloneRepo(repo, ref)
+		tmpDir, err := cloneRepoContext(ctx, repo, ref)
 		if err != nil {
 			return redactError(err)
 		}
-		defer os.RemoveAll(tmpDir)
-		plans, err := planSingleRepo(repo, resPath, tmpDir)
+		defer func() { _ = os.RemoveAll(tmpDir) }()
+		plans, err := planSingleRepoIn(o.root.agentsDir, o.name, repo, resPath, tmpDir)
 		if err != nil {
 			return err
 		}
-		printAddPreview(cfg, plans, repo, ref)
+		printAddPreviewTo(o.root.stdout(), cfg, plans, repo, ref, o.previewJSON)
 		return nil
 	}
 	if err := cfg.AddResource(spec.Kind, r); err != nil {
 		return err
 	}
-	fmt.Printf("Syncing %s %q from %s (path: %s) ...\n", spec.Singular, name, redactURL(repo), resPath)
-	txns, err := syncResource(agentsDir, spec.Kind, r)
+	o.root.infof("Syncing %s %q from %s (path: %s) ...\n", spec.Singular, name, redactURL(repo), resPath)
+	txns, err := syncResourceContext(ctx, o.root.agentsDir, spec.Kind, r, o.root.stderr())
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			_ = rollbackAll(txns)
+			return err
+		}
 		return fmt.Errorf("sync failed: %w", redactError(err))
 	}
-	if err := cfg.Save(agentsDir); err != nil {
+	if err := cfg.Save(o.root.agentsDir); err != nil {
 		_ = rollbackAll(txns)
 		return err
 	}
 	if err := commitAll(txns); err != nil {
 		return err
 	}
-	fmt.Printf("  ✓ %s\n", name)
-	printAddDone(1)
+	o.root.infof("  ✓ %s\n", name)
+	printAddDone(o.root, 1)
 	return nil
 }
 
-func runKindList(spec kindSpec) error {
-	cfg, err := LoadConfig(agentsDir)
+func runKindList(root *rootOptions, spec kindSpec) error {
+	cfg, err := LoadConfig(root.agentsDir)
 	if err != nil {
 		return err
 	}
+	out := root.stdout()
 	resources := cfg.Resources(spec.Kind)
 	if len(resources) == 0 {
-		// Keep the exact strings the existing tests and e2e assert on.
-		switch spec.Kind {
-		case KindSkill:
-			fmt.Println("No skills in manifest.")
-			fmt.Println()
-			fmt.Println("Try a starter skill:")
-			fmt.Println("  sage add spf13/go-skills/go --preview  # preview without writing")
-			fmt.Println("  sage add spf13/go-skills/go            # install")
-			return nil
-		case KindAgent:
-			fmt.Println("No agents in manifest.")
-			fmt.Println()
-			fmt.Println("Get started with an agent:")
-			fmt.Println("  sage agents add owner/repo/my-agent --preview  # preview without writing")
-			fmt.Println("  sage agents add owner/repo/my-agent             # install")
-			return nil
-		case KindTask:
-			fmt.Println("No tasks in manifest.")
-			fmt.Println()
-			fmt.Println("Get started with a task:")
-			fmt.Println("  sage tasks add owner/repo/tasks/daily-review --preview  # preview without writing")
-			fmt.Println("  sage tasks add owner/repo/tasks/daily-review             # install")
-			return nil
-		case KindMemory:
-			fmt.Println("No memories in manifest.")
-			fmt.Println()
-			fmt.Println("Get started with a memory:")
-			fmt.Println("  sage memories add owner/repo/memories/arch.md --preview  # preview without writing")
-			fmt.Println("  sage memories add owner/repo/memories/arch.md             # install")
-			return nil
+		// Status line is data (stdout); the onboarding hints are progress
+		// messaging (stderr), matching `sage list`'s empty state.
+		_, _ = fmt.Fprintf(out, "No %s in manifest.\n", spec.Plural)
+		root.infoln()
+		for _, line := range kindEmptyHints[spec.Kind] {
+			root.infoln(line)
 		}
-		fmt.Printf("No %s in manifest.\n", spec.Plural)
 		return nil
 	}
 	slices.SortFunc(resources, func(a, b Resource) int { return cmp.Compare(a.Name, b.Name) })
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	header := "NAME\tREPO\tPATH\tREF"
 	if spec.Kind == KindSkill {
 		header = "NAME\tSOURCE\tPATH\tREF"
 	}
-	fmt.Fprintln(w, header)
+	_, _ = fmt.Fprintln(w, header)
 	for _, r := range resources {
 		if spec.Kind == KindSkill {
 			source := redactURL(r.Repo)
@@ -261,35 +297,35 @@ func runKindList(spec kindSpec) error {
 			} else if ref == "" {
 				ref = "(default)"
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Name, source, r.Path, ref)
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Name, source, r.Path, ref)
 			continue
 		}
 		ref := r.Ref
 		if ref == "" {
 			ref = "(default)"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Name, redactURL(r.Repo), r.Path, ref)
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Name, redactURL(r.Repo), r.Path, ref)
 	}
 	return w.Flush()
 }
 
-func runKindRemove(spec kindSpec, name string) error {
-	if removePreviewJSON && !removePreview {
-		return fmt.Errorf("--json requires --preview")
+func runKindRemove(root *rootOptions, spec kindSpec, name string, preview, previewJSON bool) error {
+	if previewJSON && !preview {
+		return usageErrorf("--json requires --preview")
 	}
-	cfg, err := LoadConfigForRemove(agentsDir)
+	cfg, err := LoadConfigForRemove(root.agentsDir)
 	if err != nil {
 		return err
 	}
-	if removePreview {
-		plan, err := buildRemovePlan(cfg, spec.Kind, name)
+	if preview {
+		plan, err := buildRemovePlan(root.agentsDir, cfg, spec.Kind, name)
 		if err != nil {
 			return err
 		}
-		if removePreviewJSON {
-			printRemovePreviewJSON(plan)
+		if previewJSON {
+			printRemovePreviewJSONTo(root.stdout(), plan)
 		} else {
-			printRemovePreview(plan)
+			printRemovePreviewTo(root.stdout(), plan)
 		}
 		return nil
 	}
@@ -304,16 +340,16 @@ func runKindRemove(spec kindSpec, name string) error {
 		if hint := didYouMean(name, names); hint != "" {
 			msg += hint
 		}
-		return fmt.Errorf("%s", msg)
+		return notFoundError(fmt.Errorf("%s", msg), fmt.Sprintf("sage %s list", spec.Plural))
 	}
 	if _, err := validateResourceName(storedName); err == nil {
 		tracked.Name = storedName
-		dests, skipped, err := managedDestinations(agentsDir, spec.Kind, tracked)
+		dests, skipped, err := managedDestinations(root.agentsDir, spec.Kind, tracked)
 		if err != nil {
 			return err
 		}
 		for _, p := range skipped {
-			fmt.Printf("warning: leaving %s in place (not managed by Sage)\n", p)
+			root.warnf("warning: leaving %s in place (not managed by Sage)\n", p)
 		}
 		for _, dest := range dests {
 			if err := os.RemoveAll(dest); err != nil {
@@ -321,56 +357,70 @@ func runKindRemove(spec kindSpec, name string) error {
 			}
 		}
 	}
-	if err := cfg.SaveForRemove(agentsDir); err != nil {
+	if err := cfg.SaveForRemove(root.agentsDir); err != nil {
 		return err
 	}
-	touchLastSync(agentsDir, cfg)
-	fmt.Printf("Removed %s %q\n", spec.Singular, storedName)
-	undoSrc := tracked.Repo
+	touchLastSyncTo(root.agentsDir, cfg, root.stderr())
+	root.infof("Removed %s %q\n", spec.Singular, storedName)
+	redactedRepo := redactURL(tracked.Repo)
+	undoSrc := redactedRepo
 	if tracked.LocalPath != "" {
 		undoSrc = tracked.LocalPath
 		if tracked.Path != "" && tracked.Path != "." {
 			undoSrc = tracked.LocalPath + "/" + tracked.Path
 		}
 	} else if tracked.Path != "" && tracked.Path != "." {
-		undoSrc = tracked.Repo + "/" + tracked.Path
+		undoSrc = redactedRepo + "/" + tracked.Path
 	}
 	if undoSrc != "" {
-		fmt.Printf("  Undo: %s\n", removalUndoHint(removePlan{Kind: spec.Kind, Name: storedName, Source: undoSrc}))
+		root.infof("  Undo: %s\n", removalUndoHint(removePlan{Kind: spec.Kind, Name: storedName, Source: undoSrc}))
 	}
 	return nil
 }
 
-func newKindAddCmd(spec kindSpec, flagPath, flagName, flagRef *string) *cobra.Command {
-	return &cobra.Command{
+func newKindAddCmd(root *rootOptions, spec kindSpec, pathUsage, nameUsage string) *cobra.Command {
+	opts := &kindAddOptions{root: root}
+	cmd := &cobra.Command{
 		Use:   "add <repo>",
 		Short: fmt.Sprintf("Add a %s from a git repository", spec.Singular),
 		Long:  kindLongHelp(spec),
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runKindAdd(spec, flagPath, flagName, flagRef, args)
+			return runKindAdd(cmd.Context(), spec, opts, args)
 		},
 	}
+	cmd.Flags().StringVar(&opts.path, "path", "", pathUsage)
+	cmd.Flags().StringVar(&opts.name, "name", "", nameUsage)
+	cmd.Flags().StringVar(&opts.ref, "ref", "", "git branch, tag, or commit to track")
+	cmd.Flags().BoolVarP(&opts.preview, "preview", "n", false, "show what would install without writing anything")
+	cmd.Flags().BoolVar(&opts.previewJSON, "json", false, "output preview report as JSON (requires --preview)")
+	return cmd
 }
 
-func newKindListCmd(spec kindSpec) *cobra.Command {
+func newKindListCmd(root *rootOptions, spec kindSpec) *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
 		Short: fmt.Sprintf("List managed %s", spec.Plural),
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runKindList(spec)
+			return runKindList(root, spec)
 		},
 	}
 }
 
-func newKindRemoveCmd(spec kindSpec) *cobra.Command {
-	return &cobra.Command{
+func newKindRemoveCmd(root *rootOptions, spec kindSpec) *cobra.Command {
+	var preview bool
+	var previewJSON bool
+	cmd := &cobra.Command{
 		Use:               "remove <name>",
 		Short:             fmt.Sprintf("Remove a %s", spec.Singular),
 		Args:              cobra.ExactArgs(1),
-		ValidArgsFunction: completeRemoveNames(spec.Kind),
+		ValidArgsFunction: completeRemoveNames(root, spec.Kind),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runKindRemove(spec, args[0])
+			return runKindRemove(root, spec, args[0], preview, previewJSON)
 		},
 	}
+	cmd.Flags().BoolVarP(&preview, "preview", "n", false, "show what would remove without changing anything")
+	cmd.Flags().BoolVar(&previewJSON, "json", false, "output preview report as JSON (requires --preview)")
+	return cmd
 }

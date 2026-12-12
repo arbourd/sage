@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -33,7 +34,7 @@ func isCommitSHA(s string) bool {
 		return false
 	}
 	for _, c := range s {
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return false
 		}
 	}
@@ -43,11 +44,23 @@ func isCommitSHA(s string) bool {
 // cloneRepo clones a repo to a temp directory and returns the path.
 // The caller is responsible for cleaning up the temp directory.
 func cloneRepo(repo, ref string) (string, error) {
+	return cloneRepoContext(context.Background(), repo, ref)
+}
+
+// cloneRepoContext clones a repo to a temp directory while honoring ctx
+// cancellation and removing the temporary directory if cloning is aborted.
+func cloneRepoContext(ctx context.Context, repo, ref string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if hasCredentials(repo) {
-		return "", fmt.Errorf("source URL must not contain credentials: %s", redactURL(repo))
+		return "", usageErrorf("source URL must not contain credentials: %s", redactURL(repo))
 	}
 
-	auth := gitAuthForRepo(repo)
+	auth := gitAuthForRepoContext(ctx, repo)
 
 	// If ref is empty, shallow-clone default branch.
 	if ref == "" {
@@ -60,10 +73,14 @@ func cloneRepo(repo, ref string) (string, error) {
 			Depth: 1,
 			Auth:  auth,
 		}
-		_, err = git.PlainClone(tmpDir, false, cloneOpts)
+		_, err = git.PlainCloneContext(ctx, tmpDir, false, cloneOpts)
 		if err != nil {
-			os.RemoveAll(tmpDir)
+			_ = os.RemoveAll(tmpDir)
 			return "", formatCloneError(repo, err)
+		}
+		if err := ctx.Err(); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", err
 		}
 		return tmpDir, nil
 	}
@@ -75,9 +92,15 @@ func cloneRepo(repo, ref string) (string, error) {
 		Name: "origin",
 		URLs: []string{repo},
 	})
-	remoteRefs, listErr := rem.List(&git.ListOptions{
+	remoteRefs, listErr := rem.ListContext(ctx, &git.ListOptions{
 		Auth: auth,
 	})
+	if errors.Is(listErr, context.Canceled) || errors.Is(listErr, context.DeadlineExceeded) || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", listErr
+	}
 
 	var (
 		matchedBranch plumbing.ReferenceName
@@ -118,12 +141,16 @@ func cloneRepo(repo, ref string) (string, error) {
 		}
 
 		if hasBranch && hasTag {
-			return "", fmt.Errorf("ref %q in %s is ambiguous: matches both branch and tag", ref, redactURL(repo))
+			return "", conflictErrorf("ref %q in %s is ambiguous: matches both branch and tag", ref, redactURL(repo))
 		}
 
 		if !hasBranch && !hasTag && !isCommitSHA(ref) {
-			return "", fmt.Errorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
+			return "", notFoundErrorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
 		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	// Now proceed with clone.
@@ -140,9 +167,13 @@ func cloneRepo(repo, ref string) (string, error) {
 			Depth:         1,
 			Auth:          auth,
 		}
-		if _, err := git.PlainClone(tmpDir, false, cloneOpts); err != nil {
-			os.RemoveAll(tmpDir)
+		if _, err := git.PlainCloneContext(ctx, tmpDir, false, cloneOpts); err != nil {
+			_ = os.RemoveAll(tmpDir)
 			return "", formatCloneError(repo, err)
+		}
+		if err := ctx.Err(); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", err
 		}
 		return tmpDir, nil
 	}
@@ -155,9 +186,13 @@ func cloneRepo(repo, ref string) (string, error) {
 			Depth:         1,
 			Auth:          auth,
 		}
-		if _, err := git.PlainClone(tmpDir, false, cloneOpts); err != nil {
-			os.RemoveAll(tmpDir)
+		if _, err := git.PlainCloneContext(ctx, tmpDir, false, cloneOpts); err != nil {
+			_ = os.RemoveAll(tmpDir)
 			return "", formatCloneError(repo, err)
+		}
+		if err := ctx.Err(); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", err
 		}
 		return tmpDir, nil
 	}
@@ -166,26 +201,34 @@ func cloneRepo(repo, ref string) (string, error) {
 	if isCommitSHA(ref) {
 		hash := plumbing.NewHash(ref)
 		if hash.IsZero() {
-			os.RemoveAll(tmpDir)
-			return "", fmt.Errorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
+			_ = os.RemoveAll(tmpDir)
+			return "", notFoundErrorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
 		}
 		cloneOpts := &git.CloneOptions{
 			URL:  repo,
 			Auth: auth,
 		}
-		r, err := git.PlainClone(tmpDir, false, cloneOpts)
+		r, err := git.PlainCloneContext(ctx, tmpDir, false, cloneOpts)
 		if err != nil {
-			os.RemoveAll(tmpDir)
+			_ = os.RemoveAll(tmpDir)
 			return "", formatCloneError(repo, err)
+		}
+		if err := ctx.Err(); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", err
 		}
 		wt, err := r.Worktree()
 		if err != nil {
-			os.RemoveAll(tmpDir)
+			_ = os.RemoveAll(tmpDir)
 			return "", fmt.Errorf("opening worktree: %w", err)
 		}
 		if err := wt.Checkout(&git.CheckoutOptions{Hash: hash}); err != nil {
-			os.RemoveAll(tmpDir)
-			return "", fmt.Errorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
+			_ = os.RemoveAll(tmpDir)
+			return "", notFoundErrorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
+		}
+		if err := ctx.Err(); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", err
 		}
 		return tmpDir, nil
 	}
@@ -199,13 +242,20 @@ func cloneRepo(repo, ref string) (string, error) {
 		Auth:          auth,
 	}
 	branchErr := func() error {
-		_, err := git.PlainClone(tmpDir, false, cloneOptsBranch)
+		_, err := git.PlainCloneContext(ctx, tmpDir, false, cloneOptsBranch)
 		return err
 	}()
 	if branchErr == nil {
+		if err := ctx.Err(); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", err
+		}
 		return tmpDir, nil
 	}
-	os.RemoveAll(tmpDir)
+	_ = os.RemoveAll(tmpDir)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 
 	tmpDir, err = os.MkdirTemp("", "sage-clone-*")
 	if err != nil {
@@ -219,13 +269,20 @@ func cloneRepo(repo, ref string) (string, error) {
 		Auth:          auth,
 	}
 	tagErr := func() error {
-		_, err := git.PlainClone(tmpDir, false, cloneOptsTag)
+		_, err := git.PlainCloneContext(ctx, tmpDir, false, cloneOptsTag)
 		return err
 	}()
 	if tagErr == nil {
+		if err := ctx.Err(); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", err
+		}
 		return tmpDir, nil
 	}
-	os.RemoveAll(tmpDir)
+	_ = os.RemoveAll(tmpDir)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 
 	// Only report a missing ref when every attempt actually failed to resolve
 	// one; a transport/auth failure must not be disguised as a bad ref.
@@ -234,7 +291,7 @@ func cloneRepo(repo, ref string) (string, error) {
 			return "", formatCloneError(repo, cerr)
 		}
 	}
-	return "", fmt.Errorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
+	return "", notFoundErrorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
 }
 
 // resolveLatestTag lists a remote's tags and returns the newest by semver-aware
@@ -242,28 +299,38 @@ func cloneRepo(repo, ref string) (string, error) {
 // semver the tag whose commit is newest wins. Listing is read-only; the selected
 // tag is later cloned through the existing cloneRepo ref path.
 func resolveLatestTag(repo string) (string, error) {
-	auth := gitAuthForRepo(repo)
-	names, err := listRemoteTags(repo, auth)
+	return resolveLatestTagContext(context.Background(), repo)
+}
+
+func resolveLatestTagContext(ctx context.Context, repo string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	auth := gitAuthForRepoContext(ctx, repo)
+	names, err := listRemoteTagsContext(ctx, repo, auth)
 	if err != nil {
 		return "", err
 	}
 	if len(names) == 0 {
-		return "", fmt.Errorf("no tags found in %s", redactURL(repo))
+		return "", notFoundErrorf("no tags found in %s", redactURL(repo))
 	}
 	if best, ok := newestSemverTag(names); ok {
 		return best, nil
 	}
-	return newestTagByCommitDate(repo, auth, names)
+	return newestTagByCommitDateContext(ctx, repo, auth, names)
 }
 
-// listRemoteTags returns the short names of every tag advertised by the remote,
+// listRemoteTagsContext returns the short names of every tag advertised by the remote,
 // folding peeled ("^{}") duplicates away.
-func listRemoteTags(repo string, auth transport.AuthMethod) ([]string, error) {
+func listRemoteTagsContext(ctx context.Context, repo string, auth transport.AuthMethod) ([]string, error) {
 	rem := git.NewRemote(memory.NewStorage(), &gitconfig.RemoteConfig{
 		Name: "origin",
 		URLs: []string{repo},
 	})
-	refs, err := rem.List(&git.ListOptions{Auth: auth})
+	refs, err := rem.ListContext(ctx, &git.ListOptions{Auth: auth})
 	if err != nil {
 		return nil, formatCloneError(repo, err)
 	}
@@ -359,10 +426,10 @@ func (a semver) compare(b semver) int {
 	}
 }
 
-// newestTagByCommitDate is the fallback ordering for repositories whose tags are
+// newestTagByCommitDateContext is the fallback ordering for repositories whose tags are
 // not semantic versions: it fetches the tags into memory and returns the one
 // pointing at the most recent commit.
-func newestTagByCommitDate(repo string, auth transport.AuthMethod, names []string) (string, error) {
+func newestTagByCommitDateContext(ctx context.Context, repo string, auth transport.AuthMethod, names []string) (string, error) {
 	want := make(map[string]bool, len(names))
 	for _, n := range names {
 		want[n] = true
@@ -373,7 +440,7 @@ func newestTagByCommitDate(repo string, auth transport.AuthMethod, names []strin
 		Name: "origin",
 		URLs: []string{repo},
 	})
-	err := rem.Fetch(&git.FetchOptions{
+	err := rem.FetchContext(ctx, &git.FetchOptions{
 		Auth:     auth,
 		RefSpecs: []gitconfig.RefSpec{"+refs/tags/*:refs/tags/*"},
 	})
@@ -410,7 +477,7 @@ func newestTagByCommitDate(repo string, auth transport.AuthMethod, names []strin
 		return "", err
 	}
 	if best == "" {
-		return "", fmt.Errorf("no tags found in %s", redactURL(repo))
+		return "", notFoundErrorf("no tags found in %s", redactURL(repo))
 	}
 	return best, nil
 }

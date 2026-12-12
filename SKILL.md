@@ -47,4 +47,4 @@ sage skills remove <name>
 - Memories: `~/.agents/memories/<name>/`
 - Commands: `~/.agents/commands/<name>` (a file; `<name>` keeps its extension)
 
-Only skills, agents, tasks, and memories have their own subcommand (`sage skills|agents|tasks|memories` with `add`, `list`, `remove`). Commands are installed by `sage add`; `sage sync` picks up commands newly found in a registered local directory, but a command tracked from a remote repository is not re-fetched, and `sage list` does not show commands.
+Only skills, agents, tasks, and memories have their own subcommand (`sage skills|agents|tasks|memories` with `add`, `list`, `remove`). Commands are installed by `sage add` and shown by `sage list`; `sage sync` picks up commands newly found in a registered local directory and mirrors global `~/.agents/commands/*.md` into installed harnesses, while a command tracked from a remote repository is not re-fetched.

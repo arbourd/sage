@@ -1,0 +1,38 @@
+schema_version: 1
+active_profiles:
+  - core
+profiles:
+  core:
+    description: Always-on baseline engineering skills
+    agents:
+      - reviewer
+  go:
+    description: Go language, CLI, and release workflows
+    includes:
+      - core
+    detect_files:
+      - go.mod
+    detect_grep:
+      - "go.mod:github.com/spf13/cobra"
+  web:
+    description: Frontend TypeScript, CSS, and UI workflows
+    includes:
+      - core
+    detect_files:
+      - package.json
+skills:
+  - name: git-commit
+    repo: https://github.com/owner/team-skills
+    path: skills/git-commit
+    ref: v1.0.0
+    profiles: [core]
+  - name: go
+    repo: https://github.com/spf13/go-skills
+    path: go
+    ref: main
+    profiles: [go]
+  - name: frontend-patterns
+    repo: ""
+    path: skills/frontend-patterns
+    local_path: ~/code/team-skills
+    profiles: [web]

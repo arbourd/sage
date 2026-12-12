@@ -79,6 +79,7 @@ func TestLocalProfileUseBridgesClaudeSkillsAndExcludesGit(t *testing.T) {
 
 func TestSyncScopedRulesEmitsClaudeAndAGYAndPrunesDeleted(t *testing.T) {
 	fakeHome := t.TempDir()
+	t.Setenv("SAGE_GEMINI_PLUGIN", "sage-agents")
 	agentsDir := filepath.Join(fakeHome, ".agents")
 	if err := os.MkdirAll(filepath.Join(agentsDir, "rules"), 0o755); err != nil {
 		t.Fatal(err)
@@ -129,6 +130,6 @@ func TestSyncScopedRulesEmitsClaudeAndAGYAndPrunesDeleted(t *testing.T) {
 		t.Fatalf("expected removed rule pruned from ~/.claude/rules")
 	}
 	if _, err := os.Stat(filepath.Join(fakeHome, ".gemini", "config", "plugins", "sage-agents", "rules", "go.md")); !os.IsNotExist(err) {
-		t.Fatalf("expected removed rule pruned from AGY sage-agents/rules")
+		t.Fatalf("expected removed rule pruned from Gemini plugin rules")
 	}
 }

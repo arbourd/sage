@@ -124,7 +124,7 @@ func LoadConfigForRemove(dir string) (*Config, error) {
 
 func loadConfig(dir string, validate bool) (*Config, error) {
 	path := filepath.Join(dir, "sage.yaml")
-	data, err := os.ReadFile(path)
+	data, err := readBoundedFile(path, maxConfigFileBytes)
 	if os.IsNotExist(err) {
 		return &Config{SchemaVersion: CurrentSchemaVersion}, nil
 	}
@@ -139,7 +139,7 @@ func loadConfig(dir string, validate bool) (*Config, error) {
 		if errors.Is(err, io.EOF) {
 			return &Config{SchemaVersion: CurrentSchemaVersion}, nil
 		}
-		return nil, fmt.Errorf("parsing %s: %w", path, err)
+		return nil, conflictError(fmt.Errorf("parsing %s: %w", path, err))
 	}
 
 	var extra any
@@ -150,31 +150,32 @@ func loadConfig(dir string, validate bool) (*Config, error) {
 		// A trailing "---" yields a null document, which is a normal editing
 		// artifact; anything else is real extra content.
 		if extra != nil {
-			return nil, fmt.Errorf("parsing %s: multiple YAML documents not supported", path)
+			return nil, conflictErrorf("parsing %s: multiple YAML documents not supported", path)
 		}
 	default:
-		return nil, fmt.Errorf("parsing %s: %w", path, err)
+		return nil, conflictError(fmt.Errorf("parsing %s: %w", path, err))
 	}
 
-	if cfg.SchemaVersion == CurrentSchemaVersion {
+	switch cfg.SchemaVersion {
+	case CurrentSchemaVersion:
 		// Supported schema version.
-	} else if cfg.SchemaVersion == 0 {
+	case 0:
 		// Distinguish between unversioned legacy manifest (absent key) and explicit schema_version: 0.
 		var rawMap map[string]any
 		if err := yaml.Unmarshal(data, &rawMap); err == nil && rawMap != nil {
 			if _, exists := rawMap["schema_version"]; exists {
-				return nil, fmt.Errorf("unsupported schema_version 0 in %s (supported: %d)", path, CurrentSchemaVersion)
+				return nil, conflictErrorf("unsupported schema_version 0 in %s (supported: %d)", path, CurrentSchemaVersion)
 			}
 		}
 		// Absent key: unversioned legacy manifest, treat as legacy version 1.
 		cfg.SchemaVersion = CurrentSchemaVersion
-	} else {
-		return nil, fmt.Errorf("unsupported schema_version %d in %s (supported: %d)", cfg.SchemaVersion, path, CurrentSchemaVersion)
+	default:
+		return nil, conflictErrorf("unsupported schema_version %d in %s (supported: %d)", cfg.SchemaVersion, path, CurrentSchemaVersion)
 	}
 
 	if validate {
 		if err := cfg.Validate(); err != nil {
-			return nil, fmt.Errorf("invalid manifest %s: %w", path, err)
+			return nil, conflictError(fmt.Errorf("invalid manifest %s: %w", path, err))
 		}
 	}
 	return &cfg, nil
@@ -335,6 +336,62 @@ func sameResource(a, b Resource) bool {
 		portableLocalPath(a.LocalPath) == portableLocalPath(b.LocalPath)
 }
 
+type indexedResource struct {
+	kind     ResourceKind
+	resource Resource
+}
+
+// buildCollisionIndex builds an O(1) lookup table from canonicalResourceName
+// to existing entries in c so batch validation runs in O(N + M) instead of
+// O(N * M).
+func (c *Config) buildCollisionIndex() map[string][]indexedResource {
+	if c == nil {
+		return nil
+	}
+	total := len(c.Skills) + len(c.Agents) + len(c.Tasks) + len(c.Memories) + len(c.Commands)
+	idx := make(map[string][]indexedResource, total)
+	add := func(kind ResourceKind, rs []Resource) {
+		for _, r := range rs {
+			key := canonicalResourceName(r.Name)
+			idx[key] = append(idx[key], indexedResource{kind: kind, resource: r})
+		}
+	}
+	add(KindSkill, c.Skills)
+	add(KindAgent, c.Agents)
+	add(KindTask, c.Tasks)
+	add(KindMemory, c.Memories)
+	add(KindCommand, c.Commands)
+	return idx
+}
+
+func checkCollisionAgainst(entries []indexedResource, kind ResourceKind, r Resource) error {
+	for _, s := range entries {
+		existing := s.resource
+		if s.kind == kind {
+			if existing.Name == r.Name && sameResource(existing, r) {
+				// Identical resource re-added: an unchanged entry introduces
+				// no collision, so nothing else needs checking.
+				return nil
+			}
+			if existing.Name == r.Name {
+				if kind == KindCommand {
+					return conflictErrorf("command name %q already tracks a different source (%s); edit %s to change it", r.Name, describeSource(existing), "sage.yaml")
+				}
+				return conflictErrorf("resource name %q already tracks a different source (%s); remove it first", r.Name, describeSource(existing))
+			}
+			return conflictErrorf("resource name %q collides with existing %q (same portable name)", r.Name, existing.Name)
+		}
+		// Cross-kind collisions are rejected too, except when a command is
+		// involved: commands have no CLI lifecycle, so such an entry could
+		// not be cleared from the command line.
+		if s.kind == KindCommand || kind == KindCommand {
+			continue
+		}
+		return conflictErrorf("resource name %q collides with existing %s %q (same portable name)", r.Name, s.kind, existing.Name)
+	}
+	return nil
+}
+
 // checkCollision reports an error if r collides with any existing resource in c.
 // Re-adding an identical resource of the same kind is permitted as idempotent;
 // reusing a name for a *different* source is a collision.
@@ -351,35 +408,15 @@ func (c *Config) checkCollision(kind ResourceKind, r Resource) error {
 		{KindCommand, c.Commands},
 	}
 
+	var matches []indexedResource
 	for _, s := range slices {
 		for _, existing := range s.resources {
-			if canonicalResourceName(existing.Name) != rKey {
-				continue
+			if canonicalResourceName(existing.Name) == rKey {
+				matches = append(matches, indexedResource{kind: s.kind, resource: existing})
 			}
-			if s.kind == kind {
-				if existing.Name == r.Name && sameResource(existing, r) {
-					// Identical resource re-added: an unchanged entry introduces
-					// no collision, so nothing else needs checking.
-					return nil
-				}
-				if existing.Name == r.Name {
-					if kind == KindCommand {
-						return fmt.Errorf("command name %q already tracks a different source (%s); edit %s to change it", r.Name, describeSource(existing), "sage.yaml")
-					}
-					return fmt.Errorf("resource name %q already tracks a different source (%s); remove it first", r.Name, describeSource(existing))
-				}
-				return fmt.Errorf("resource name %q collides with existing %q (same portable name)", r.Name, existing.Name)
-			}
-			// Cross-kind collisions are rejected too, except when a command is
-			// involved: commands have no CLI lifecycle, so such an entry could
-			// not be cleared from the command line.
-			if s.kind == KindCommand || kind == KindCommand {
-				continue
-			}
-			return fmt.Errorf("resource name %q collides with existing %s %q (same portable name)", r.Name, s.kind, existing.Name)
 		}
 	}
-	return nil
+	return checkCollisionAgainst(matches, kind, r)
 }
 
 // describeSource renders a resource's origin for collision errors.
@@ -419,8 +456,41 @@ type batchItem struct {
 	Resource Resource
 }
 
+// addResourceValidated inserts or updates r in c without rescanning the entire
+// manifest for collisions. Callers MUST have already validated r with
+// validateBatch or partitionBatch.
+func (c *Config) addResourceValidated(kind ResourceKind, r Resource) error {
+	var slice *[]Resource
+	switch kind {
+	case KindSkill:
+		slice = &c.Skills
+	case KindAgent:
+		slice = &c.Agents
+	case KindTask:
+		slice = &c.Tasks
+	case KindMemory:
+		slice = &c.Memories
+	case KindCommand:
+		slice = &c.Commands
+	default:
+		return fmt.Errorf("unknown resource kind %q", kind)
+	}
+	for i, existing := range *slice {
+		if existing.Name == r.Name {
+			if len(r.Profiles) == 0 && len(existing.Profiles) > 0 {
+				r.Profiles = existing.Profiles
+			}
+			(*slice)[i] = r
+			return nil
+		}
+	}
+	*slice = append(*slice, r)
+	return nil
+}
+
 func validateBatch(cfg *Config, items []batchItem) error {
 	seenInBatch := make(map[string][]batchItem, len(items))
+	existingIdx := cfg.buildCollisionIndex()
 	for _, item := range items {
 		if _, err := validateResourceName(item.Resource.Name); err != nil {
 			return err
@@ -430,18 +500,18 @@ func validateBatch(cfg *Config, items []batchItem) error {
 		// two same-name non-command items must not mask their collision.
 		for _, existing := range seenInBatch[key] {
 			if existing.Kind == item.Kind {
-				return fmt.Errorf("%s %q and %q in batch sanitize or case-fold to the same portable name %q",
+				return conflictErrorf("%s %q and %q in batch sanitize or case-fold to the same portable name %q",
 					item.Kind, item.Resource.Name, existing.Resource.Name, key)
 			}
 			if existing.Kind != KindCommand && item.Kind != KindCommand {
-				return fmt.Errorf("%s %q and %s %q in batch sanitize or case-fold to the same portable name %q",
+				return conflictErrorf("%s %q and %s %q in batch sanitize or case-fold to the same portable name %q",
 					item.Kind, item.Resource.Name, existing.Kind, existing.Resource.Name, key)
 			}
 		}
 		seenInBatch[key] = append(seenInBatch[key], item)
 
-		if cfg != nil {
-			if err := cfg.checkCollision(item.Kind, item.Resource); err != nil {
+		if existingIdx != nil {
+			if err := checkCollisionAgainst(existingIdx[key], item.Kind, item.Resource); err != nil {
 				return err
 			}
 		}
@@ -453,37 +523,50 @@ func validateBatch(cfg *Config, items []batchItem) error {
 // those that may not. Every member of a within-batch canonical-name collision is
 // rejected so neither side is written, while unrelated items still proceed.
 func partitionBatch(cfg *Config, items []batchItem) ([]batchItem, []error) {
+	keys := make([]string, len(items))
+	byKey := make(map[string][]int, len(items))
+	for i, item := range items {
+		k := canonicalResourceName(item.Resource.Name)
+		keys[i] = k
+		byKey[k] = append(byKey[k], i)
+	}
+
 	rejected := make([]bool, len(items))
-	for i := range items {
-		for j := i + 1; j < len(items); j++ {
-			if canonicalResourceName(items[i].Resource.Name) != canonicalResourceName(items[j].Resource.Name) {
-				continue
+	for _, idxs := range byKey {
+		if len(idxs) < 2 {
+			continue
+		}
+		for a := 0; a < len(idxs); a++ {
+			i := idxs[a]
+			for b := a + 1; b < len(idxs); b++ {
+				j := idxs[b]
+				// Mirror checkCollision: a cross-kind collision involving a command
+				// is permitted (commands have no CLI removal path).
+				if items[i].Kind != items[j].Kind && (items[i].Kind == KindCommand || items[j].Kind == KindCommand) {
+					continue
+				}
+				rejected[i] = true
+				rejected[j] = true
 			}
-			// Mirror checkCollision: a cross-kind collision involving a command
-			// is permitted (commands have no CLI removal path).
-			if items[i].Kind != items[j].Kind && (items[i].Kind == KindCommand || items[j].Kind == KindCommand) {
-				continue
-			}
-			rejected[i] = true
-			rejected[j] = true
 		}
 	}
 
+	existingIdx := cfg.buildCollisionIndex()
 	var accepted []batchItem
 	var errs []error
 	for i, item := range items {
 		if rejected[i] {
-			errs = append(errs, fmt.Errorf(
+			errs = append(errs, conflictErrorf(
 				"resource name %q collides with another new resource in the same batch (portable name %q)",
-				item.Resource.Name, canonicalResourceName(item.Resource.Name)))
+				item.Resource.Name, keys[i]))
 			continue
 		}
 		if _, err := validateResourceName(item.Resource.Name); err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if cfg != nil {
-			if err := cfg.checkCollision(item.Kind, item.Resource); err != nil {
+		if existingIdx != nil {
+			if err := checkCollisionAgainst(existingIdx[keys[i]], item.Kind, item.Resource); err != nil {
 				errs = append(errs, err)
 				continue
 			}

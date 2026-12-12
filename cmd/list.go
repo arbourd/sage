@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"text/tabwriter"
@@ -11,44 +12,49 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var listJSON bool
+func newListCmd(root *rootOptions) *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "List all managed resources",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := LoadConfig(root.agentsDir)
+			if err != nil {
+				return err
+			}
 
-var listCmd = &cobra.Command{
-	Use:   "list",
-	Short: "List all managed resources",
-	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, err := LoadConfig(agentsDir)
-		if err != nil {
-			return err
-		}
+			out := root.stdout()
+			if asJSON {
+				return printListJSON(out, cfg)
+			}
 
-		if listJSON {
-			return printJSON(cfg)
-		}
+			total := len(cfg.Skills) + len(cfg.Agents) + len(cfg.Tasks) + len(cfg.Memories) + len(cfg.Commands)
+			if total == 0 {
+				_, _ = fmt.Fprintln(out, "No resources in manifest. Use 'sage add' to add one.")
+				root.infoln()
+				root.infoln(emptyOnboardingHint())
+				return nil
+			}
 
-		total := len(cfg.Skills) + len(cfg.Agents) + len(cfg.Tasks) + len(cfg.Memories) + len(cfg.Commands)
-		if total == 0 {
-			fmt.Println("No resources in manifest. Use 'sage add' to add one.")
-			fmt.Println()
-			fmt.Println(emptyOnboardingHint())
+			w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+
+			printGroup(w, "Skills", cfg.Skills)
+			printGroup(w, "Agents", cfg.Agents)
+			printGroup(w, "Tasks", cfg.Tasks)
+			printGroup(w, "Memories", cfg.Memories)
+			printGroup(w, "Commands", cfg.Commands)
+
+			if err := w.Flush(); err != nil {
+				return err
+			}
+			root.infoln()
+			root.infoln("  → sage show <name> to open · sage sync --preview to check drift")
 			return nil
-		}
-
-		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-
-		printGroup(w, "Skills", cfg.Skills)
-		printGroup(w, "Agents", cfg.Agents)
-		printGroup(w, "Tasks", cfg.Tasks)
-		printGroup(w, "Memories", cfg.Memories)
-		printGroup(w, "Commands", cfg.Commands)
-
-		if err := w.Flush(); err != nil {
-			return err
-		}
-		fmt.Println()
-		fmt.Println("  → sage show <name> to open · sage sync --preview to check drift")
-		return nil
-	},
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "output the manifest as JSON")
+	return cmd
 }
 
 // emptyOnboardingHint is printed under every "No resources in manifest" empty
@@ -110,9 +116,9 @@ type listEntry struct {
 	LocalPath string `json:"local_path"`
 }
 
-// printJSON writes the manifest as one compact JSON document followed by a
+// printListJSON writes the manifest as one compact JSON document followed by a
 // newline. Entries are sorted by name within each kind, matching the table.
-func printJSON(cfg *Config) error {
+func printListJSON(w io.Writer, cfg *Config) error {
 	out := listOutput{
 		Skills:   toEntries(cfg.Skills),
 		Agents:   toEntries(cfg.Agents),
@@ -120,7 +126,7 @@ func printJSON(cfg *Config) error {
 		Memories: toEntries(cfg.Memories),
 		Commands: toEntries(cfg.Commands),
 	}
-	enc := json.NewEncoder(os.Stdout)
+	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 	return enc.Encode(out)
 }
@@ -132,7 +138,7 @@ func toEntries(resources []Resource) []listEntry {
 	for _, r := range resources {
 		entries = append(entries, listEntry{
 			Name:      r.Name,
-			Repo:      r.Repo,
+			Repo:      redactURL(r.Repo),
 			Path:      r.Path,
 			Ref:       r.Ref,
 			LocalPath: r.LocalPath,
@@ -153,8 +159,8 @@ func printGroup(w *tabwriter.Writer, label string, resources []Resource) {
 		return cmp.Compare(a.Name, b.Name)
 	})
 
-	fmt.Fprintf(w, "\n%s:\n", label)
-	fmt.Fprintln(w, "  NAME\tSOURCE\tPATH\tREF")
+	_, _ = fmt.Fprintf(w, "\n%s:\n", label)
+	_, _ = fmt.Fprintln(w, "  NAME\tSOURCE\tPATH\tREF")
 	for _, r := range resources {
 		source := redactURL(r.Repo)
 		ref := r.Ref
@@ -164,11 +170,6 @@ func printGroup(w *tabwriter.Writer, label string, resources []Resource) {
 		} else if ref == "" {
 			ref = "(default)"
 		}
-		fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", r.Name, source, r.Path, ref)
+		_, _ = fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", r.Name, source, r.Path, ref)
 	}
-}
-
-func init() {
-	listCmd.Flags().BoolVar(&listJSON, "json", false, "output the manifest as JSON")
-	rootCmd.AddCommand(listCmd)
 }

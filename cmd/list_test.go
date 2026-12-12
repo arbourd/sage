@@ -36,18 +36,16 @@ func listFixture(t *testing.T, dir string) {
 	}
 }
 
-// runList runs `sage list` with the JSON flag set or cleared, capturing stdout
-// and restoring the flag so tests do not leak state into one another.
+// runList runs `sage list` with the JSON flag set or cleared, returning stdout.
 func runList(t *testing.T, asJSON bool) string {
 	t.Helper()
-	prev := listJSON
-	listJSON = asJSON
-	t.Cleanup(func() { listJSON = prev })
-
-	var runErr error
-	out := captureStdout(t, func() { runErr = listCmd.RunE(listCmd, nil) })
-	if runErr != nil {
-		t.Fatalf("list: %v", runErr)
+	args := []string{"list"}
+	if asJSON {
+		args = append(args, "--json")
+	}
+	out, _, err := runCLI(t, args...)
+	if err != nil {
+		t.Fatalf("list: %v", err)
 	}
 	return out
 }
@@ -189,10 +187,11 @@ func TestListJSONOnUnreadableManifestFailsLikeHumanOutput(t *testing.T) {
 	}
 
 	for _, asJSON := range []bool{false, true} {
-		prev := listJSON
-		listJSON = asJSON
-		err := listCmd.RunE(listCmd, nil)
-		listJSON = prev
+		args := []string{"list"}
+		if asJSON {
+			args = append(args, "--json")
+		}
+		_, _, err := runCLI(t, args...)
 		if err == nil {
 			t.Fatalf("list --json=%v succeeded on an invalid manifest, want an error", asJSON)
 		}
@@ -210,7 +209,7 @@ func TestLocalDiscoveryHintFound(t *testing.T) {
 	if err := os.Chdir(work); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chdir(orig)
+	defer func() { _ = os.Chdir(orig) }()
 	hint := localDiscoveryHint()
 	if !strings.Contains(hint, "sage add .") {
 		t.Errorf("localDiscoveryHint with discoverable resources = %q, want sage add . hint", hint)
@@ -226,7 +225,7 @@ func TestLocalDiscoveryHintEmpty(t *testing.T) {
 	if err := os.Chdir(work); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chdir(orig)
+	defer func() { _ = os.Chdir(orig) }()
 	if got := localDiscoveryHint(); got != "" {
 		t.Errorf("localDiscoveryHint in empty dir = %q, want empty", got)
 	}
@@ -238,7 +237,7 @@ func TestEmptyOnboardingHintFallsBackToRemote(t *testing.T) {
 	if err := os.Chdir(work); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chdir(orig)
+	defer func() { _ = os.Chdir(orig) }()
 	hint := emptyOnboardingHint()
 	if !strings.Contains(hint, "spf13/go-skills/go") {
 		t.Errorf("emptyOnboardingHint without local resources = %q, want remote starter", hint)
@@ -257,7 +256,7 @@ func TestEmptyOnboardingHintPrefersLocalWhenPresent(t *testing.T) {
 	if err := os.Chdir(work); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chdir(orig)
+	defer func() { _ = os.Chdir(orig) }()
 	hint := emptyOnboardingHint()
 	if !strings.Contains(hint, "sage add .") {
 		t.Errorf("hint with local resources = %q, want sage add .", hint)

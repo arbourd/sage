@@ -74,24 +74,24 @@ profiles:
     detect_files: ["GDD.md", "*.spcscore"]
     detect_grep: ["go.mod:github.com/hajimehoshi/ebiten"]
   writing:
-    description: blog article pipeline, voice rubric, copyediting, and humanizer
+    description: Editorial pipeline, copyediting, and voice guidelines
     detect_files: ["concept.md", "plan.md", "evaluation.md"]
   web-design:
-    description: Frontend UI/UX, Hallmark, Impeccable, CSS motion, Hugo, Svelte, and shadcn
+    description: Frontend UI/UX, CSS motion, Hugo, Svelte, and React components
     detect_files: ["hugo.toml", "svelte.config.js", "components.json", "DESIGN.md", "SITE.md"]
   ops:
-    description: Homelab, Obsidian vault operations, Google Workspace (gog), and Orca environments
-    detect_files: ["orca.yaml"]
+    description: Infrastructure, automation, and workspace operations
+    detect_files: ["Dockerfile", "docker-compose.yml"]
   pm:
-    description: Product charters, PRDs, red-teaming, assumption audits, and master schedules
+    description: Product charters, PRDs, architecture specs, and planning
   growth:
-    description: SEO, CRO, copywriting, ads, lifecycle email, pricing, and launch playbooks
+    description: Marketing, SEO, analytics, and launch playbooks
 
 skills:
-  - name: i-have-adhd
+  - name: verification-before-completion
     repo: ""
-    path: i-have-adhd
-    local_path: ~/code/steve-skills
+    path: verification-before-completion
+    local_path: ~/code/my-skills
     profiles: [core]
   - name: go
     repo: ""
@@ -106,24 +106,24 @@ skills:
   - name: balance-check
     repo: ""
     path: balance-check
-    local_path: ~/code/steve-skills
+    local_path: ~/code/my-skills
     profiles: [game-dev]
 ```
 
 ---
 
-## Canonical Profile Taxonomy (`dotagents`)
+## Example Profile Taxonomy
 
-| Profile | Target Repo / Trigger | Skills Included | Agents Included |
+| Profile | Target Repo / Trigger | Example Skills | Example Agents |
 | :--- | :--- | :--- | :--- |
-| **`core`** *(Global)* | Always active globally | `i-have-adhd`, `verification-before-completion`, `git-commit`, `sage`, `kata`, `roborev-fix`, `systematic-debugging`, `simplify`, `remember`, `obsidian-capture`, `commit-and-delegate`, `find-skills`, `context-budget`, `using-git-worktrees`, `repo-setup` (15) | `pm`, `implement`, `orch`, `orchestrator`, `deep-think`, `ship`, `vault-ops` |
-| **`go`** | `go.mod` | `go`, `cobra-viper`, `cli-style`, `cli-design`, `go-profiling`, `go-release`, `go-spec-reviewer`, `fileflow-pathologize`, `wails`, `tdd`, `gauntlet`, `crucible`, `distill`, `simplicity-refactor-loop`, `project-audit` (15) | `gauntlet`, `crucible` |
-| **`game-dev`** | `ebiten` in `go.mod`, `GDD.md` | Includes `go` + `vibe-game-developer`, `ebitengineer`, `game-design`, `procedural-art`, `procedural-composer`, `sprite-animation`, `nes-spc-composition`, `gemini-image`, `balance-check` (9 + `go`) | `gauntlet`, `crucible` |
-| **`writing`** | `content/posts/`, `concept.md` | `article-pipeline`, `article-ideation`, `article-planning`, `article-research`, `article-writing`, `article-editing`, `article-revision`, `article-copyedit`, `article-citation-audit`, `article-red-team`, `article-illustrator`, `article-publishing`, `article-seo`, `article-promotion`, `article-gauntlet`, `spf13-voice`, `humanizer`, `tighten`, `nat-write`, `ste-writing`, `narrative-structure`, `storytelling`, `deconstruct`, `decorator`, `article-extractor` (25) | `author`, `article-gauntlet` |
-| **`web-design`** | `hugo.toml`, `package.json`, `DESIGN.md` | `impeccable`, `hallmark`, `design-taste-frontend`, `css-motion`, `shadcn-ui`, `react-components`, `stitch-react-components`, `stitch-loop`, `design-md`, `site-md`, `enhance-prompt`, `remotion`, `svelte-skills`, `hugo`, `laws-of-ux`, `ux-cognitive-flow`, `explain-interface`, `teardown`, `state-machine`, `break`, `build-design`, `desktop-gui-dev` (22) | Core |
-| **`ops`** | `orca.yaml`, vault / homelab | `obsidian-hybrid-search`, `obsidian-vault-guide`, `obsidian-daily`, `obsidian-weekly`, `obsidian-focus`, `obsidian-cli`, `obsidian-markdown`, `obsidian-bases`, `json-canvas`, `defuddle`, `validate-daily`, `daily-harvest`, `harvest-cli`, `weekly-partner`, `meeting-attribution`, `person-enricher`, `gdoc-transcript-sync`, `gog`, `orca-cli`, `orca-per-workspace-env`, `orchestration`, `hermes` (22) | `infra`, `vault-ops` |
-| **`pm`** | Strategy / spec repos | `pm-charter`, `pm-prd`, `pm-advisor`, `pm-facilitator`, `strategic-partner`, `assumption-audit`, `plan-red-team`, `master-schedule`, `prd`, `create-specification`, `feature-forge`, `grill-me`, `to-spec`, `to-tickets`, `architecture-designer`, `api-designer`, `the-fool`, `uno-reverse` (18) | `pm`, `deep-think` |
-| **`growth`** | Explicit opt-in (`sage profile use growth`) | All 35+ marketing, SEO, CRO, copywriting, ads, lifecycle email, pricing, launch, competitor, and social skills | Core |
+| **`core`** *(Global)* | Always active globally | `verification-before-completion`, `git-commit`, `sage`, `systematic-debugging`, `simplify`, `using-git-worktrees` | `pm`, `implement`, `reviewer`, `ship` |
+| **`go`** | `go.mod` | `go`, `cobra-viper`, `cli-style`, `go-profiling`, `go-release`, `tdd` | `reviewer` |
+| **`game-dev`** | `ebiten` in `go.mod`, `GDD.md` | Includes `go` + `ebitengineer`, `game-design`, `sprite-animation` | `reviewer` |
+| **`writing`** | `content/posts/`, `concept.md` | `copyedit`, `editorial-review`, `storytelling` | `author` |
+| **`web-design`** | `hugo.toml`, `package.json`, `DESIGN.md` | `css-motion`, `react-components`, `svelte-skills`, `laws-of-ux` | Core |
+| **`ops`** | `Dockerfile`, `docker-compose.yml` | `infra-runbooks`, `incident-response` | `infra` |
+| **`pm`** | Strategy / spec repos | `prd`, `architecture-designer`, `api-designer` | `pm`, `deep-think` |
+| **`growth`** | Explicit opt-in (`sage profile use growth`) | Marketing, SEO, copywriting, and launch skills | Core |
 
 ---
 
@@ -150,19 +150,19 @@ When `sage profile use <profile...>` or `sage profile use --auto` runs in a proj
    - If `./.claude/` exists in the project, links `./.claude/skills/<name>` and `./.claude/agents/<name>.md`.
 4. Prunes symlinks in `./.agents/skills/` that were previously managed by `sage profile` but are no longer in the active profile set.
 
-### 3. Orca Worktree & Dynamic Activation Mechanics
+### 3. Git Worktree & Dynamic Activation Mechanics
 
-Because Orca (`orca worktree create` / `orca agent launch`) spawns each agent in an isolated git worktree directory, `sage profile` handles worktrees and dynamic loading across three layers:
+When agents run in isolated git worktrees, `sage profile` handles worktrees and dynamic loading across three layers:
 
 1. **Git-Clean Worktree Inheritance (`.agents/.gitignore`)**:
-   - `sage profile use` writes a `.agents/.gitignore` containing `skills/`, `agents/`, `tasks/`, `memories/`, `commands/`, and `!.gitignore`, `!sage.yaml`.
-   - Committing the 3-line `.agents/sage.yaml` (`active_profiles: [game-dev]`) means every new Orca worktree inherits the project's profile declaration without dirtying `git status` with 25 symlinks.
-2. **Automatic Materialization on Worktree Checkout (`post-checkout` / Orca Setup)**:
-   - `sage profile init-hook` (or `roborev`/`kata` repo init) installs a lightweight `post-checkout` git hook (`[ -f .agents/sage.yaml ] && sage profile sync --quiet || sage profile use --auto --quiet`).
-   - When `orca worktree create --run-hooks` creates a worktree, the symlinks materialize from `~/.agents/catalog/` in `<15ms` before the agent's first turn starts.
+   - `sage profile use` writes a `.agents/.gitignore` ignoring materialized state by default.
+   - Committing the 3-line `.agents/sage.yaml` (`active_profiles: [game-dev]`) means every new worktree inherits the project's profile declaration without dirtying `git status` with materialized symlinks.
+2. **Automatic Materialization on Worktree Checkout (`post-checkout`)**:
+   - `sage profile init-hook` installs a lightweight `post-checkout` git hook (`sage profile use --auto --quiet || true`).
+   - When a new worktree is created with hooks enabled, symlinks materialize from `~/.agents/catalog/` in `<15ms` before the agent starts.
 3. **Dynamic Mid-Task & Subagent Loading**:
-   - **New worktree workers / `orca agent launch`**: Receive the newly activated profile immediately at process start because each harness scans `<worktree>/.agents/skills/` and `<worktree>/.claude/skills/` on boot.
-   - **Mid-session in an already-running chat**: Running `sage profile use <name>` immediately links `<worktree>/.agents/skills/<skill>`, making `skill://<name>` and file reads work right away; the top-level `<skills>` system-prompt list refreshes on session reload or child subagent spawn.
+   - **New worktree workers**: Receive the newly activated profile immediately at process start because each harness scans `<worktree>/.agents/skills/` and `<worktree>/.claude/skills/` on boot.
+   - **Mid-session in an already-running chat**: Running `sage profile use <name>` immediately links `<worktree>/.agents/skills/<skill>`, making files readable right away; the top-level skill list refreshes on session reload or child subagent spawn.
 
 ---
 
@@ -199,7 +199,7 @@ sage add <source> --profile <profile>[,<profile>...]
 | **1. Schema & Profile Resolver** | `cmd/config.go`, `cmd/profile_resolve.go`, `cmd/profile_resolve_test.go` | Add `Profiles []string` to `Resource`, `ActiveProfiles []string` + `Profiles map[string]ProfileSpec` to `Config`. Implement cycle-safe transitive `includes` expansion and `detectProfiles(repoRoot, cfg)`. | ~25 min |
 | **2. Catalog & Active Link Layer** | `cmd/install.go`, `cmd/sync.go`, `cmd/host_sync.go`, `cmd/sync_test.go` | Route `sage sync` when `ActiveProfiles` is non-empty through `~/.agents/catalog/<kind>/<name>` and reconcile active symlinks in `~/.agents/skills/` and `~/.gemini/config/skills/`. Preserve legacy direct install when `ActiveProfiles` is empty. | ~45 min |
 | **3. `sage profile` Subcommands & `--profile` Flag** | `cmd/profile.go`, `cmd/add.go`, `cmd/profile_test.go` | Implement `sage profile {list,show,detect,use,clear}` with `--auto`, `--global`, `--preview`, `--json`, and shell completion. Add `--profile` flag to `sage add`. | ~35 min |
-| **4. Tag `dotagents/sage.yaml`** | `~/code/dotagents/sage.yaml` | Populate `profiles:` definitions and tag the ~170 skills and 12 agents into `core`, `go`, `game-dev`, `writing`, `web-design`, `ops`, `pm`, and `growth`. | ~15 min |
+| **4. Tag `~/.agents/sage.yaml`** | `~/.agents/sage.yaml` | Populate `profiles:` definitions and tag skills and agents into profiles such as `core`, `go`, `game-dev`, `writing`, `web-design`, `ops`, `pm`, and `growth`. | ~15 min |
 
 ## Verification Criteria
 

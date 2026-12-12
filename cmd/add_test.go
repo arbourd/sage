@@ -57,19 +57,6 @@ func previewFileURL(t *testing.T, dir string) string {
 	return "file:///" + strings.TrimPrefix(filepath.ToSlash(abs), "/")
 }
 
-// withAddFlags sets the add flag globals for a test and restores them after.
-func withAddFlags(t *testing.T, preview bool, name, path, ref string) {
-	t.Helper()
-	prevPreview, prevName, prevPath, prevRef := addPreview, addName, addPath, addRef
-	prevJSON := addPreviewJSON
-	addPreview, addName, addPath, addRef = preview, name, path, ref
-	addPreviewJSON = false
-	t.Cleanup(func() {
-		addPreview, addName, addPath, addRef = prevPreview, prevName, prevPath, prevRef
-		addPreviewJSON = prevJSON
-	})
-}
-
 // assertDirEmpty fails if dir holds any entry.
 func assertDirEmpty(t *testing.T, dir string) {
 	t.Helper()
@@ -92,7 +79,6 @@ const previewTrailer = "Preview only"
 // preview plan text while proving nothing on disk changed.
 func TestAddPreviewRemotePlanNoMutation(t *testing.T) {
 	agentsDir := setupTestAgentsDir(t)
-	withAddFlags(t, true, "", "", "")
 
 	repoDir := t.TempDir()
 	initPreviewRepo(t, repoDir, map[string]string{
@@ -101,16 +87,15 @@ func TestAddPreviewRemotePlanNoMutation(t *testing.T) {
 	})
 	repoURL := previewFileURL(t, repoDir)
 
-	var runErr error
-	out := captureStdout(t, func() {
-		runErr = addCmd.RunE(addCmd, []string{repoURL})
-	})
+	out, errOut, runErr := runCLI(t, "add", "--preview", repoURL)
 	if runErr != nil {
-		t.Fatalf("addCmd preview returned error: %v", runErr)
+		t.Fatalf("add --preview returned error: %v", runErr)
+	}
+	if !strings.Contains(errOut, "Cloning "+repoURL) {
+		t.Errorf("expected Cloning progress on stderr, got:\n%s", errOut)
 	}
 
 	for _, want := range []string{
-		"Cloning " + repoURL,
 		`skill "alpha"`,
 		`agent "beta"`,
 		filepath.Join(agentsDir, "skills", "alpha"),
@@ -138,18 +123,14 @@ func TestAddPreviewRemotePlanNoMutation(t *testing.T) {
 // TestAddPreviewSinglePathRemote asserts the --path plan branch of a remote add.
 func TestAddPreviewSinglePathRemote(t *testing.T) {
 	agentsDir := setupTestAgentsDir(t)
-	withAddFlags(t, true, "", "skills/alpha", "")
 
 	repoDir := t.TempDir()
 	initPreviewRepo(t, repoDir, map[string]string{"skills/alpha/SKILL.md": "---\nname: alpha\n---\n"})
 	repoURL := previewFileURL(t, repoDir)
 
-	var runErr error
-	out := captureStdout(t, func() {
-		runErr = addCmd.RunE(addCmd, []string{repoURL})
-	})
+	out, _, runErr := runCLI(t, "add", "--preview", "--path", "skills/alpha", repoURL)
 	if runErr != nil {
-		t.Fatalf("addCmd preview returned error: %v", runErr)
+		t.Fatalf("add --preview returned error: %v", runErr)
 	}
 	for _, want := range []string{
 		`skill "alpha"`,
@@ -168,17 +149,13 @@ func TestAddPreviewSinglePathRemote(t *testing.T) {
 // symlink plan and creates no symlink or manifest entry.
 func TestAddPreviewLocalPlanNoMutation(t *testing.T) {
 	agentsDir := setupTestAgentsDir(t)
-	withAddFlags(t, true, "", "", "")
 
 	srcDir := t.TempDir()
 	mkFile(t, srcDir, "skills/gamma/SKILL.md", "---\nname: gamma\n---\n")
 
-	var runErr error
-	out := captureStdout(t, func() {
-		runErr = addCmd.RunE(addCmd, []string{srcDir})
-	})
+	out, _, runErr := runCLI(t, "add", "--preview", srcDir)
 	if runErr != nil {
-		t.Fatalf("addCmd preview returned error: %v", runErr)
+		t.Fatalf("add --preview returned error: %v", runErr)
 	}
 
 	src := filepath.Join(srcDir, "skills", "gamma")
@@ -204,17 +181,13 @@ func TestAddPreviewLocalPlanNoMutation(t *testing.T) {
 func TestAddPreviewNameOverride(t *testing.T) {
 	t.Run("valid name shown", func(t *testing.T) {
 		agentsDir := setupTestAgentsDir(t)
-		withAddFlags(t, true, "renamed", "", "")
 
 		srcDir := t.TempDir()
 		mkFile(t, srcDir, "skills/gamma/SKILL.md", "---\nname: gamma\n---\n")
 
-		var runErr error
-		out := captureStdout(t, func() {
-			runErr = addCmd.RunE(addCmd, []string{srcDir})
-		})
+		out, _, runErr := runCLI(t, "add", "--preview", "--name", "renamed", srcDir)
 		if runErr != nil {
-			t.Fatalf("addCmd preview returned error: %v", runErr)
+			t.Fatalf("add --preview returned error: %v", runErr)
 		}
 		if !strings.Contains(out, `skill "renamed"`) {
 			t.Errorf("preview output missing overridden name\n---\n%s", out)
@@ -227,15 +200,11 @@ func TestAddPreviewNameOverride(t *testing.T) {
 
 	t.Run("invalid name rejected", func(t *testing.T) {
 		agentsDir := setupTestAgentsDir(t)
-		withAddFlags(t, true, "bad:name", "", "")
 
 		srcDir := t.TempDir()
 		mkFile(t, srcDir, "skills/gamma/SKILL.md", "---\nname: gamma\n---\n")
 
-		var runErr error
-		_ = captureStdout(t, func() {
-			runErr = addCmd.RunE(addCmd, []string{srcDir})
-		})
+		_, _, runErr := runCLI(t, "add", "--preview", "--name", "bad:name", srcDir)
 		if runErr == nil {
 			t.Fatal("expected invalid --name to be rejected in preview")
 		}
@@ -247,7 +216,6 @@ func TestAddPreviewNameOverride(t *testing.T) {
 // resource succeeds (exit 0) and reports it rather than failing.
 func TestAddPreviewAlreadyTrackedSucceeds(t *testing.T) {
 	agentsDir := setupTestAgentsDir(t)
-	withAddFlags(t, true, "", "", "")
 
 	manifest := "schema_version: 1\nskills:\n  - name: alpha\n    repo: https://example.com/repo\n    path: skills/alpha\n"
 	manifestPath := filepath.Join(agentsDir, "sage.yaml")
@@ -259,10 +227,7 @@ func TestAddPreviewAlreadyTrackedSucceeds(t *testing.T) {
 	initPreviewRepo(t, repoDir, map[string]string{"skills/alpha/SKILL.md": "---\nname: alpha\n---\n"})
 	repoURL := previewFileURL(t, repoDir)
 
-	var runErr error
-	out := captureStdout(t, func() {
-		runErr = addCmd.RunE(addCmd, []string{repoURL})
-	})
+	out, _, runErr := runCLI(t, "add", "--preview", repoURL)
 	if runErr != nil {
 		t.Fatalf("preview of already-tracked resource failed: %v", runErr)
 	}
@@ -285,7 +250,6 @@ func TestAddPreviewAlreadyTrackedSucceeds(t *testing.T) {
 // validation.
 func TestAddPreviewLocalCollisionSucceeds(t *testing.T) {
 	agentsDir := setupTestAgentsDir(t)
-	withAddFlags(t, true, "", "", "")
 
 	manifest := "schema_version: 1\nskills:\n  - name: alpha\n    repo: https://example.com/repo\n    path: skills/alpha\n"
 	manifestPath := filepath.Join(agentsDir, "sage.yaml")
@@ -296,10 +260,7 @@ func TestAddPreviewLocalCollisionSucceeds(t *testing.T) {
 	srcDir := t.TempDir()
 	mkFile(t, srcDir, "skills/alpha/SKILL.md", "---\nname: alpha\n---\n")
 
-	var runErr error
-	out := captureStdout(t, func() {
-		runErr = addCmd.RunE(addCmd, []string{srcDir})
-	})
+	out, _, runErr := runCLI(t, "add", "--preview", srcDir)
 	if runErr != nil {
 		t.Fatalf("local preview with colliding tracked resource failed: %v", runErr)
 	}
@@ -323,14 +284,6 @@ func TestAddPreviewLocalCollisionSucceeds(t *testing.T) {
 	if string(after) != manifest {
 		t.Errorf("preview mutated manifest:\ngot:\n%s\nwant:\n%s", after, manifest)
 	}
-}
-
-// withLatestTag sets the addLatestTag global for a test and restores it after.
-func withLatestTag(t *testing.T, v bool) {
-	t.Helper()
-	prev := addLatestTag
-	addLatestTag = v
-	t.Cleanup(func() { addLatestTag = prev })
 }
 
 // fixtureCommit is one commit in a scripted repository fixture.
@@ -411,22 +364,15 @@ func readTrackedRef(t *testing.T, agentsDir string) string {
 func TestAddLatestTagConflictsWithExplicitRef(t *testing.T) {
 	cases := []struct {
 		name string
-		arg  string
-		ref  string
+		args []string
 	}{
-		{name: "@ref selector", arg: "owner/repo/skill@v1", ref: ""},
-		{name: "--ref flag", arg: "owner/repo/skill", ref: "v1"},
+		{name: "@ref selector", args: []string{"add", "--latest-tag", "owner/repo/skill@v1"}},
+		{name: "--ref flag", args: []string{"add", "--latest-tag", "--ref", "v1", "owner/repo/skill"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			agentsDir := setupTestAgentsDir(t)
-			withAddFlags(t, false, "", "", tc.ref)
-			withLatestTag(t, true)
-
-			var runErr error
-			_ = captureStdout(t, func() {
-				runErr = addCmd.RunE(addCmd, []string{tc.arg})
-			})
+			_, _, runErr := runCLI(t, tc.args...)
 			if runErr == nil || !strings.Contains(runErr.Error(), "cannot combine --latest-tag with an explicit ref") {
 				t.Fatalf("expected conflict error, got: %v", runErr)
 			}
@@ -439,7 +385,6 @@ func TestAddLatestTagConflictsWithExplicitRef(t *testing.T) {
 // the tagged bytes rather than the default branch.
 func TestAddRefSugarInstallsTag(t *testing.T) {
 	agentsDir := setupTestAgentsDir(t)
-	withAddFlags(t, false, "", "", "")
 
 	dir := initCommitRepo(t, []fixtureCommit{
 		{content: "---\nname: alpha\n---\ntagged\n", tag: "v1.2.0", when: time.Now().Add(-time.Hour)},
@@ -447,11 +392,7 @@ func TestAddRefSugarInstallsTag(t *testing.T) {
 	})
 	url := previewFileURL(t, dir) + "@v1.2.0"
 
-	var runErr error
-	_ = captureStdout(t, func() {
-		runErr = addCmd.RunE(addCmd, []string{url})
-	})
-	if runErr != nil {
+	if _, _, runErr := runCLI(t, "add", url); runErr != nil {
 		t.Fatalf("add @ref returned error: %v", runErr)
 	}
 	if got := readTrackedRef(t, agentsDir); got != "v1.2.0" {
@@ -466,18 +407,13 @@ func TestAddRefSugarInstallsTag(t *testing.T) {
 // mutable HEAD and records an empty Ref.
 func TestAddBareArgRecordsNoRef(t *testing.T) {
 	agentsDir := setupTestAgentsDir(t)
-	withAddFlags(t, false, "", "", "")
 
 	dir := initCommitRepo(t, []fixtureCommit{
 		{content: "---\nname: alpha\n---\ntagged\n", tag: "v1.2.0", when: time.Now().Add(-time.Hour)},
 		{content: "---\nname: alpha\n---\nhead\n", when: time.Now()},
 	})
 
-	var runErr error
-	_ = captureStdout(t, func() {
-		runErr = addCmd.RunE(addCmd, []string{previewFileURL(t, dir)})
-	})
-	if runErr != nil {
+	if _, _, runErr := runCLI(t, "add", previewFileURL(t, dir)); runErr != nil {
 		t.Fatalf("bare add returned error: %v", runErr)
 	}
 	if got := readTrackedRef(t, agentsDir); got != "" {
@@ -492,8 +428,6 @@ func TestAddBareArgRecordsNoRef(t *testing.T) {
 // newest semver tag and installs its bytes.
 func TestAddLatestTagInstallsNewestSemver(t *testing.T) {
 	agentsDir := setupTestAgentsDir(t)
-	withAddFlags(t, false, "", "", "")
-	withLatestTag(t, true)
 
 	dir := initCommitRepo(t, []fixtureCommit{
 		{content: "---\nname: alpha\n---\none\n", tag: "v1.0.0", when: time.Now().Add(-3 * time.Hour)},
@@ -501,11 +435,7 @@ func TestAddLatestTagInstallsNewestSemver(t *testing.T) {
 		{content: "---\nname: alpha\n---\nten\n", tag: "v10.0.0", when: time.Now().Add(-time.Hour)},
 	})
 
-	var runErr error
-	_ = captureStdout(t, func() {
-		runErr = addCmd.RunE(addCmd, []string{previewFileURL(t, dir)})
-	})
-	if runErr != nil {
+	if _, _, runErr := runCLI(t, "add", "--latest-tag", previewFileURL(t, dir)); runErr != nil {
 		t.Fatalf("add --latest-tag returned error: %v", runErr)
 	}
 	if got := readTrackedRef(t, agentsDir); got != "v10.0.0" {
@@ -514,26 +444,17 @@ func TestAddLatestTagInstallsNewestSemver(t *testing.T) {
 	if got := readInstalledSkill(t, agentsDir); !strings.Contains(got, "ten") {
 		t.Errorf("installed content = %q, want ten bytes", got)
 	}
-	if got := readInstalledSkill(t, agentsDir); !strings.Contains(got, "ten") {
-		t.Errorf("installed content = %q, want ten bytes", got)
-	}
 }
 
 func TestAddPreviewJSONRequiresPreview(t *testing.T) {
 	setupTestAgentsDir(t)
-	addPreview = false
-	addPreviewJSON = true
-	t.Cleanup(func() { addPreviewJSON = false })
-	if err := addCmd.RunE(addCmd, []string{"owner/repo/skill"}); err == nil || !strings.Contains(err.Error(), "--json requires --preview") {
+	if _, _, err := runCLI(t, "add", "--json", "owner/repo/skill"); err == nil || !strings.Contains(err.Error(), "--json requires --preview") {
 		t.Fatalf("expected --json requires --preview, got: %v", err)
 	}
 }
 
 func TestAddPreviewJSONEmitsMachineReadablePlan(t *testing.T) {
 	agentsDir := setupTestAgentsDir(t)
-	withAddFlags(t, true, "", "", "")
-	addPreviewJSON = true
-	t.Cleanup(func() { addPreviewJSON = false })
 
 	repoDir := t.TempDir()
 	initPreviewRepo(t, repoDir, map[string]string{
@@ -542,10 +463,7 @@ func TestAddPreviewJSONEmitsMachineReadablePlan(t *testing.T) {
 	})
 	repoURL := previewFileURL(t, repoDir)
 
-	var runErr error
-	out := captureStdout(t, func() {
-		runErr = addCmd.RunE(addCmd, []string{repoURL})
-	})
+	out, _, runErr := runCLI(t, "add", "--preview", "--json", repoURL)
 	if runErr != nil {
 		t.Fatalf("add --preview --json returned error: %v", runErr)
 	}
@@ -566,25 +484,17 @@ func TestAddPreviewJSONEmitsMachineReadablePlan(t *testing.T) {
 }
 
 func TestAddPreviewJSONAlreadyTracked(t *testing.T) {
-	agentsDir := setupTestAgentsDir(t)
-	withAddFlags(t, true, "", "", "")
+	setupTestAgentsDir(t)
 	// Seed a tracked resource.
 	repoDir := t.TempDir()
 	initPreviewRepo(t, repoDir, map[string]string{"skills/alpha/SKILL.md": "---\nname: alpha\n---\n"})
 	repoURL := previewFileURL(t, repoDir)
 	// Install for real, then preview the same source as JSON.
-	prevPreview, prevJSON := addPreview, addPreviewJSON
-	addPreview = false
-	addPreviewJSON = false
-	_ = captureStdout(t, func() { _ = addCmd.RunE(addCmd, []string{repoURL}) })
-	addPreview = true
-	addPreviewJSON = true
-	t.Cleanup(func() { addPreview, addPreviewJSON = prevPreview, prevJSON })
+	if _, _, err := runCLI(t, "add", repoURL); err != nil {
+		t.Fatalf("seed add: %v", err)
+	}
 
-	var runErr error
-	out := captureStdout(t, func() {
-		runErr = addCmd.RunE(addCmd, []string{repoURL})
-	})
+	out, _, runErr := runCLI(t, "add", "--preview", "--json", repoURL)
 	if runErr != nil {
 		t.Fatalf("preview --json of already-tracked returned error: %v", runErr)
 	}
@@ -595,14 +505,10 @@ func TestAddPreviewJSONAlreadyTracked(t *testing.T) {
 	if len(doc.Entries) != 1 || !doc.Entries[0].AlreadyTracked {
 		t.Fatalf("expected already_tracked=true, got %+v", doc.Entries)
 	}
-	_ = agentsDir
 }
 
 func TestAddPreviewJSONLocalDoesNotMutate(t *testing.T) {
 	agentsDir := setupTestAgentsDir(t)
-	withAddFlags(t, true, "", "", "")
-	addPreviewJSON = true
-	t.Cleanup(func() { addPreviewJSON = false })
 
 	srcDir := filepath.Join(t.TempDir(), "src")
 	if err := os.MkdirAll(filepath.Join(srcDir, "my-skill"), 0755); err != nil {
@@ -612,10 +518,7 @@ func TestAddPreviewJSONLocalDoesNotMutate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var runErr error
-	out := captureStdout(t, func() {
-		runErr = addCmd.RunE(addCmd, []string{srcDir})
-	})
+	out, _, runErr := runCLI(t, "add", "--preview", "--json", srcDir)
 	if runErr != nil {
 		t.Fatalf("local add --preview --json returned error: %v", runErr)
 	}

@@ -82,7 +82,7 @@ func normalizeProfileList(names []string) []string {
 func (c *Config) ValidateProfiles(requested []string) ([]string, error) {
 	normalized := normalizeProfileList(requested)
 	if len(normalized) == 0 {
-		return nil, fmt.Errorf("at least one profile name is required")
+		return nil, usageErrorf("at least one profile name is required")
 	}
 	known := c.KnownProfiles()
 	knownSet := make(map[string]bool, len(known))
@@ -95,9 +95,15 @@ func (c *Config) ValidateProfiles(requested []string) ([]string, error) {
 			continue
 		}
 		if suggestion := closestProfileName(name, known); suggestion != "" {
-			return nil, fmt.Errorf("unknown profile %q (did you mean %q?); run 'sage profile list' to see available profiles", name, suggestion)
+			return nil, notFoundError(
+				fmt.Errorf("unknown profile %q (did you mean %q?); run 'sage profile list' to see available profiles", name, suggestion),
+				"sage profile list",
+			)
 		}
-		return nil, fmt.Errorf("unknown profile %q; run 'sage profile list' to see available profiles", name)
+		return nil, notFoundError(
+			fmt.Errorf("unknown profile %q; run 'sage profile list' to see available profiles", name),
+			"sage profile list",
+		)
 	}
 	return normalized, nil
 }
@@ -161,6 +167,26 @@ func ResourceMatchesProfiles(r Resource, expandedProfiles []string) bool {
 	return false
 }
 
+func resourceMatchesProfileSet(r Resource, expandedSet map[string]bool) bool {
+	if len(expandedSet) == 0 || len(r.Profiles) == 0 {
+		return false
+	}
+	for _, rp := range r.Profiles {
+		if expandedSet[normalizeProfileName(rp)] {
+			return true
+		}
+	}
+	return false
+}
+
+func profileSet(expanded []string) map[string]bool {
+	set := make(map[string]bool, len(expanded))
+	for _, p := range expanded {
+		set[p] = true
+	}
+	return set
+}
+
 // FilterResourcesByProfiles returns all resources of kind in cfg that match the
 // transitively expanded profile set for requested.
 func (c *Config) FilterResourcesByProfiles(kind ResourceKind, requested []string) []Resource {
@@ -171,9 +197,10 @@ func (c *Config) FilterResourcesByProfiles(kind ResourceKind, requested []string
 	if len(expanded) == 0 {
 		return nil
 	}
+	set := profileSet(expanded)
 	var out []Resource
 	for _, r := range c.Resources(kind) {
-		if ResourceMatchesProfiles(r, expanded) {
+		if resourceMatchesProfileSet(r, set) {
 			out = append(out, r)
 		}
 	}
@@ -230,6 +257,11 @@ func (c *Config) DetectProfiles(repoDir string) ([]ProfileDetectionMatch, error)
 	}
 	sort.Strings(names)
 
+	realRepo, _ := filepath.EvalSymlinks(absRepo)
+	if realRepo == "" {
+		realRepo = absRepo
+	}
+
 	var matches []ProfileDetectionMatch
 	for _, rawName := range names {
 		spec := c.Profiles[rawName]
@@ -241,31 +273,54 @@ func (c *Config) DetectProfiles(repoDir string) ([]ProfileDetectionMatch, error)
 			if pattern == "" {
 				continue
 			}
-			fullPattern := filepath.Join(absRepo, filepath.FromSlash(pattern))
-			globMatches, gerr := filepath.Glob(fullPattern)
-			if gerr == nil && len(globMatches) > 0 {
-				reasons = append(reasons, fmt.Sprintf("file %s", pattern))
+			cleanPat, perr := repoRelPath(pattern)
+			if perr != nil || filepath.IsAbs(cleanPat) {
 				continue
 			}
+			fullPattern := filepath.Join(absRepo, cleanPat)
+			globMatches, gerr := filepath.Glob(fullPattern)
+			if gerr == nil && len(globMatches) > 0 {
+				contained := false
+				for _, gm := range globMatches {
+					if rel, rerr := filepath.Rel(absRepo, gm); rerr == nil && !escapesRel(rel) {
+						contained = true
+						break
+					}
+				}
+				if contained {
+					reasons = append(reasons, fmt.Sprintf("file %s", pattern))
+					continue
+				}
+			}
 			// Check direct stat in case pattern is a relative path without globs.
-			if _, serr := os.Stat(fullPattern); serr == nil {
-				reasons = append(reasons, fmt.Sprintf("file %s", pattern))
+			if rel, rerr := filepath.Rel(absRepo, fullPattern); rerr == nil && !escapesRel(rel) {
+				if _, serr := os.Stat(fullPattern); serr == nil {
+					reasons = append(reasons, fmt.Sprintf("file %s", pattern))
+				}
 			}
 		}
 
 		for _, rule := range spec.DetectGrep {
 			rule = strings.TrimSpace(rule)
 			filePart, needle, ok := strings.Cut(rule, ":")
-			if !ok || strings.TrimSpace(filePart) == "" || needle == "" {
+			filePart = strings.TrimSpace(filePart)
+			if !ok || filePart == "" || needle == "" {
 				continue
 			}
-			targetPath := filepath.Join(absRepo, filepath.FromSlash(strings.TrimSpace(filePart)))
-			data, rerr := os.ReadFile(targetPath)
+			cleanRel, perr := repoRelPath(filePart)
+			if perr != nil || filepath.IsAbs(cleanRel) {
+				continue
+			}
+			targetPath, cerr := containedRepoPath(absRepo, cleanRel)
+			if cerr != nil {
+				continue
+			}
+			data, rerr := readContainedFile(realRepo, targetPath, 1<<20)
 			if rerr != nil {
 				continue
 			}
 			if strings.Contains(string(data), needle) {
-				reasons = append(reasons, fmt.Sprintf("match %s:%s", strings.TrimSpace(filePart), needle))
+				reasons = append(reasons, fmt.Sprintf("match %s:%s", filePart, needle))
 			}
 		}
 

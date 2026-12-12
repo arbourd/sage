@@ -7,8 +7,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-
-	"github.com/spf13/cobra"
 )
 
 func TestValidateResourceName(t *testing.T) {
@@ -234,21 +232,16 @@ func TestAddFlagRejectsUnsafeNames(t *testing.T) {
 
 	for _, name := range invalidNames {
 		t.Run(name, func(t *testing.T) {
-			// Save and restore addName
-			prev := addName
-			addName = name
-			t.Cleanup(func() { addName = prev })
+			setupTestAgentsDir(t)
 
-			// addCmd.RunE should reject before attempting any network or disk operations
-			err := addCmd.RunE(addCmd, []string{"owner/repo"})
-			if err == nil {
-				t.Errorf("addCmd.RunE accepted invalid --name %q", name)
+			// `sage add` should reject before attempting any network or disk operations
+			if _, _, err := runCLI(t, "add", "--name", name, "owner/repo"); err == nil {
+				t.Errorf("add accepted invalid --name %q", name)
 			}
 
-			// skillsAddCmd.RunE should also reject
-			err = skillsAddCmd.RunE(skillsAddCmd, []string{"owner/repo"})
-			if err == nil {
-				t.Errorf("skillsAddCmd.RunE accepted invalid --name %q", name)
+			// `sage skills add` should also reject
+			if _, _, err := runCLI(t, "skills", "add", "--name", name, "owner/repo"); err == nil {
+				t.Errorf("skills add accepted invalid --name %q", name)
 			}
 		})
 	}
@@ -279,17 +272,7 @@ func TestEscapesRel(t *testing.T) {
 }
 
 func TestRemovalRejectsSymlinkAncestorAndPreservesTarget(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	prevAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = prevAgentsDir })
-
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
+	agentsDir := setupTestAgentsDir(t)
 
 	// Create an outside directory containing important files
 	outsideDir := t.TempDir()
@@ -305,17 +288,12 @@ func TestRemovalRejectsSymlinkAncestorAndPreservesTarget(t *testing.T) {
 	}
 
 	// Save a manifest containing a skill entry
-	cfg := &Config{
-		Skills: []Resource{{Name: "my-skill", Repo: "https://example.com/repo", Path: "my-skill"}},
-	}
 	if err := os.WriteFile(filepath.Join(agentsDir, "sage.yaml"), []byte("skills:\n  - name: my-skill\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	_ = cfg
 
 	// Removing the skill must fail due to the symlink ancestor inside .agents
-	err := skillsRemoveCmd.RunE(skillsRemoveCmd, []string{"my-skill"})
-	if err == nil {
+	if _, _, err := runCLI(t, "skills", "remove", "my-skill"); err == nil {
 		t.Fatal("expected skills remove to fail on symlink ancestor, got nil")
 	}
 
@@ -326,17 +304,7 @@ func TestRemovalRejectsSymlinkAncestorAndPreservesTarget(t *testing.T) {
 }
 
 func TestInvalidManifestEntriesFailWithoutMutatingFiles(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	prevAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = prevAgentsDir })
-
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
+	agentsDir := setupTestAgentsDir(t)
 
 	// Write an invalid manifest with path traversal
 	manifestContent := `skills:
@@ -354,10 +322,9 @@ func TestInvalidManifestEntriesFailWithoutMutatingFiles(t *testing.T) {
 		t.Fatalf("LoadConfig succeeded on invalid manifest, got: %+v", cfg)
 	}
 
-	// syncCmd must also fail on the invalid manifest without creating any skill files
-	err = syncCmd.RunE(syncCmd, nil)
-	if err == nil {
-		t.Fatal("syncCmd succeeded on invalid manifest")
+	// sync must also fail on the invalid manifest without creating any skill files
+	if _, _, err = runCLI(t, "sync"); err == nil {
+		t.Fatal("sync succeeded on invalid manifest")
 	}
 
 	// Verify no "skills" directory or files were created
@@ -440,17 +407,7 @@ func TestTwoNamesSanitizeOrCaseFoldRejected(t *testing.T) {
 // portable resource name is removed from the manifest but must never reach
 // destination construction, so nothing outside the managed root is deleted.
 func TestRemoveCommandsSkipDeletionForInvalidStoredName(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	previousAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = previousAgentsDir })
-
-	if err := os.MkdirAll(agentsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
+	agentsDir := setupTestAgentsDir(t)
 
 	// Canary at the path a `../outside` traversal would resolve to from the
 	// skills directory inside the managed root.
@@ -469,19 +426,10 @@ func TestRemoveCommandsSkipDeletionForInvalidStoredName(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cases := []struct {
-		kind string
-		cmd  *cobra.Command
-	}{
-		{"skills", skillsRemoveCmd},
-		{"agents", agentsRemoveCmd},
-		{"tasks", tasksRemoveCmd},
-		{"memories", memoriesRemoveCmd},
-	}
-	for _, tc := range cases {
-		t.Run(tc.kind, func(t *testing.T) {
-			if err := tc.cmd.RunE(tc.cmd, []string{"../outside"}); err != nil {
-				t.Fatalf("%s remove failed for invalid stored name: %v", tc.kind, err)
+	for _, kind := range []string{"skills", "agents", "tasks", "memories"} {
+		t.Run(kind, func(t *testing.T) {
+			if _, _, err := runCLI(t, kind, "remove", "../outside"); err != nil {
+				t.Fatalf("%s remove failed for invalid stored name: %v", kind, err)
 			}
 		})
 	}
@@ -495,13 +443,7 @@ func TestRemoveCommandsSkipDeletionForInvalidStoredName(t *testing.T) {
 // is stored only as <name>.md: the managed-destination guard must still find and
 // delete it.
 func TestMemoriesRemoveDeletesDotMdVariant(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	previousAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = previousAgentsDir })
+	agentsDir := setupTestAgentsDir(t)
 
 	memFile := filepath.Join(agentsDir, "memories", "user-prefs.md")
 	if err := os.MkdirAll(filepath.Dir(memFile), 0755); err != nil {
@@ -516,7 +458,7 @@ func TestMemoriesRemoveDeletesDotMdVariant(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := memoriesRemoveCmd.RunE(memoriesRemoveCmd, []string{"user-prefs"}); err != nil {
+	if _, _, err := runCLI(t, "memories", "remove", "user-prefs"); err != nil {
 		t.Fatalf("memory remove failed: %v", err)
 	}
 	if _, err := os.Lstat(memFile); !os.IsNotExist(err) {
@@ -528,13 +470,7 @@ func TestMemoriesRemoveDeletesDotMdVariant(t *testing.T) {
 // local memory whose base path is a Sage symlink may sit beside a real,
 // user-authored <name>.md, which removal must not delete.
 func TestMemoriesRemoveKeepsUserAuthoredDotMdCompanion(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-
-	previousAgentsDir := agentsDir
-	agentsDir = filepath.Join(home, ".agents")
-	t.Cleanup(func() { agentsDir = previousAgentsDir })
+	agentsDir := setupTestAgentsDir(t)
 
 	// Sage-owned symlink at memories/<name> pointing at the local source file.
 	source := t.TempDir()
@@ -561,7 +497,7 @@ func TestMemoriesRemoveKeepsUserAuthoredDotMdCompanion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := memoriesRemoveCmd.RunE(memoriesRemoveCmd, []string{"user-prefs"}); err != nil {
+	if _, _, err := runCLI(t, "memories", "remove", "user-prefs"); err != nil {
 		t.Fatalf("memory remove failed: %v", err)
 	}
 	if _, err := os.Lstat(companion); err != nil {

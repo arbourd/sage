@@ -8,29 +8,34 @@ import (
 
 // completeResourceNames returns every tracked resource name for shell
 // completion of positional selectors.
-func completeResourceNames(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-	cfg, err := LoadConfig(agentsDir)
-	if err != nil {
-		return nil, cobra.ShellCompDirectiveNoFileComp
-	}
-	var out []string
-	lower := strings.ToLower(toComplete)
-	for _, r := range trackedResources(cfg) {
-		if toComplete == "" || strings.Contains(strings.ToLower(r.Name), lower) {
-			out = append(out, r.Name)
+func completeResourceNames(root *rootOptions) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
+	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		cfg, err := LoadConfig(root.agentsDir)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
-		if r.Repo != "" && (toComplete == "" || strings.Contains(strings.ToLower(r.Repo), lower)) {
-			out = append(out, r.Repo)
+		var out []string
+		lower := strings.ToLower(toComplete)
+		for _, r := range trackedResources(cfg) {
+			if toComplete == "" || strings.Contains(strings.ToLower(r.Name), lower) {
+				out = append(out, r.Name)
+			}
+			if r.Repo != "" {
+				clean := redactURL(r.Repo)
+				if toComplete == "" || strings.Contains(strings.ToLower(clean), lower) {
+					out = append(out, clean)
+				}
+			}
 		}
+		return out, cobra.ShellCompDirectiveNoFileComp
 	}
-	return out, cobra.ShellCompDirectiveNoFileComp
 }
 
 // completeRemoveNames returns tracked names of the specific kind for
 // `sage <kind> remove <name>` completion.
-func completeRemoveNames(kind ResourceKind) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
+func completeRemoveNames(root *rootOptions, kind ResourceKind) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
 	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		cfg, err := LoadConfig(agentsDir)
+		cfg, err := LoadConfig(root.agentsDir)
 		if err != nil {
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}

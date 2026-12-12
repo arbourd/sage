@@ -23,7 +23,7 @@ func TestAddRejectsNameAlreadyTakenByAnotherKind(t *testing.T) {
 	agentDir := filepath.Join(srcDir, "my-tool")
 	mkFile(t, agentDir, "agent.md", "agent content")
 
-	err := addCmd.RunE(addCmd, []string{agentDir})
+	_, _, err := runCLI(t, "add", agentDir)
 	if err == nil {
 		t.Fatal("expected error adding agent with name colliding with existing skill, got nil")
 	}
@@ -163,7 +163,7 @@ func TestBatchCollisionRejectsBeforeEitherIsWritten(t *testing.T) {
 	mkFile(t, srcDir, "skills/common/SKILL.md", "skill content")
 	mkFile(t, srcDir, "agents/common/agent.md", "agent content")
 
-	err := addCmd.RunE(addCmd, []string{srcDir})
+	_, _, err := runCLI(t, "add", srcDir)
 	if err == nil {
 		t.Fatal("expected error adding batch with colliding names, got nil")
 	}
@@ -202,7 +202,7 @@ func TestReaddIdenticalResourceSucceeds(t *testing.T) {
 	mkFile(t, skillDir, "SKILL.md", "---\nname: my-skill\n---\nversion 1")
 
 	// First add
-	if err := addCmd.RunE(addCmd, []string{skillDir}); err != nil {
+	if _, _, err := runCLI(t, "add", skillDir); err != nil {
 		t.Fatalf("first add failed: %v", err)
 	}
 
@@ -220,7 +220,7 @@ func TestReaddIdenticalResourceSucceeds(t *testing.T) {
 	}
 
 	// Re-add identical resource
-	if err := addCmd.RunE(addCmd, []string{skillDir}); err != nil {
+	if _, _, err := runCLI(t, "add", skillDir); err != nil {
 		t.Fatalf("re-add identical resource failed: %v", err)
 	}
 
@@ -254,7 +254,8 @@ func TestAddAllKindsBatchCollisionRejectsBeforeEitherIsWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = addAllKinds(cfg, "https://example.com/repo", "main", tmpDir)
+	opts := &addOptions{root: &rootOptions{agentsDir: agentsDir, quiet: true}}
+	err = opts.addAllKinds(t.Context(), cfg, "https://example.com/repo", "main", tmpDir)
 	if err == nil {
 		t.Fatal("expected error from addAllKinds with colliding entries, got nil")
 	}
@@ -305,7 +306,7 @@ func TestSyncLocalRescanCollidingEntriesRejectedBeforeMutation(t *testing.T) {
 	mkFile(t, srcDir, "skills/dup/SKILL.md", "dup skill")
 	mkFile(t, srcDir, "agents/dup/agent.md", "dup agent")
 
-	err := syncCmd.RunE(syncCmd, nil)
+	_, _, err := runCLI(t, "sync")
 	if err == nil {
 		t.Fatal("expected sync to report failure due to colliding resources, got nil")
 	}
