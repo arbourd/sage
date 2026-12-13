@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestPortableLocalPathAndResolveLocalPath(t *testing.T) {
@@ -689,9 +690,25 @@ func TestWriteFileAtomicConcurrent(t *testing.T) {
 		stop := make(chan struct{})
 		readerErr := make(chan error, 1)
 		go func() {
+			// The first replacement swaps a symlink for a regular file. Rename
+			// makes that directory-entry swap atomic, but a reader whose open
+			// resolves the old symlink while the entry changes vnode type can
+			// fail with EINVAL on macOS/APFS (open(2) reports "invalid
+			// argument", not ENOENT): the kernel does not promise that a
+			// lookup racing a type change succeeds. Retry those briefly — a
+			// missing file or torn content still fails the test, and so does a
+			// persistent EINVAL. See TestWriteFileAtomic for
+			// the single-threaded guarantee the code does make.
+			const maxInvalid = 100
+			invalid := 0
 			for {
 				data, err := os.ReadFile(dst)
 				if err != nil {
+					if errors.Is(err, fs.ErrInvalid) && invalid < maxInvalid {
+						invalid++
+						time.Sleep(time.Millisecond)
+						continue
+					}
 					readerErr <- fmt.Errorf("reader observed error: %w", err)
 					return
 				}
