@@ -20,7 +20,7 @@
 
 ## Install
 
-Requires **Go 1.26.6 or newer** (or download a prebuilt archive from [Releases](https://github.com/spf13/sage/releases)).
+Requires **Go 1.26.12 or newer** (or download a prebuilt archive from [Releases](https://github.com/spf13/sage/releases)).
 
 ```bash
 go install github.com/spf13/sage@latest
@@ -269,7 +269,7 @@ go test -race -count=1 ./...
 go build -trimpath ./...
 ```
 
-CI tests every PR on Linux, macOS, and Windows (Go `1.26.6` and `stable`) with `go mod tidy`, `go fmt`, `go vet`, `golangci-lint`, `go test -race`, `e2e`, and `govulncheck`. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+CI tests every PR on Linux, macOS, and Windows (Go `1.26.12` and `stable`) with `go mod tidy`, `go fmt`, `go vet`, `golangci-lint`, `go test -race`, `e2e`, and `govulncheck`. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

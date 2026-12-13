@@ -33,7 +33,7 @@ claim traceable to a test, to CI, or to the `.agents` protocol specification.
 
 ## Build and test
 
-Requires **Go 1.26.6 or newer** (`go.mod` pins `toolchain go1.26.6`).
+Requires **Go 1.26.12 or newer** (`go.mod` requires `go 1.26.12`).
 
 ```bash
 go build -trimpath ./...
@@ -46,7 +46,7 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
 ## The required checks
 
 CI runs these steps in this order on `ubuntu-latest`, `macos-latest`, and
-`windows-latest`, at Go `1.26.6` and at `stable`. Every step uses the runner's
+`windows-latest`, at Go `1.26.12` and at `stable`. Every step uses the runner's
 native shell, and any nonzero exit fails the job:
 
 ```bash
@@ -148,7 +148,7 @@ discussion first, not a patch:
   form; the e2e suite exercises a local `file://` repository so it needs no
   network.
 - **Platforms**: Windows, macOS, and Linux, on the CI matrix above.
-- **Go**: 1.26.6 or newer.
+- **Go**: 1.26.12 or newer.
 
 Explicitly out of scope for `v0.1.0`, and not to be added opportunistically:
 MCP configuration, protocol layer merging (`~/.agents` merged with

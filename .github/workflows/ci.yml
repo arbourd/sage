@@ -23,11 +23,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        # go.mod pins 'toolchain go1.26.6', so under the default
-        # GOTOOLCHAIN=auto a contributor on 1.26.0 is upgraded to 1.26.6
-        # anyway. 1.26.6 is therefore the floor a build is actually tested
-        # against, not the 'go 1.26.0' directive.
-        go-version: ['1.26.6', 'stable']
+        # go.mod requires go 1.26.12 (the release that fixes the stdlib
+        # advisories govulncheck reports against earlier 1.26 patches).
+        # Testing that exact patch proves the floor, not just 'stable'.
+        go-version: ['1.26.12', 'stable']
     steps:
       - uses: actions/checkout@v4
 

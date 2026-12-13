@@ -9,7 +9,7 @@ import (
 
 func TestSyncHostConfigsSyncsGeminiAgentsAndSanitizesMCP(t *testing.T) {
 	fakeHome := t.TempDir()
-	t.Setenv("HOME", fakeHome)
+	setTestHome(t, fakeHome)
 	t.Setenv("SAGE_HOSTNAME", "testhost")
 	t.Setenv("SAGE_GEMINI_PLUGIN", "sage-agents")
 

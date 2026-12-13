@@ -1,8 +1,6 @@
 module github.com/spf13/sage
 
-go 1.26.0
-
-toolchain go1.26.6
+go 1.26.12
 
 require (
 	github.com/cyphar/filepath-securejoin v0.6.1

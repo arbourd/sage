@@ -16,7 +16,7 @@
 
 ## Development Rules
 
-- **Go floor**: Respect `go.mod` (`go 1.26.0`, `toolchain go1.26.6`).
+- **Go floor**: Respect `go.mod` (`go 1.26.12`).
 - **Test isolation**: All tests MUST use `t.TempDir()` and never mutate the developer's real `~/.agents` or host tool directories.
 - **Required verification before commit**:
   ```bash

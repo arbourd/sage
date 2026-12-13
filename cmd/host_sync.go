@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/spf13/fileflow"
 )
@@ -226,11 +228,36 @@ func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
 		}
 	}
 	flow := fileflow.Flow{DirMode: dirMode}
-	if err := flow.ReplaceBytes(dst, data, perm); err != nil {
+	if err := replaceBytesRetryingWindows(flow, dst, data, perm); err != nil {
 		return fmt.Errorf("replacing %s: %w", dst, err)
 	}
 	return nil
 }
+
+// replaceBytesRetryingWindows publishes data with fileflow's atomic replace,
+// retrying the transient failure Windows reports when two writers race on the
+// same destination: MoveFileEx(MOVEFILE_REPLACE_EXISTING) returns
+// ERROR_ACCESS_DENIED (fs.ErrPermission) while the other writer's rename is
+// still in flight. POSIX rename does not have this failure mode, so other
+// platforms make exactly one attempt.
+func replaceBytesRetryingWindows(flow fileflow.Flow, dst string, data []byte, perm os.FileMode) error {
+	err := flow.ReplaceBytes(dst, data, perm)
+	if err == nil || runtime.GOOS != "windows" || !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	for attempt := 1; attempt <= replaceRetryAttempts; attempt++ {
+		time.Sleep(time.Duration(attempt) * time.Millisecond)
+		if err = flow.ReplaceBytes(dst, data, perm); err == nil || !errors.Is(err, fs.ErrPermission) {
+			return err
+		}
+	}
+	return err
+}
+
+// replaceRetryAttempts bounds the Windows concurrent-replace retry: 20
+// attempts back off 1ms..20ms, so a write contends for at most ~210ms before
+// the original error is reported.
+const replaceRetryAttempts = 20
 
 // syncHostHarnesses synchronizes global instructions, OMP/Claude agents and
 // configs, and host-specific MCP configs after a global `sage sync`.

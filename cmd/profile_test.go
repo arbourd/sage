@@ -11,7 +11,7 @@ import (
 func setupProfileTestGlobalDir(t *testing.T) (string, string) {
 	t.Helper()
 	fakeHome := t.TempDir()
-	t.Setenv("HOME", fakeHome)
+	setTestHome(t, fakeHome)
 	globalDir := filepath.Join(fakeHome, ".agents")
 	srcRepo := filepath.Join(fakeHome, "src-skills")
 

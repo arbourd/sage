@@ -849,8 +849,12 @@ func TestImportSourceArgumentErrorRedactsCredentials(t *testing.T) {
 
 	stdout, stderr, code := runCLIWithStdin(t, "", "import", "--agents-dir", dir, src)
 
-	if code != ExitNotFound {
-		t.Errorf("exit = %d, want %d (bootstrap file does not exist); stderr:\n%s", code, ExitNotFound, stderr)
+	// A URL-shaped argument is a legal (if missing) filename on Unix, so
+	// os.ReadFile fails with ErrNotExist; Windows rejects ':' and '?' in a
+	// path and fails with ERROR_INVALID_NAME instead. Both must be reported as
+	// a failure, and neither may leak the password.
+	if code != ExitNotFound && code != ExitRuntime {
+		t.Errorf("exit = %d, want %d (Unix: bootstrap file does not exist) or %d (Windows: invalid path); stderr:\n%s", code, ExitNotFound, ExitRuntime, stderr)
 	}
 	if strings.Contains(stdout+stderr, secret) {
 		t.Errorf("password leaked for 'sage import <url>':\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
@@ -858,7 +862,7 @@ func TestImportSourceArgumentErrorRedactsCredentials(t *testing.T) {
 	if !strings.Contains(stderr, "example.invalid/bootstrap.sh") {
 		t.Errorf("redacted error should still name the source, got stderr:\n%s", stderr)
 	}
-	if !strings.Contains(stderr, "no such file") {
+	if runtime.GOOS != "windows" && !strings.Contains(stderr, "no such file") {
 		t.Errorf("expected the file-read failure to be reported, got stderr:\n%s", stderr)
 	}
 }
