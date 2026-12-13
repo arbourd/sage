@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -240,6 +241,40 @@ func TestSemanticExitCodesClassification(t *testing.T) {
 		t.Errorf("SIGTERM classification = %+v, want code=143 retryable=true", got)
 	}
 	_ = dir
+}
+
+// TestIsAuthErrorRequiresRealAuthSignal pins the macOS CI regression: a
+// t.TempDir() suffix ended in "403" (…E2E4216380403), and the old bare-"403"
+// substring match turned a stat not-found into AUTH_REQUIRED (exit 3, want 4).
+func TestIsAuthErrorRequiresRealAuthSignal(t *testing.T) {
+	for _, path := range []string{
+		"/tmp/TestCLIStyleE2E4216380403/001/src/does-not-exist",
+		"/tmp/TestCLIStyleE2E403998489/001/src/does-not-exist",
+		"/tmp/x/0401/src/does-not-exist",
+		"/tmp/x/403/does-not-exist",
+		"/tmp/x/1407",
+	} {
+		err := &fs.PathError{Op: "stat", Path: path, Err: fs.ErrNotExist}
+		if got := ClassifyError(t.Context(), err); got.ExitCode != ExitNotFound || got.Code != "NOT_FOUND" {
+			t.Errorf("not-found error with path %q classified as %s/%d, want NOT_FOUND/%d", path, got.Code, got.ExitCode, ExitNotFound)
+		}
+	}
+
+	for _, msg := range []string{
+		"fatal: unable to access 'https://github.com/owner/repo/': The requested URL returned error: 403",
+		"HTTP 403 Forbidden",
+		"status 403",
+		"401 Unauthorized",
+		"407 Proxy Authentication Required",
+		"fatal: Authentication failed for 'https://github.com/owner/private/'",
+		"fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+		"remote: repository not found",
+		"authentication required",
+	} {
+		if got := ClassifyError(t.Context(), errors.New(msg)); got.ExitCode != ExitAuth || got.Code != "AUTH_REQUIRED" {
+			t.Errorf("auth error %q classified as %s/%d, want AUTH_REQUIRED/%d", msg, got.Code, got.ExitCode, ExitAuth)
+		}
+	}
 }
 
 func TestHandleErrorJSONEnvelopeAndFlagDetection(t *testing.T) {

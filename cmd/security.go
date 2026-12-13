@@ -183,13 +183,35 @@ func splitRefSugar(arg string) (base, ref string, has bool, err error) {
 	return arg[:at], ref, true, nil
 }
 
-// isAuthError reports whether a git error is an authentication/authorization failure.
+// authStatusRe matches an HTTP authentication/authorization status code only
+// where the text around it makes it a status: "HTTP 403", "status 403",
+// "returned error: 403". A bare "403" anywhere in a message is not enough — a
+// temp directory such as ".../TestE2E4216380403" or a file named "403" would
+// otherwise turn a plain not-found error into an auth error.
+var authStatusRe = regexp.MustCompile(`(?i)(?:\bhttp(?:/\d(?:\.\d)?)?|\bstatus|\breturned error:?|\berror:)\s*(?:code\s*)?(?:401|403|407)\b`)
+
+// authReasonRe matches an auth status code written with its reason phrase,
+// which is how servers and git usually report it ("403 Forbidden").
+var authReasonRe = regexp.MustCompile(`(?i)\b(?:401|403|407)\s+(?:forbidden|unauthorized|proxy authentication required)\b`)
+
+// isAuthError reports whether an error is an authentication/authorization
+// failure. Only an auth phrase or an HTTP auth status counts; digits that
+// merely appear in a path or filename do not.
 func isAuthError(err error) bool {
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "authentication required") ||
-		strings.Contains(msg, "repository not found") ||
-		strings.Contains(msg, "unauthorized") ||
-		strings.Contains(msg, "403")
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "authentication required") ||
+		strings.Contains(lower, "authentication failed") ||
+		strings.Contains(lower, "repository not found") ||
+		strings.Contains(lower, "unauthorized") ||
+		strings.Contains(lower, "invalid username or password") ||
+		strings.Contains(lower, "could not read username") {
+		return true
+	}
+	return authStatusRe.MatchString(msg) || authReasonRe.MatchString(msg)
 }
 
 // hasCredentialQueryParam reports whether a raw query string carries a credential.

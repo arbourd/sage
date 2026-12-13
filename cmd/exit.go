@@ -245,21 +245,23 @@ func ClassifyError(ctx context.Context, err error) *ExitError {
 		}
 	}
 
+	// A typed filesystem not-found is never an auth failure, whatever text its
+	// message carries, so it is classified before the message-based auth check.
+	if errors.Is(err, os.ErrNotExist) {
+		return &ExitError{
+			ExitCode: ExitNotFound,
+			Code:     "NOT_FOUND",
+			Message:  err.Error(),
+			Err:      err,
+		}
+	}
+
 	if isAuthError(err) {
 		return &ExitError{
 			ExitCode: ExitAuth,
 			Code:     "AUTH_REQUIRED",
 			Message:  err.Error(),
 			Run:      "gh auth login",
-			Err:      err,
-		}
-	}
-
-	if errors.Is(err, os.ErrNotExist) {
-		return &ExitError{
-			ExitCode: ExitNotFound,
-			Code:     "NOT_FOUND",
-			Message:  err.Error(),
 			Err:      err,
 		}
 	}
