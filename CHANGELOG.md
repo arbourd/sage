@@ -5,9 +5,15 @@ All notable changes to `sage` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and `sage` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-12
 
 ### Added
+- Core CLI commands: `sage add`, `sage sync`, `sage list`, `sage show`, `sage validate`, `sage export`, `sage import`, `sage version`, `sage completion`, and per-kind `skills`/`agents`/`tasks`/`memories` subcommands.
+- Profile-scoped loading (`sage profile list|show|detect|use|clear|init-hook`) with two-tier `~/.agents/catalog/` storage and repository auto-detection.
+- Read-only `--preview` and `--json` support across mutating and inspection commands.
+- Multi-harness global mirroring (Claude Code, Gemini CLI / Antigravity, Codex, OMP, OpenCode).
+- Strict `sage.yaml` schema (`schema_version: 1`, `KnownFields(true)`), portable resource name validation, transactional staged updates with rollback and crash recovery, and deterministic `SKILL.md` frontmatter name repair on installed copies.
+- Cross-platform GoReleaser configuration and checksum verifier (`hack/verify-checksums`).
 - Security hardening across host harness mirroring, profile resolution, and local `--path` handling:
   - Full symlink-chain containment checks (`readContainedFile`) on harness config, rule, command, and MCP reads.
   - Strict filename validation before deleting stale files recorded in `.sage-commands.json` and `.sage-rules.json`.
@@ -49,13 +55,3 @@ and `sage` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - **Project-local `active_profiles` no longer pruned by sync.** Global profile reconciliation now runs only for `~/.agents`; a project-local `.agents` keeps every resource `sage sync` installs (activation there belongs to `sage profile use`), so preview and sync agree in that scope too.
 - Preserved existing tracked manifest entries when a mid-batch re-add fails during `installBatch` / `installLocalBatch`.
 - Transient read errors in `syncScopedRules`, `syncMarkdownFiles`, and `syncHostMCPConfig` now abort loudly instead of pruning previously mirrored files.
-
-## [0.1.0] - Unreleased (Pre-Release Candidate)
-
-### Added
-- Core CLI commands: `sage add`, `sage sync`, `sage list`, `sage show`, `sage validate`, `sage export`, `sage import`, `sage version`, `sage completion`, and per-kind `skills`/`agents`/`tasks`/`memories` subcommands.
-- Profile-scoped loading (`sage profile list|show|detect|use|clear|init-hook`) with two-tier `~/.agents/catalog/` storage and repository auto-detection.
-- Read-only `--preview` and `--json` support across mutating and inspection commands.
-- Multi-harness global mirroring (Claude Code, Gemini CLI / Antigravity, Codex, OMP, OpenCode).
-- Strict `sage.yaml` schema (`schema_version: 1`, `KnownFields(true)`), portable resource name validation, transactional staged updates with rollback and crash recovery, and deterministic `SKILL.md` frontmatter name repair on installed copies.
-- Cross-platform GoReleaser configuration and checksum verifier (`hack/verify-checksums`).
