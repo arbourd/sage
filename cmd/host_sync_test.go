@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -704,7 +705,9 @@ func TestWriteFileAtomicConcurrent(t *testing.T) {
 			for {
 				data, err := os.ReadFile(dst)
 				if err != nil {
-					if errors.Is(err, fs.ErrInvalid) && invalid < maxInvalid {
+					// EINVAL is the sentinel: syscall.Errno(EINVAL) does not
+					// map to fs.ErrInvalid, so the latter never matched.
+					if errors.Is(err, syscall.EINVAL) && invalid < maxInvalid {
 						invalid++
 						time.Sleep(time.Millisecond)
 						continue

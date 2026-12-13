@@ -13,6 +13,8 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+
+	"github.com/go-git/go-git/v5/plumbing/transport"
 )
 
 // --- Item 1: Stream separation (stdout = data, stderr = progress/logs/errors) ---
@@ -266,6 +268,10 @@ func TestIsAuthErrorRequiresRealAuthSignal(t *testing.T) {
 		"status 403",
 		"401 Unauthorized",
 		"407 Proxy Authentication Required",
+		// go-git's HTTP transport phrases (NewErr, http/common.go).
+		"authorization failed: Forbidden",
+		"invalid auth method",
+		`unexpected requesting "https://proxy.example" status code: 407`,
 		"fatal: Authentication failed for 'https://github.com/owner/private/'",
 		"fatal: could not read Username for 'https://github.com': terminal prompts disabled",
 		"remote: repository not found",
@@ -273,6 +279,17 @@ func TestIsAuthErrorRequiresRealAuthSignal(t *testing.T) {
 	} {
 		if got := ClassifyError(t.Context(), errors.New(msg)); got.ExitCode != ExitAuth || got.Code != "AUTH_REQUIRED" {
 			t.Errorf("auth error %q classified as %s/%d, want AUTH_REQUIRED/%d", msg, got.Code, got.ExitCode, ExitAuth)
+		}
+	}
+
+	// go-git wraps these with %w; match them by identity, not by text.
+	for _, err := range []error{
+		fmt.Errorf("%w: %s", transport.ErrAuthenticationRequired, "bad credentials"),
+		fmt.Errorf("%w: %s", transport.ErrAuthorizationFailed, "Forbidden"),
+		transport.ErrInvalidAuthMethod,
+	} {
+		if got := ClassifyError(t.Context(), err); got.ExitCode != ExitAuth || got.Code != "AUTH_REQUIRED" {
+			t.Errorf("go-git sentinel %v classified as %s/%d, want AUTH_REQUIRED/%d", err, got.Code, got.ExitCode, ExitAuth)
 		}
 	}
 }

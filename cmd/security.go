@@ -188,7 +188,7 @@ func splitRefSugar(arg string) (base, ref string, has bool, err error) {
 // "returned error: 403". A bare "403" anywhere in a message is not enough — a
 // temp directory such as ".../TestE2E4216380403" or a file named "403" would
 // otherwise turn a plain not-found error into an auth error.
-var authStatusRe = regexp.MustCompile(`(?i)(?:\bhttp(?:/\d(?:\.\d)?)?|\bstatus|\breturned error:?|\berror:)\s*(?:code\s*)?(?:401|403|407)\b`)
+var authStatusRe = regexp.MustCompile(`(?i)(?:\bhttp(?:/\d(?:\.\d)?)?|\bstatus|\breturned error:?|\berror:)\s*(?:code:?\s*)?(?:401|403|407)\b`)
 
 // authReasonRe matches an auth status code written with its reason phrase,
 // which is how servers and git usually report it ("403 Forbidden").
@@ -201,10 +201,21 @@ func isAuthError(err error) bool {
 	if err == nil {
 		return false
 	}
+	// go-git's HTTP transport wraps its status-derived sentinels with %w, so
+	// match them by identity: a 403 ("authorization failed") and an
+	// unusable credential ("invalid auth method") carry no digits and no
+	// phrase the text checks below would catch.
+	if errors.Is(err, transport.ErrAuthenticationRequired) ||
+		errors.Is(err, transport.ErrAuthorizationFailed) ||
+		errors.Is(err, transport.ErrInvalidAuthMethod) {
+		return true
+	}
 	msg := err.Error()
 	lower := strings.ToLower(msg)
 	if strings.Contains(lower, "authentication required") ||
 		strings.Contains(lower, "authentication failed") ||
+		strings.Contains(lower, "authorization failed") ||
+		strings.Contains(lower, "invalid auth method") ||
 		strings.Contains(lower, "repository not found") ||
 		strings.Contains(lower, "unauthorized") ||
 		strings.Contains(lower, "invalid username or password") ||
