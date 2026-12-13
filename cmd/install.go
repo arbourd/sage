@@ -1103,6 +1103,12 @@ func copyDirContext(ctx context.Context, src, dst string) error {
 		target := filepath.Join(dst, rel)
 
 		if d.IsDir() {
+			// VCS metadata is clone scaffolding, not resource content: installing
+			// it pollutes the destination and makes a preview compare a fresh
+			// clone's index against a stale copy forever.
+			if d.Name() == ".git" && path != src {
+				return fs.SkipDir
+			}
 			return os.MkdirAll(target, dirMode)
 		}
 

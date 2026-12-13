@@ -134,4 +134,4 @@ Reporting a vulnerability is covered in [../SECURITY.md](../SECURITY.md).
 
 ## License
 
-MIT.
+Mozilla Public License 2.0.

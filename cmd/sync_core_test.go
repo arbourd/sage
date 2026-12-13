@@ -218,6 +218,44 @@ func TestGlobalProfileSyncCatalogSeedingAndActivePruning(t *testing.T) {
 	}
 }
 
+func TestSyncLocalProfileSyncDoesNotTouchGlobalHarness(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	project := t.TempDir()
+	agents := filepath.Join(project, ".agents")
+	if err := os.MkdirAll(agents, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(project, "src")
+	mkFile(t, src, "SKILL.md", "---\nname: local-skill\ndescription: d\n---\nbody\n")
+
+	cfg := &Config{
+		SchemaVersion:  CurrentSchemaVersion,
+		ActiveProfiles: []string{"core"},
+		Profiles:       map[string]ProfileSpec{"core": {Description: "Core"}},
+		Skills: []Resource{
+			{Name: "local-skill", LocalPath: src, Path: ".", Profiles: []string{"core"}},
+		},
+	}
+	if err := cfg.Save(agents); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, stderr, err := runCLI(t, "--agents-dir", agents, "sync"); err != nil {
+		t.Fatalf("local profile sync failed: %v\n%s", err, stderr)
+	}
+	// Profile reconciliation for a project-local .agents must not mirror into
+	// the user's global harness directories.
+	if _, err := os.Lstat(filepath.Join(home, ".claude", "skills")); !os.IsNotExist(err) {
+		t.Fatalf("project-local sync wrote %s, err=%v", filepath.Join(home, ".claude", "skills"), err)
+	}
+}
+
 func TestColorEnabledTTYAndEnvMatrix(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("TERM", "xterm-256color")

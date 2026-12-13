@@ -18,6 +18,7 @@ and `sage` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   - Comprehensive Threat Model section in `SECURITY.md`.
 - Configurable environment variables replacing personal defaults: `SAGE_CODE_ROOTS` for cross-host code roots, `SAGE_GEMINI_PLUGIN` for Gemini/Antigravity plugin target directory, and generic `${ENV_VAR}` expansion with per-YAML-path secret preservation in `omp/models.yml`.
 - 400-skill catalog benchmark suite (`cmd/bench_test.go`) and core sync test suite (`cmd/sync_core_test.go`).
+- Hermetic test harness: `TestMain` clears ambient `SAGE_*` variables so the suite passes with `SAGE_GEMINI_PLUGIN` and `SAGE_CODE_ROOTS` set; new coverage for shallow single-ref/no-tags clones, stall-guard aborts against a hanging server, system-git fallback argv, temp clone-dir cleanup, clone parent cancellation, preview/sync plan parity, and project-local `active_profiles` agreement.
 - Starter configuration and resource examples under `examples/`.
 - `golangci-lint` CI job in `.github/workflows/ci.yml`.
 - **CLI Style & Scriptability (v0.1.0 stabilization):**
@@ -28,6 +29,7 @@ and `sage` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   - **`cmd.NewRootCmd()` factory & clean signal cancellation:** removed package-level command/flag globals and wired `SIGINT`/`SIGTERM` cancellation through `ExecuteContext`, aborting mid-sync clones and file copies cleanly with staged rollback and zero `.sage-stage`/`.sage-backup` residue.
 
 ### Changed
+- **Relicensed under the [Mozilla Public License 2.0](LICENSE)** (was MIT); no functional change.
 - **Stdout/stderr stream separation:** primary data, previews/diffs, and `--json` payloads write exclusively to `stdout`; progress updates, install/sync receipts, warnings, `SKILL.md` repair notices, live profile activation logs, onboarding/navigation hints, and errors write to `stderr`. Color auto-detection now inspects `stdout` and `stderr` TTY state independently.
 - `sage sync --preview --json` with an empty manifest now emits valid empty JSON on `stdout` instead of a plain-text status line.
 - **Performance (400-skill catalog):**
@@ -40,7 +42,9 @@ and `sage` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Upgraded `golang.org/x/net`, `golang.org/x/crypto`, and `golang.org/x/sys` to resolve all module-level `govulncheck` advisories.
 
 ### Fixed
-- Typo in `LICENSE` MIT license header text.
+- **`sage sync` no longer hangs on a large pinned-tag repository.** Clones fetch exactly one depth-1 ref (`SingleBranch`, `NoTags`) instead of every tag, run under a stall guard (`--clone-stall-timeout`, default 120 s) and an overall cap (`--clone-timeout`, default 15 m; both also via `SAGE_CLONE_STALL_TIMEOUT` / `SAGE_CLONE_TIMEOUT`), fall back to the system `git` CLI when go-git stalls, and abort cleanly on `SIGINT`/`SIGTERM` with the temp clone directory removed. A clone that reported its own transport error is reported with it rather than masked by the guard.
+- **`sage sync --preview` and `sage sync` now share one plan.** Preview measures the directory sync installs into (the profile catalog when active profiles move installs there) instead of the derived active tree, so inactive resources no longer report `new` and active catalog links no longer report `changed` after a clean sync; the reconciler's active-tree plan is folded in, so a missing or stale active link is still reported as drift. Installs and the preview scan skip `.git`, and the comparison uses the sanitized `SKILL.md` name install applies, so a `path: .` repository or an invalid frontmatter name no longer reports drift forever.
+- **Project-local `active_profiles` no longer pruned by sync.** Global profile reconciliation now runs only for `~/.agents`; a project-local `.agents` keeps every resource `sage sync` installs (activation there belongs to `sage profile use`), so preview and sync agree in that scope too.
 - Preserved existing tracked manifest entries when a mid-batch re-add fails during `installBatch` / `installLocalBatch`.
 - Transient read errors in `syncScopedRules`, `syncMarkdownFiles`, and `syncHostMCPConfig` now abort loudly instead of pruning previously mirrored files.
 

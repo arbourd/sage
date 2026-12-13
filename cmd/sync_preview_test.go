@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -356,6 +357,228 @@ func TestSyncPreviewExitCodes(t *testing.T) {
 			}
 		})
 	})
+}
+
+// TestSyncPreviewNoDriftAfterProfileSync is the regression for the profile
+// drift bug: with active profiles, `sage sync` installs every tracked resource
+// into the catalog and links only the active ones into ~/.agents/skills, while
+// `--preview` compared against ~/.agents alone. Every inactive resource then
+// reported `new` forever, even after a successful sync. Preview must measure
+// the directory sync installs into, and must still catch an active-tree link a
+// sync would repair.
+func TestSyncPreviewNoDriftAfterProfileSync(t *testing.T) {
+	agents := setupTestAgentsDir(t)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{filepath.Join(home, ".claude"), filepath.Join(home, ".gemini", "config")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	srcDir := t.TempDir()
+	mkFile(t, srcDir, "skills/core-skill/SKILL.md", fmt.Sprintf(previewSkillManifest, "core-skill", "core"))
+	mkFile(t, srcDir, "skills/extra-skill/SKILL.md", fmt.Sprintf(previewSkillManifest, "extra-skill", "extra"))
+
+	cfg := &Config{
+		SchemaVersion:  CurrentSchemaVersion,
+		ActiveProfiles: []string{"core"},
+		Profiles: map[string]ProfileSpec{
+			"core":  {Description: "Core"},
+			"extra": {Description: "Extra"},
+		},
+		Skills: []Resource{
+			{Name: "core-skill", LocalPath: srcDir, Path: "skills/core-skill", Profiles: []string{"core"}},
+			{Name: "extra-skill", LocalPath: srcDir, Path: "skills/extra-skill", Profiles: []string{"extra"}},
+		},
+	}
+	if err := cfg.Save(agents); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, stderr, err := runCLI(t, "sync"); err != nil {
+		t.Fatalf("sync failed: %v\n%s", err, stderr)
+	}
+
+	out, stderr, err := runCLI(t, "sync", "--preview", "--json")
+	if err != nil {
+		t.Fatalf("preview after sync reported drift: %v\n%s%s", err, out, stderr)
+	}
+	var report syncPreviewJSONOutput
+	if jerr := json.Unmarshal([]byte(out), &report); jerr != nil {
+		t.Fatalf("preview JSON: %v\n%s", jerr, out)
+	}
+	if report.Drift || report.Summary.New != 0 || report.Summary.Changed != 0 || report.Summary.Removed != 0 {
+		t.Fatalf("preview after sync reports drift: %+v", report.Summary)
+	}
+	for _, e := range report.Entries {
+		if e.Status != syncPlanLive {
+			t.Errorf("local skill %q status = %q, want live", e.Name, e.Status)
+		}
+	}
+
+	// The derived active tree is still part of the plan: a missing active link
+	// is work `sage sync` would do, so preview must report it.
+	if err := os.Remove(filepath.Join(agents, "skills", "core-skill")); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err = runCLI(t, "sync", "--preview", "--json")
+	if err == nil {
+		t.Fatalf("preview missed a missing active link: %s", out)
+	}
+	if jerr := json.Unmarshal([]byte(out), &report); jerr != nil {
+		t.Fatalf("preview JSON: %v\n%s", jerr, out)
+	}
+	if report.Summary.Changed != 1 || !report.Drift {
+		t.Fatalf("missing active link: summary = %+v, drift = %v; want 1 changed", report.Summary, report.Drift)
+	}
+}
+
+// TestSyncPreviewProjectLocalProfilesAgreement pins the same preview/sync
+// parity for a project-local .agents that carries active_profiles. Sync installs
+// every tracked resource straight into the project tree (there is no catalog),
+// so reconciling the global activation plan there would prune the inactive
+// resources it just installed — and preview, which folds activation drift only
+// for the global install root, would then report them `new` forever.
+func TestSyncPreviewProjectLocalProfilesAgreement(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	project := t.TempDir()
+	agents := filepath.Join(project, ".agents")
+	if err := os.MkdirAll(agents, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcDir := t.TempDir()
+	mkFile(t, srcDir, "skills/pl-a/SKILL.md", fmt.Sprintf(previewSkillManifest, "pl-a", "a"))
+	mkFile(t, srcDir, "skills/pl-b/SKILL.md", fmt.Sprintf(previewSkillManifest, "pl-b", "b"))
+
+	cfg := &Config{
+		SchemaVersion:  CurrentSchemaVersion,
+		ActiveProfiles: []string{"core"},
+		Profiles: map[string]ProfileSpec{
+			"core":  {Description: "Core"},
+			"extra": {Description: "Extra"},
+		},
+		Skills: []Resource{
+			{Name: "pl-a", LocalPath: srcDir, Path: "skills/pl-a", Profiles: []string{"core"}},
+			{Name: "pl-b", LocalPath: srcDir, Path: "skills/pl-b", Profiles: []string{"extra"}},
+		},
+	}
+	if err := cfg.Save(agents); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, stderr, err := runCLI(t, "--agents-dir", agents, "sync"); err != nil {
+		t.Fatalf("project-local profile sync failed: %v\n%s", err, stderr)
+	}
+	// A second sync must stay clean too: seeding a catalog from the project tree
+	// would leave stale copies nothing reads back.
+	if _, stderr, err := runCLI(t, "--agents-dir", agents, "sync"); err != nil {
+		t.Fatalf("second project-local profile sync failed: %v\n%s", err, stderr)
+	}
+	// A project-local sync installs everything directly: the inactive resource
+	// survives and no global-style catalog appears.
+	for _, name := range []string{"pl-a", "pl-b"} {
+		if _, err := os.Stat(filepath.Join(agents, "skills", name, "SKILL.md")); err != nil {
+			t.Errorf("project-local sync dropped %s: %v", name, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(agents, "catalog")); !os.IsNotExist(err) {
+		t.Errorf("project-local sync created a catalog: err=%v", err)
+	}
+
+	out, stderr, err := runCLI(t, "--agents-dir", agents, "sync", "--preview", "--json")
+	if err != nil {
+		t.Fatalf("preview after sync reported drift: %v\n%s%s", err, out, stderr)
+	}
+	var report syncPreviewJSONOutput
+	if jerr := json.Unmarshal([]byte(out), &report); jerr != nil {
+		t.Fatalf("preview JSON: %v\n%s", jerr, out)
+	}
+	if report.Drift || report.Summary.New != 0 || report.Summary.Changed != 0 || report.Summary.Removed != 0 {
+		t.Fatalf("preview after sync reports drift: %+v", report.Summary)
+	}
+}
+
+// TestSyncRemoteInstallOmitsVCSMetadataAndPreviewMatches covers a repository
+// tracked at its root (`path: .`): the clone carries .git, which is scaffolding
+// rather than resource content. Installing it polluted the destination and made
+// every preview report the installed copy as changed, because a fresh clone's
+// index can never match a stale one.
+func TestSyncRemoteInstallOmitsVCSMetadataAndPreviewMatches(t *testing.T) {
+	agents := setupTestAgentsDir(t)
+	fx := newPreviewGitFixture(t)
+	fx.write("SKILL.md", fmt.Sprintf(previewSkillManifest, "repo-skill", "repo-skill"))
+
+	cfg := &Config{Skills: []Resource{{Name: "repo-skill", Repo: fx.dir, Path: "."}}}
+	if err := cfg.Save(agents); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, stderr, err := runCLI(t, "sync"); err != nil {
+		t.Fatalf("sync failed: %v\n%s", err, stderr)
+	}
+	dest := filepath.Join(agents, "skills", "repo-skill")
+	if _, err := os.Lstat(filepath.Join(dest, ".git")); !os.IsNotExist(err) {
+		t.Fatalf("installed copy carries .git metadata, want none (err=%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "SKILL.md")); err != nil {
+		t.Fatalf("installed copy is missing SKILL.md: %v", err)
+	}
+
+	out, stderr, err := runCLI(t, "sync", "--preview", "--json")
+	if err != nil {
+		t.Fatalf("preview after sync reported drift: %v\n%s%s", err, out, stderr)
+	}
+	var report syncPreviewJSONOutput
+	if jerr := json.Unmarshal([]byte(out), &report); jerr != nil {
+		t.Fatalf("preview JSON: %v\n%s", jerr, out)
+	}
+	if report.Drift || report.Summary.Identical != 1 {
+		t.Fatalf("preview after sync: summary = %+v, drift = %v; want 1 identical", report.Summary, report.Drift)
+	}
+}
+
+// TestSyncPreviewMatchesSanitizedSkillManifest covers the other half of the
+// same comparison: sync rewrites an invalid frontmatter name on install, so
+// preview must compare against the repaired content. Comparing raw source made
+// every affected skill report `changed` after a clean sync.
+func TestSyncPreviewMatchesSanitizedSkillManifest(t *testing.T) {
+	agents := setupTestAgentsDir(t)
+	fx := newPreviewGitFixture(t)
+	fx.write("SKILL.md", "---\nname: stitch::react-components\ndescription: d\n---\nbody\n")
+
+	cfg := &Config{Skills: []Resource{{Name: "react-components", Repo: fx.dir, Path: "."}}}
+	if err := cfg.Save(agents); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, stderr, err := runCLI(t, "sync"); err != nil {
+		t.Fatalf("sync failed: %v\n%s", err, stderr)
+	}
+	installed, err := os.ReadFile(filepath.Join(agents, "skills", "react-components", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(installed), "name: stitch-react-components") {
+		t.Fatalf("install did not sanitize the manifest name:\n%s", installed)
+	}
+
+	out, stderr, err := runCLI(t, "sync", "--preview", "--json")
+	if err != nil {
+		t.Fatalf("preview after sync reported drift: %v\n%s%s", err, out, stderr)
+	}
+	var report syncPreviewJSONOutput
+	if jerr := json.Unmarshal([]byte(out), &report); jerr != nil {
+		t.Fatalf("preview JSON: %v\n%s", jerr, out)
+	}
+	if report.Drift || report.Summary.Identical != 1 {
+		t.Fatalf("preview after sync: summary = %+v, drift = %v; want 1 identical", report.Summary, report.Drift)
+	}
 }
 
 func TestSyncPreviewEmptyManifestExitsZero(t *testing.T) {

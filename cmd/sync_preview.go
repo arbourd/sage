@@ -148,9 +148,55 @@ func localPreviewStatus(agentsDir string, kind ResourceKind, r Resource, src str
 // each (repo, ref) cloned at most once. Optional filters narrow the input set
 // (used by `sage sync <selector> --preview`); a resource must pass every
 // filter to appear in the report.
+//
+// The comparison runs against syncInstallRoot, the directory `sage sync`
+// actually writes (the profile catalog when active profiles move installs
+// there), never the derived active tree alone. Active-tree drift a sync would
+// repair is folded in from the reconciler's own plan.
 func buildSyncPlan(agentsDir string, cfg *Config, filters ...resourceFilter) ([]syncPlanEntry, syncPlanSummary) {
 	entries, summary, _ := buildSyncPlanContext(context.Background(), agentsDir, cfg, filters...)
 	return entries, summary
+}
+
+// resourceKey identifies a tracked resource across the preview's status maps.
+type resourceKey struct {
+	kind ResourceKind
+	name string
+}
+
+// profileActivationDrift returns the resources whose entry in the active tree
+// a sync would relink or prune. The install root holds the authoritative copy
+// when profiles are active (syncInstallRoot returns the catalog); the active
+// tree is derived from it, so comparing only the install root would miss a
+// missing, stale, or prunable active entry that a sync repairs. Detection uses
+// the same planProfileActivation the reconciler applies, so the two cannot
+// disagree. Nil when sync installs straight into agentsDir, where the install
+// root and the active tree are the same directory.
+func profileActivationDrift(agentsDir string, cfg *Config) map[resourceKey]bool {
+	if samePath(syncInstallRoot(agentsDir, cfg), agentsDir) {
+		return nil
+	}
+	_, actions := planProfileActivation(agentsDir, cfg)
+	drift := make(map[resourceKey]bool, len(actions))
+	for _, a := range actions {
+		drift[resourceKey{kind: a.Kind, name: a.Name}] = true
+	}
+	return drift
+}
+
+// activationAdjusted folds an active-tree mismatch into the install status.
+// Install drift wins (it names the more specific problem); otherwise an
+// activation mismatch is reported as changed because a sync would rewrite it.
+func activationAdjusted(st syncPlanStatus, drift bool) syncPlanStatus {
+	if !drift {
+		return st
+	}
+	switch st {
+	case syncPlanNew, syncPlanChanged, syncPlanRemoved:
+		return st
+	default:
+		return syncPlanChanged
+	}
 }
 
 func buildSyncPlanContext(ctx context.Context, agentsDir string, cfg *Config, filters ...resourceFilter) ([]syncPlanEntry, syncPlanSummary, error) {
@@ -159,6 +205,12 @@ func buildSyncPlanContext(ctx context.Context, agentsDir string, cfg *Config, fi
 	}
 	var entries []syncPlanEntry
 	var summary syncPlanSummary
+
+	// Every status below is measured at the directory `sage sync` installs
+	// into — the profile catalog when active profiles move installs there —
+	// and then adjusted for the derived active tree. One plan, two consumers.
+	installRoot := syncInstallRoot(agentsDir, cfg)
+	activationDrift := profileActivationDrift(agentsDir, cfg)
 
 	keep := func(r Resource) bool {
 		for _, f := range filters {
@@ -190,12 +242,13 @@ func buildSyncPlanContext(ctx context.Context, agentsDir string, cfg *Config, fi
 					summary.Failed++
 					continue
 				}
-				status, serr := localPreviewStatus(agentsDir, kind, r, src)
+				status, serr := localPreviewStatus(installRoot, kind, r, src)
 				if serr != nil {
 					entries = append(entries, syncPlanEntry{Kind: kind, Name: r.Name, Source: r.LocalPath, Err: serr})
 					summary.Failed++
 					continue
 				}
+				status = activationAdjusted(status, activationDrift[resourceKey{kind: kind, name: r.Name}])
 				entries = append(entries, syncPlanEntry{Kind: kind, Name: r.Name, Source: r.LocalPath, Status: status})
 				summary.add(status)
 				continue
@@ -267,13 +320,13 @@ func buildSyncPlanContext(ctx context.Context, agentsDir string, cfg *Config, fi
 					return err
 				}
 				entry := syncPlanEntry{Kind: e.kind, Name: e.res.Name, Source: source}
-				status, cerr := compareRemoteResource(agentsDir, e.kind, e.res, tmpDir)
+				status, cerr := compareRemoteResource(installRoot, e.kind, e.res, tmpDir)
 				if cerr != nil {
 					entry.Err = redactError(cerr)
 					summary.Failed++
 				} else {
-					entry.Status = status
-					summary.add(status)
+					entry.Status = activationAdjusted(status, activationDrift[resourceKey{kind: e.kind, name: e.res.Name}])
+					summary.add(entry.Status)
 				}
 				entries = append(entries, entry)
 			}
@@ -304,7 +357,7 @@ func compareRemoteResource(agentsDir string, kind ResourceKind, r Resource, tmpD
 	if err != nil {
 		return "", err
 	}
-	return compareInstalledToSource(srcPath, dst)
+	return compareInstalledToSource(srcPath, dst, kind)
 }
 
 // compareInstalledToSource recursively compares an installed destination
@@ -315,7 +368,11 @@ func compareRemoteResource(agentsDir string, kind ResourceKind, r Resource, tmpD
 //   - source and dest differ -> changed (source-only files or per-file hash/mode)
 //   - dest has files the source lacks (and nothing else differs) -> removed
 //   - otherwise              -> identical
-func compareInstalledToSource(srcPath, dstPath string) (syncPlanStatus, error) {
+//
+// kind decides whether the source fingerprint needs the install path's skill
+// manifest repair applied first: install rewrites an invalid frontmatter name,
+// so a raw-source comparison would report drift on every run.
+func compareInstalledToSource(srcPath, dstPath string, kind ResourceKind) (syncPlanStatus, error) {
 	dstInfo, err := os.Lstat(dstPath)
 	if os.IsNotExist(err) {
 		return syncPlanNew, nil
@@ -329,6 +386,11 @@ func compareInstalledToSource(srcPath, dstPath string) (syncPlanStatus, error) {
 	srcFiles, err := scanResourceFiles(srcPath)
 	if err != nil {
 		return "", err
+	}
+	if kind == KindSkill {
+		if err := applyExpectedSkillManifestRepair(srcPath, srcFiles); err != nil {
+			return "", err
+		}
 	}
 	dstFiles, err := scanResourceFiles(dstPath)
 	if err != nil {
@@ -364,6 +426,37 @@ func compareInstalledToSource(srcPath, dstPath string) (syncPlanStatus, error) {
 	}
 }
 
+// applyExpectedSkillManifestRepair rewrites the source SKILL.md fingerprint to
+// the content the install path will write, so a skill whose checked-in name
+// sage sanitizes (e.g. "a::b" -> "a-b") compares equal instead of drifting
+// forever. A repair error leaves the raw fingerprint: the install fails on it,
+// and the preview already reports the difference.
+func applyExpectedSkillManifestRepair(srcPath string, files map[string]fileState) error {
+	data, manifestPath, err := readSkillManifest(srcPath)
+	if err != nil {
+		return err
+	}
+	if manifestPath == "" || len(data) > maxSkillManifestBytes {
+		return nil
+	}
+	rewritten, repair, err := rewriteSkillManifestName(data)
+	if err != nil || !repair.Applied {
+		return nil
+	}
+	rel, err := filepath.Rel(srcPath, manifestPath)
+	if err != nil {
+		return err
+	}
+	rel = filepath.ToSlash(rel)
+	st, ok := files[rel]
+	if !ok {
+		return nil
+	}
+	st.hash = sha256.Sum256(rewritten)
+	files[rel] = st
+	return nil
+}
+
 // fileState is the per-file fingerprint used for drift comparison.
 type fileState struct {
 	hash [sha256.Size]byte
@@ -381,6 +474,12 @@ func scanResourceFiles(root string) (map[string]fileState, error) {
 			return err
 		}
 		if d.IsDir() {
+			// VCS metadata inside an installed copy is clone scaffolding, not
+			// resource content. Installs no longer carry it, but older ones do;
+			// ignoring it keeps the comparison about what sage installs.
+			if d.Name() == ".git" && p != root {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		if d.Type()&os.ModeSymlink != 0 {

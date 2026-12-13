@@ -509,22 +509,26 @@ func resolveCatalogResourceSource(globalDir string, kind ResourceKind, r Resourc
 	return "", fmt.Errorf("%s %q is not installed in %s (run 'sage sync' first)", kind, r.Name, globalDir)
 }
 
-func reconcileGlobalActiveProfiles(globalDir string, cfg *Config, preview bool) (ProfileUseReport, error) {
-	expanded := cfg.ExpandProfiles(cfg.ActiveProfiles)
-	report := ProfileUseReport{
-		Scope:            "global",
-		AgentsDir:        globalDir,
-		Requested:        cfg.ActiveProfiles,
-		ExpandedProfiles: expanded,
-		Preview:          preview,
-		Changes:          []ProfileDiffEntry{},
-	}
+// profileAction is one mutation the reconciler applies to the active resource
+// tree: link an active resource to its catalog copy, or prune an inactive one.
+// Keeping the decision as data lets `sage sync --preview` report exactly the
+// entries a sync would relink or prune, so plan and apply cannot drift apart.
+type profileAction struct {
+	Action string       // "link" or "prune"
+	Kind   ResourceKind // resource kind the action belongs to
+	Name   string       // resource name
+	Source string       // link: path the active entry should point at
+	Target string       // absolute path in the active tree
+}
 
-	if !preview {
-		if err := seedCatalogFromActive(globalDir, cfg); err != nil {
-			return report, err
-		}
-	}
+// planProfileActivation computes the active-tree actions the reconciler would
+// apply for cfg. It never writes to disk. The caller must run
+// seedCatalogFromActive first when it intends to apply the plan, because
+// seeding changes which catalog sources exist.
+func planProfileActivation(globalDir string, cfg *Config) (ProfileUseReport, []profileAction) {
+	expanded := cfg.ExpandProfiles(cfg.ActiveProfiles)
+	report := ProfileUseReport{ExpandedProfiles: expanded, Changes: []ProfileDiffEntry{}}
+	var actions []profileAction
 
 	home, _ := os.UserHomeDir()
 	isGlobal := home != "" && samePath(globalDir, filepath.Join(home, ".agents"))
@@ -563,13 +567,8 @@ func reconcileGlobalActiveProfiles(globalDir string, cfg *Config, preview bool) 
 					Source: catSrc,
 					Target: dst,
 				})
-				if !preview && catSrc != "" {
-					if dstExists {
-						_ = os.RemoveAll(dst)
-					}
-					if err := createLink(catSrc, dst); err != nil {
-						return report, err
-					}
+				if catSrc != "" {
+					actions = append(actions, profileAction{Action: "link", Kind: kind, Name: r.Name, Source: catSrc, Target: dst})
 				}
 			} else {
 				if dstExists {
@@ -580,9 +579,7 @@ func reconcileGlobalActiveProfiles(globalDir string, cfg *Config, preview bool) 
 						Name:   r.Name,
 						Target: dst,
 					})
-					if !preview {
-						_ = os.RemoveAll(dst)
-					}
+					actions = append(actions, profileAction{Action: "prune", Kind: kind, Name: r.Name, Target: dst})
 				}
 				if kind == KindSkill && geminiConfigRoot != "" {
 					if gemDst, gerr := containedResourceDestination(geminiConfigRoot, KindSkill, r.Name); gerr == nil {
@@ -596,19 +593,66 @@ func reconcileGlobalActiveProfiles(globalDir string, cfg *Config, preview bool) 
 									Target: gemDst,
 								})
 							}
-							if !preview {
-								_ = os.RemoveAll(gemDst)
-							}
+							actions = append(actions, profileAction{Action: "prune", Kind: kind, Name: r.Name, Target: gemDst})
 						}
 					}
 				}
 			}
 		}
 	}
+	return report, actions
+}
 
-	if !preview && isGlobal {
-		_ = mirrorExistingSkills(globalDir)
-		if home != "" {
+// applyProfileActivation performs the plan planProfileActivation computed.
+func applyProfileActivation(actions []profileAction) error {
+	for _, a := range actions {
+		switch a.Action {
+		case "link":
+			if a.Source == "" {
+				continue
+			}
+			if _, err := os.Lstat(a.Target); err == nil {
+				_ = os.RemoveAll(a.Target)
+			}
+			if err := createLink(a.Source, a.Target); err != nil {
+				return err
+			}
+		case "prune":
+			_ = os.RemoveAll(a.Target)
+		}
+	}
+	return nil
+}
+
+func reconcileGlobalActiveProfiles(globalDir string, cfg *Config, preview bool) (ProfileUseReport, error) {
+	if !preview {
+		if err := seedCatalogFromActive(globalDir, cfg); err != nil {
+			return ProfileUseReport{
+				Scope:            "global",
+				AgentsDir:        globalDir,
+				Requested:        cfg.ActiveProfiles,
+				ExpandedProfiles: cfg.ExpandProfiles(cfg.ActiveProfiles),
+				Preview:          preview,
+				Changes:          []ProfileDiffEntry{},
+			}, err
+		}
+	}
+
+	report, actions := planProfileActivation(globalDir, cfg)
+	report.Scope = "global"
+	report.AgentsDir = globalDir
+	report.Requested = cfg.ActiveProfiles
+	report.Preview = preview
+
+	if !preview {
+		if err := applyProfileActivation(actions); err != nil {
+			return report, err
+		}
+		// Harness mirroring targets the user's global harnesses; a project-local
+		// .agents run must never write into ~/.claude or ~/.gemini.
+		home, _ := os.UserHomeDir()
+		if home != "" && samePath(globalDir, filepath.Join(home, ".agents")) {
+			_ = mirrorExistingSkills(globalDir)
 			_ = syncClaudeGlobalSkills(globalDir, home)
 		}
 	}

@@ -229,7 +229,10 @@ func runSync(ctx context.Context, root *rootOptions, args []string, preview, pre
 	}
 
 	syncTargetDir := syncInstallRoot(root.agentsDir, cfg)
-	if len(cfg.ActiveProfiles) > 0 {
+	// The catalog is an install root only for the global ~/.agents; a
+	// project-local sync installs straight into the project tree and never
+	// reads a catalog back, so seeding one there would only leave stale copies.
+	if len(cfg.ActiveProfiles) > 0 && isGlobalAgentsDir(root.agentsDir) {
 		if err := seedCatalogFromActive(root.agentsDir, cfg); err != nil {
 			root.warnf("✗ seeding catalog: %s\n", err)
 			failed++
@@ -563,7 +566,12 @@ func runSync(ctx context.Context, root *rootOptions, args []string, preview, pre
 		return err
 	}
 
-	if len(cfg.ActiveProfiles) > 0 {
+	// Profile activation reconciles the global catalog into ~/.agents/skills
+	// (and the harness mirrors). A project-local .agents installs every tracked
+	// resource directly, with no catalog, so reconciling there would prune the
+	// inactive entries sync just installed and leave --preview reporting them
+	// as drift forever. `sage profile use` owns project-local activation.
+	if len(cfg.ActiveProfiles) > 0 && isGlobalAgentsDir(root.agentsDir) {
 		if _, err := reconcileGlobalActiveProfiles(root.agentsDir, cfg, false); err != nil {
 			root.warnf("✗ reconciling active profiles: %s\n", err)
 			failed++
