@@ -380,6 +380,91 @@ func TestClonePathsFallbackSelection(t *testing.T) {
 	})
 }
 
+// sparseStepStub writes a git stub that answers `version`, records each sparse
+// step's argv, and exits 0 unless failOn names a substring the step must fail on.
+func sparseStepStub(t *testing.T, failOn string) (gitBin, audit string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the git stub is a shell script")
+	}
+	binDir := t.TempDir()
+	gitBin = filepath.Join(binDir, "git")
+	audit = filepath.Join(binDir, "audit")
+	fail := ""
+	if failOn != "" {
+		fail = "case \"$*\" in *" + failOn + "*) printf 'boom\\n' >&2; exit 1;; esac\n"
+	}
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = version ]; then printf 'git version 2.47.0\\n'; exit 0; fi\n" +
+		"printf '%s\\n' \"$*\" >> \"" + audit + "\"\n" +
+		fail +
+		"exit 0\n"
+	if err := os.WriteFile(gitBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return gitBin, audit
+}
+
+func useGitStub(t *testing.T, gitBin string) {
+	t.Helper()
+	prev := gitLookPath
+	gitLookPath = func() (string, error) { return gitBin, nil }
+	t.Cleanup(func() { gitLookPath = prev })
+}
+
+// TestSparseClonePinsCheckoutConfig proves every sparse step pins the checkout
+// bytes: a Windows git with core.autocrlf on would otherwise rewrite files to
+// CRLF and make preview report drift on every run.
+func TestSparseClonePinsCheckoutConfig(t *testing.T) {
+	isolatedTmpDir(t)
+	gitBin, audit := sparseStepStub(t, "")
+	useGitStub(t, gitBin)
+
+	dir, err := sparseCloneContext(context.Background(), "https://example.invalid/repo.git", "", []string{"skills/wanted"})
+	if err != nil {
+		t.Fatalf("sparseCloneContext: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	raw, err := os.ReadFile(audit)
+	if err != nil {
+		t.Fatalf("reading git argv: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("recorded %d git steps, want 3:\n%s", len(lines), raw)
+	}
+	for i, sub := range []string{" clone ", " sparse-checkout set --no-cone skills/wanted", " checkout"} {
+		line := lines[i]
+		if !strings.HasPrefix(line, "-c core.autocrlf=false -c core.eol=lf ") {
+			t.Errorf("step %d does not pin the checkout config: %s", i+1, line)
+		}
+		if !strings.Contains(line, sub) {
+			t.Errorf("step %d = %q, want it to contain %q", i+1, line, sub)
+		}
+	}
+}
+
+// TestSparseCloneNamesTheFailingStep reports the git subcommand, not the -C
+// flag, when a sparse step fails.
+func TestSparseCloneNamesTheFailingStep(t *testing.T) {
+	isolatedTmpDir(t)
+	gitBin, _ := sparseStepStub(t, "sparse-checkout")
+	useGitStub(t, gitBin)
+
+	_, err := sparseCloneContext(context.Background(), "https://example.invalid/repo.git", "", []string{"skills/wanted"})
+	if err == nil {
+		t.Fatal("sparseCloneContext succeeded against a failing stub")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "git sparse-checkout:") {
+		t.Errorf("error does not name the failing step: %v", err)
+	}
+	if strings.Contains(msg, "git -C:") {
+		t.Errorf("error reports the flag instead of the subcommand: %v", err)
+	}
+}
+
 // TestSparseCloneRejectsUnsupportedRef keeps the caller's guarantee that only a
 // branch or tag is attempted through --branch; anything else is a fallback.
 func TestSparseCloneRejectsUnsupportedRef(t *testing.T) {
