@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -185,6 +186,13 @@ func runSync(ctx context.Context, root *rootOptions, args []string, preview, pre
 	}
 	if previewJSON && !preview {
 		return usageErrorf("--json requires --preview")
+	}
+	// A killed sync leaves its temp clone behind; reclaim those from earlier
+	// runs before starting new ones. Clone fallbacks report through the sync's
+	// info output, at most once per run.
+	sparseFallbackLog = root.infof
+	if n := sweepStaleClones(os.TempDir(), time.Now()); n > 0 {
+		root.verbosef("reclaimed %d leftover clone directories\n", n)
 	}
 	cfg, err := LoadConfig(root.agentsDir)
 	if err != nil {
@@ -515,11 +523,15 @@ func runSync(ctx context.Context, root *rootOptions, args []string, preview, pre
 		}
 
 		root.infof("Cloning %s (for %d resources) ...\n", redactURL(k.repo), len(entries))
+		paths := make([]string, 0, len(entries))
+		for _, e := range entries {
+			paths = append(paths, e.res.Path)
+		}
 		cloneFn := func(repo, ref string) (string, error) {
 			if testSyncClone != nil {
 				return testSyncClone(repo, ref)
 			}
-			return cloneRepoContext(ctx, repo, ref)
+			return cloneRepoPathsContext(ctx, repo, ref, paths)
 		}
 		tmpDir, err := cloneFn(k.repo, k.ref)
 		if err != nil {

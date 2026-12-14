@@ -283,11 +283,11 @@ func buildSyncPlanContext(ctx context.Context, agentsDir string, cfg *Config, fi
 		groups[k] = append(groups[k], e)
 	}
 
-	cloneFn := func(repo, ref string) (string, error) {
+	cloneFn := func(repo, ref string, paths []string) (string, error) {
 		if testPreviewClone != nil {
 			return testPreviewClone(repo, ref)
 		}
-		return cloneRepoContext(ctx, repo, ref)
+		return cloneRepoPathsContext(ctx, repo, ref, paths)
 	}
 
 	for _, k := range order {
@@ -295,7 +295,11 @@ func buildSyncPlanContext(ctx context.Context, agentsDir string, cfg *Config, fi
 			return nil, summary, err
 		}
 		source := redactURL(k.repo)
-		tmpDir, err := cloneFn(k.repo, k.ref)
+		paths := make([]string, 0, len(groups[k]))
+		for _, e := range groups[k] {
+			paths = append(paths, e.res.Path)
+		}
+		tmpDir, err := cloneFn(k.repo, k.ref, paths)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, summary, err

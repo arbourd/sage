@@ -307,6 +307,16 @@ func cloneRepo(repo, ref string) (string, error) {
 // cloneRepoContext clones a repo to a temp directory while honoring ctx
 // cancellation and removing the temporary directory if cloning is aborted.
 func cloneRepoContext(ctx context.Context, repo, ref string) (string, error) {
+	return cloneRepoPathsContext(ctx, repo, ref, nil)
+}
+
+// cloneRepoPathsContext clones a repo while honoring ctx cancellation and
+// removing the temporary directory if cloning is aborted. When paths name real
+// sub-paths of the repo and the system git supports it, only those paths are
+// checked out through a blobless sparse partial clone, so a monorepo is not
+// downloaded in full to read one folder. Every other case, and every sparse
+// failure, takes the full shallow clone.
+func cloneRepoPathsContext(ctx context.Context, repo, ref string, paths []string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -321,7 +331,7 @@ func cloneRepoContext(ctx context.Context, repo, ref string) (string, error) {
 
 	// If ref is empty, shallow-clone the default branch only.
 	if ref == "" {
-		return cloneToTemp(ctx, repo, shallowCloneOptions("", auth), "", true)
+		return cloneResolved(ctx, repo, auth, "", paths, true)
 	}
 
 	// ref != "": resolve branches, tags, and commit SHAs.
@@ -400,14 +410,16 @@ func cloneRepoContext(ctx context.Context, repo, ref string) (string, error) {
 
 	// Now proceed with clone.
 	if hasBranch {
-		return cloneToTemp(ctx, repo, shallowCloneOptions(matchedBranch, auth), matchedBranch, true)
+		return cloneResolved(ctx, repo, auth, matchedBranch, paths, true)
 	}
 
 	if hasTag {
-		return cloneToTemp(ctx, repo, shallowCloneOptions(matchedTag, auth), matchedTag, true)
+		return cloneResolved(ctx, repo, auth, matchedTag, paths, true)
 	}
 
-	// Commit SHA path
+	// Commit SHA path: narrowing would mean fetching by object id before the
+	// sparse checkout could apply, so it keeps the full clone and checks the
+	// commit out of it.
 	if isCommitSHA(ref) {
 		hash := plumbing.NewHash(ref)
 		if hash.IsZero() {
@@ -440,7 +452,7 @@ func cloneRepoContext(ctx context.Context, repo, ref string) (string, error) {
 
 	// Fallback if rem.List was unavailable: try branch, then tag.
 	branchRef := plumbing.NewBranchReferenceName(ref)
-	dir, branchErr := cloneToTemp(ctx, repo, shallowCloneOptions(branchRef, auth), branchRef, true)
+	dir, branchErr := cloneResolved(ctx, repo, auth, branchRef, paths, true)
 	if branchErr == nil {
 		return dir, nil
 	}
@@ -449,7 +461,7 @@ func cloneRepoContext(ctx context.Context, repo, ref string) (string, error) {
 	}
 
 	tagRef := plumbing.NewTagReferenceName(ref)
-	dir, tagErr := cloneToTemp(ctx, repo, shallowCloneOptions(tagRef, auth), tagRef, true)
+	dir, tagErr := cloneResolved(ctx, repo, auth, tagRef, paths, true)
 	if tagErr == nil {
 		return dir, nil
 	}
@@ -483,12 +495,37 @@ func shallowCloneOptions(ref plumbing.ReferenceName, auth transport.AuthMethod) 
 	}
 }
 
+// cloneTempPattern names every clone's temp directory; sweepStaleClones
+// reclaims these after a killed sync leaves them behind.
+const cloneTempPattern = "sage-clone-*"
+
+// cloneResolved fetches one resolved ref. It narrows the checkout to paths when
+// those name sub-paths of the repo and the system git can serve a blobless
+// sparse partial clone; any sparse failure falls back to the full shallow clone
+// against the same ref, which is what every caller got before.
+func cloneResolved(ctx context.Context, repo string, auth transport.AuthMethod, ref plumbing.ReferenceName, paths []string, canFallback bool) (string, error) {
+	patterns, perr := sparsePatterns(paths)
+	if perr != nil {
+		noteSparseFallback(perr)
+	} else if len(patterns) > 0 {
+		dir, err := sparseCloneContext(ctx, repo, ref, patterns)
+		if err == nil {
+			return dir, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		noteSparseFallback(err)
+	}
+	return cloneToTemp(ctx, repo, shallowCloneOptions(ref, auth), ref, canFallback)
+}
+
 // cloneToTemp clones into a fresh temp directory under the stall guard and
 // returns its path. A stall or overall timeout retries once through the system
 // git CLI when canFallback is set and git is on PATH, because git's transport
 // completes on packs where go-git freezes. Every failure removes the directory.
 func cloneToTemp(ctx context.Context, repo string, opts *git.CloneOptions, fallbackRef plumbing.ReferenceName, canFallback bool) (string, error) {
-	tmpDir, err := os.MkdirTemp("", "sage-clone-*")
+	tmpDir, err := os.MkdirTemp("", cloneTempPattern)
 	if err != nil {
 		return "", fmt.Errorf("creating temp dir: %w", err)
 	}
@@ -573,7 +610,7 @@ func cloneWithGitCLI(ctx context.Context, repo string, ref plumbing.ReferenceNam
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", errGitCLIUnavailable, err)
 	}
-	tmpDir, err := os.MkdirTemp("", "sage-clone-*")
+	tmpDir, err := os.MkdirTemp("", cloneTempPattern)
 	if err != nil {
 		return "", fmt.Errorf("creating temp dir: %w", err)
 	}
@@ -585,12 +622,8 @@ func cloneWithGitCLI(ctx context.Context, repo string, ref plumbing.ReferenceNam
 	args = append(args, "--", repo, tmpDir)
 
 	cmd := exec.CommandContext(ctx, gitBin, args...)
-	cmd.Env = append(os.Environ(),
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_ASKPASS=",
-		"SSH_ASKPASS=",
-		"GCM_INTERACTIVE=never",
-	)
+	isolateGitProcess(cmd)
+	cmd.Env = gitCLIEnv()
 	cmd.Stdout = io.Discard
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
