@@ -190,7 +190,8 @@ func recoverAbandonedInRoots(agentsDir string) error {
 }
 
 // syncResourceContext clones the repo, copies the resource path into
-// agentsDir/<subDir(kind)>/<name>, and cleans up the temp clone.
+// agentsDir/<subDir(kind)>/<name>, and cleans up the temp clone. Only the
+// resource's own path is fetched when the clone can be narrowed to it.
 func syncResourceContext(ctx context.Context, agentsDir string, kind ResourceKind, r Resource, errOut io.Writer, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -198,7 +199,7 @@ func syncResourceContext(ctx context.Context, agentsDir string, kind ResourceKin
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	tmpDir, err := cloneRepoContext(ctx, r.Repo, r.Ref)
+	tmpDir, err := cloneRepoPathsContext(ctx, r.Repo, r.Ref, []string{r.Path})
 	if err != nil {
 		return nil, redactError(err)
 	}
