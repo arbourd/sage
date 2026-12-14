@@ -187,12 +187,14 @@ func runSync(ctx context.Context, root *rootOptions, args []string, preview, pre
 	if previewJSON && !preview {
 		return usageErrorf("--json requires --preview")
 	}
-	// A killed sync leaves its temp clone behind; reclaim those from earlier
-	// runs before starting new ones. Clone fallbacks report through the sync's
-	// info output, at most once per run.
+	// Clone fallbacks report through the sync's info output, at most once per
+	// run. A killed sync leaves its temp clone behind, and a real run reclaims
+	// those from earlier runs before starting new ones; preview stays read-only.
 	sparseFallbackLog = root.infof
-	if n := sweepStaleClones(os.TempDir(), time.Now()); n > 0 {
-		root.verbosef("reclaimed %d leftover clone directories\n", n)
+	if !preview {
+		if n := sweepStaleClones(os.TempDir(), time.Now()); n > 0 {
+			root.verbosef("reclaimed %d leftover clone directories\n", n)
+		}
 	}
 	cfg, err := LoadConfig(root.agentsDir)
 	if err != nil {

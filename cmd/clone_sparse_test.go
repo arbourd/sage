@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -422,6 +423,41 @@ func TestSweepStaleClones(t *testing.T) {
 	}
 	if _, err := os.Stat(held); err != nil {
 		t.Fatalf("held clone was removed: %v", err)
+	}
+}
+
+// TestSyncPreviewDoesNotReclaimClones keeps preview read-only: a leftover clone
+// directory is reclaimed by a real sync, never by --preview.
+func TestSyncPreviewDoesNotReclaimClones(t *testing.T) {
+	tmp := isolatedTmpDir(t)
+	agents := setupTestAgentsDir(t)
+	src := t.TempDir()
+	mkFile(t, src, "alpha/SKILL.md", "---\nname: alpha\ndescription: a\n---\n")
+	cfg := &Config{
+		SchemaVersion: CurrentSchemaVersion,
+		Skills:        []Resource{{Name: "alpha", LocalPath: src, Path: "alpha"}},
+	}
+	if err := cfg.Save(agents); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(tmp, "sage-clone-stale")
+	if err := os.MkdirAll(stale, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ageDir(t, stale, 7*time.Hour)
+
+	root := &rootOptions{agentsDir: agents, out: io.Discard, err: io.Discard}
+	// Preview reports drift as an error; only its disk behavior is under test.
+	_ = runSync(t.Context(), root, nil, true, false)
+	if _, err := os.Stat(stale); err != nil {
+		t.Fatalf("preview removed a leftover clone: %v", err)
+	}
+
+	if err := runSync(t.Context(), root, nil, false, false); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("sync did not reclaim the leftover clone: %v", err)
 	}
 }
 
