@@ -52,7 +52,7 @@ func TestSparsePatterns(t *testing.T) {
 }
 
 func TestSparsePatternsRejectEscapes(t *testing.T) {
-	for _, p := range []string{"..", "../elsewhere", "a/../../b", "/etc/passwd"} {
+	for _, p := range []string{"..", "../elsewhere", "a/../../b", "/etc/passwd", "skills/a\nb"} {
 		if _, err := sparsePatterns([]string{p}); err == nil {
 			t.Errorf("sparsePatterns(%q) accepted a path outside the repository", p)
 		}

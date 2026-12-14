@@ -96,6 +96,11 @@ func sparsePathPattern(p string) (string, error) {
 	if clean == ".." || strings.HasPrefix(clean, "../") || path.IsAbs(clean) {
 		return "", fmt.Errorf("path %q escapes the repository root", p)
 	}
+	for i := range len(clean) {
+		if clean[i] < 0x20 || clean[i] == 0x7f {
+			return "", fmt.Errorf("path %q contains a control character", p)
+		}
+	}
 	var b strings.Builder
 	for i := range len(clean) {
 		c := clean[i]
@@ -204,6 +209,14 @@ func requireSparseGit(ctx context.Context, gitBin string) error {
 // runGitGuarded runs one git step bounded by the guard's context, keeps its
 // stderr tail for the error, and never prompts for credentials.
 func runGitGuarded(guard *cloneGuard, gitBin string, args ...string) error {
+	// Pin the checked-out bytes: a Windows git with core.autocrlf on rewrites
+	// every file to CRLF, which both differs from the LF bytes go-git writes
+	// and makes every preview comparison report drift.
+	label := args[0]
+	if label == "-C" && len(args) > 2 {
+		label = args[2]
+	}
+	args = append([]string{"-c", "core.autocrlf=false", "-c", "core.eol=lf"}, args...)
 	cmd := exec.CommandContext(guard.ctx, gitBin, args...)
 	isolateGitProcess(cmd)
 	cmd.Env = gitCLIEnv()
@@ -215,7 +228,7 @@ func runGitGuarded(guard *cloneGuard, gitBin string, args ...string) error {
 	// itself, so an orphan holding that pipe must not keep the wait blocked.
 	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("git %s: %w: %s", args[0], err, summarizeStderr(stderr.String()))
+		return fmt.Errorf("git %s: %w: %s", label, err, summarizeStderr(stderr.String()))
 	}
 	return nil
 }
