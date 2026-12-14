@@ -30,7 +30,6 @@ func TestSparsePatterns(t *testing.T) {
 		{name: "single file", in: []string{"SKILL.md"}, want: []string{"SKILL.md"}},
 		{name: "dedupe and sort", in: []string{"skills/b", "skills/a", "skills/b/"}, want: []string{"skills/a", "skills/b"}},
 		{name: "dot segments cleaned", in: []string{"./skills/a/./b"}, want: []string{"skills/a/b"}},
-		{name: "backslash escaped literally", in: []string{`skills\a`}, want: []string{`skills\\a`}},
 		{name: "glob characters escaped", in: []string{"skills/[ab]?", "we*ird"}, want: []string{`skills/\[ab\]\?`, `we\*ird`}},
 		{name: "leading bang escaped", in: []string{"!important"}, want: []string{`\!important`}},
 		{name: "inner bang literal", in: []string{"a!b"}, want: []string{"a!b"}},
@@ -51,10 +50,27 @@ func TestSparsePatterns(t *testing.T) {
 	}
 }
 
+// TestSparsePatternBackslash covers a path holding a literal backslash: on
+// Windows it is a separator and normalizes to "/", elsewhere it is a character
+// that must be escaped for the pattern to match it literally.
+func TestSparsePatternBackslash(t *testing.T) {
+	want := `skills\\a`
+	if runtime.GOOS == "windows" {
+		want = "skills/a"
+	}
+	got, err := sparsePatterns([]string{`skills\a`})
+	if err != nil {
+		t.Fatalf("sparsePatterns: %v", err)
+	}
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("sparsePatterns = %q, want [%q]", got, want)
+	}
+}
+
 func TestSparsePatternsRejectEscapes(t *testing.T) {
 	for _, p := range []string{"..", "../elsewhere", "a/../../b", "/etc/passwd", "skills/a\nb"} {
 		if _, err := sparsePatterns([]string{p}); err == nil {
-			t.Errorf("sparsePatterns(%q) accepted a path outside the repository", p)
+			t.Errorf("sparsePatterns(%q) accepted an unsafe path", p)
 		}
 	}
 }
@@ -310,6 +326,9 @@ func TestClonePathsFallbackSelection(t *testing.T) {
 	})
 
 	t.Run("git older than 2.27", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the git stub is a shell script")
+		}
 		isolatedTmpDir(t)
 		notices := withSparseFallbackLog(t)
 		withGitStub(t, writeGitStub(t, "#!/bin/sh\nprintf 'git version 2.26.3\\n'\nexit 0\n"))
@@ -326,6 +345,9 @@ func TestClonePathsFallbackSelection(t *testing.T) {
 	})
 
 	t.Run("git rejects the sparse steps", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the git stub is a shell script")
+		}
 		isolatedTmpDir(t)
 		notices := withSparseFallbackLog(t)
 		withGitStub(t, writeGitStub(t, "#!/bin/sh\n"+

@@ -240,12 +240,15 @@ func withCloneBudget(t *testing.T, stall, overall time.Duration) {
 	t.Cleanup(func() { cloneStallTimeout, cloneTimeout = prevStall, prevOverall })
 }
 
-// isolatedTmpDir points os.MkdirTemp at a directory this test owns, so leftover
-// clone directories are observable.
+// isolatedTmpDir points os.MkdirTemp and os.TempDir at a directory this test
+// owns, so leftover clone directories are observable on every platform (Windows
+// reads TMP/TEMP, not TMPDIR).
 func isolatedTmpDir(t *testing.T) string {
 	t.Helper()
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TMP", tmp)
+	t.Setenv("TEMP", tmp)
 	return tmp
 }
 
