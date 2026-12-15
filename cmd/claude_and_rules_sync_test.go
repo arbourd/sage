@@ -312,6 +312,9 @@ func TestProfileClearKeepsExcludeWhileSiblingWorktreeBridgeLives(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(root, ".agents", "skills"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.WriteFile(filepath.Join(root, ".agents", localClaudeBridgeMarker), []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.MkdirAll(filepath.Join(root, ".claude"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -392,6 +395,9 @@ func TestProfileClearDropsExcludeWhenBridgeReplacedByUserDir(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(projectDir, ".agents", "skills"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(projectDir, ".agents", localClaudeBridgeMarker), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	userSkill := filepath.Join(projectDir, ".claude", "skills", "mine", "SKILL.md")
 	if err := os.MkdirAll(filepath.Dir(userSkill), 0o755); err != nil {
 		t.Fatal(err)
@@ -410,5 +416,36 @@ func TestProfileClearDropsExcludeWhenBridgeReplacedByUserDir(t *testing.T) {
 	}
 	if _, err := os.Stat(userSkill); err != nil {
 		t.Fatalf("user-authored skill must survive clear: %v", err)
+	}
+}
+
+func TestProfileClearKeepsUserAuthoredExcludeWithoutBridge(t *testing.T) {
+	projectDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(projectDir, ".git", "info"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	excludePath := filepath.Join(projectDir, ".git", "info", "exclude")
+	userLine := ".claude/skills\n"
+	if err := os.WriteFile(excludePath, []byte(userLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(projectDir, ".agents", "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	userSkill := filepath.Join(projectDir, ".claude", "skills", "mine", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(userSkill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(userSkill, []byte("---\nname: mine\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	removeLocalClaudeSkillsBridge(filepath.Join(projectDir, ".agents"))
+	got, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatalf("reading exclude: %v", err)
+	}
+	if string(got) != userLine {
+		t.Fatalf("a repo sage never bridged must keep its hand-authored exclude line, got %q", string(got))
 	}
 }

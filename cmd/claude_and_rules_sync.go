@@ -13,6 +13,11 @@ import (
 
 const ruleMirrorManifest = ".sage-rules.json"
 
+// localClaudeBridgeMarker records that sage bridged this agents dir's repo, so
+// `profile use --clear` may drop the `.claude/skills` info/exclude line. Without
+// it a hand-authored line in a repo sage never bridged is left alone.
+const localClaudeBridgeMarker = ".sage-claude-bridge"
+
 type ruleMirrorState struct {
 	Files []string `json:"files"`
 }
@@ -149,7 +154,7 @@ func ensureLocalClaudeSkillsBridge(absLocalAgentsDir string) error {
 			return nil
 		}
 		if tgt, rerr := os.Readlink(claudeSkills); rerr == nil && filepath.Clean(tgt) == filepath.Clean(wantRel) {
-			return ensureGitExcludeEntry(repoRoot, ".claude/skills")
+			return ensureLocalClaudeSkillsExclude(absLocalAgentsDir, repoRoot)
 		}
 		return nil // symlink managed by something else
 	} else if !os.IsNotExist(err) {
@@ -165,7 +170,16 @@ func ensureLocalClaudeSkillsBridge(absLocalAgentsDir string) error {
 			return err
 		}
 	}
-	return ensureGitExcludeEntry(repoRoot, ".claude/skills")
+	return ensureLocalClaudeSkillsExclude(absLocalAgentsDir, repoRoot)
+}
+
+// ensureLocalClaudeSkillsExclude adds the `.claude/skills` exclude line and
+// records that sage owns the bridge it protects.
+func ensureLocalClaudeSkillsExclude(absLocalAgentsDir, repoRoot string) error {
+	if err := ensureGitExcludeEntry(repoRoot, ".claude/skills"); err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(absLocalAgentsDir, localClaudeBridgeMarker), []byte("1\n"), fileMode)
 }
 
 // removeLocalClaudeSkillsBridge removes <repo>/.claude/skills only if it is
@@ -190,9 +204,14 @@ func removeLocalClaudeSkillsBridge(absLocalAgentsDir string) {
 	}
 	// Absent, replaced by the user's own directory, or linked elsewhere: the
 	// exclusion would now only hide the user's real .claude/skills.
+	markerPath := filepath.Join(absLocalAgentsDir, localClaudeBridgeMarker)
+	if _, err := os.Stat(markerPath); err != nil {
+		return // sage never bridged this repo; the exclude line is the user's
+	}
 	if !anySiblingClaudeSkillsBridge(repoRoot) {
 		removeGitExcludeEntry(repoRoot, ".claude/skills")
 	}
+	_ = os.Remove(markerPath)
 }
 
 // anySiblingClaudeSkillsBridge reports whether another worktree of the same
