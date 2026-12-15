@@ -209,3 +209,135 @@ func TestSyncScopedRulesEmitsClaudeAndAGYAndPrunesDeleted(t *testing.T) {
 		t.Fatalf("expected removed rule pruned from Gemini plugin rules")
 	}
 }
+
+func TestSyncScopedRulesRefusesSymlinkDestinationWithMatchingBytes(t *testing.T) {
+	fakeHome := t.TempDir()
+	agentsDir := filepath.Join(fakeHome, ".agents")
+	claudeRules := filepath.Join(fakeHome, ".claude", "rules")
+	if err := os.MkdirAll(filepath.Join(agentsDir, "rules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(claudeRules, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	goRule := "---\nglobs:\n  - \"**/*.go\"\n---\n# Go Rule\nRun go vet.\n"
+	if err := os.WriteFile(filepath.Join(agentsDir, "rules", "go.md"), []byte(goRule), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A dotfiles symlink whose target already renders byte-identically.
+	dotfiles := filepath.Join(fakeHome, "dotfiles", "claude-go.md")
+	if err := os.MkdirAll(filepath.Dir(dotfiles), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rendered := renderClaudeScopedRule(scopedRule{Name: "go.md", Globs: []string{"**/*.go"}, Body: "# Go Rule\nRun go vet.\n"})
+	if err := os.WriteFile(dotfiles, rendered, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dotfiles, filepath.Join(claudeRules, "go.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	err := syncScopedRules(agentsDir, fakeHome)
+	if err == nil {
+		t.Fatalf("expected syncScopedRules to refuse a symlinked rule destination")
+	}
+	if !strings.Contains(err.Error(), "was not created by sage") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	fi, lerr := os.Lstat(filepath.Join(claudeRules, "go.md"))
+	if lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected the user symlink to survive, lstat err=%v", lerr)
+	}
+}
+
+func TestSyncScopedRulesRefreshesTrackedRule(t *testing.T) {
+	fakeHome := t.TempDir()
+	agentsDir := filepath.Join(fakeHome, ".agents")
+	if err := os.MkdirAll(filepath.Join(agentsDir, "rules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(agentsDir, "rules", "go.md")
+	if err := os.WriteFile(src, []byte("---\nglobs:\n  - \"**/*.go\"\n---\n# Go Rule\nRun go vet.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncScopedRules(agentsDir, fakeHome); err != nil {
+		t.Fatalf("first syncScopedRules: %v", err)
+	}
+	if err := os.WriteFile(src, []byte("---\nglobs:\n  - \"**/*.go\"\n---\n# Go Rule\nRun go vet and go test.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncScopedRules(agentsDir, fakeHome); err != nil {
+		t.Fatalf("re-sync of a tracked rule must not refuse: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(fakeHome, ".claude", "rules", "go.md"))
+	if err != nil {
+		t.Fatalf("reading refreshed rule: %v", err)
+	}
+	if !strings.Contains(string(got), "Run go vet and go test.") {
+		t.Fatalf("expected the tracked rule refreshed, got %q", string(got))
+	}
+}
+
+func TestProfileClearKeepsExcludeWhileSiblingWorktreeBridgeLives(t *testing.T) {
+	commonDir := t.TempDir()
+	excludePath := filepath.Join(commonDir, "info", "exclude")
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(excludePath, []byte(".claude/skills\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	makeWorktree := func(name string) string {
+		root := filepath.Join(t.TempDir(), name)
+		gitDir := filepath.Join(commonDir, "worktrees", name)
+		if err := os.MkdirAll(gitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(gitDir, "commondir"), []byte("../..\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// git records the path back to the worktree's .git file here.
+		if err := os.WriteFile(filepath.Join(gitDir, "gitdir"), []byte(filepath.Join(root, ".git")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, ".git"), []byte("gitdir: "+gitDir+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, ".agents", "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, ".claude"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join("..", ".agents", "skills"), filepath.Join(root, ".claude", "skills")); err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+	rootA := makeWorktree("a")
+	rootB := makeWorktree("b")
+
+	removeLocalClaudeSkillsBridge(filepath.Join(rootA, ".agents"))
+	kept, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatalf("reading exclude: %v", err)
+	}
+	if !strings.Contains(string(kept), ".claude/skills") {
+		t.Fatalf("expected the shared exclude entry kept while worktree b keeps its bridge, got %q", string(kept))
+	}
+
+	removeLocalClaudeSkillsBridge(filepath.Join(rootB, ".agents"))
+	got, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatalf("reading exclude after both cleared: %v", err)
+	}
+	if strings.Contains(string(got), ".claude/skills") {
+		t.Fatalf("expected the exclude entry dropped once no bridge remains, got %q", string(got))
+	}
+}

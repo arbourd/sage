@@ -184,16 +184,60 @@ func removeLocalClaudeSkillsBridge(absLocalAgentsDir string) {
 	}
 	wantRel := filepath.Join("..", ".agents", "skills")
 	if tgt, rerr := os.Readlink(claudeSkills); rerr == nil && filepath.Clean(tgt) == filepath.Clean(wantRel) {
-		if err := os.Remove(claudeSkills); err == nil {
+		if err := os.Remove(claudeSkills); err == nil && !anySiblingClaudeSkillsBridge(repoRoot) {
 			removeGitExcludeEntry(repoRoot, ".claude/skills")
 		}
 	}
 }
 
-// gitExcludePath resolves <gitdir>/info/exclude for repoRoot, following a
-// `.git` file and a linked worktree's commondir. ok is false when repoRoot is
-// not a git checkout.
+// anySiblingClaudeSkillsBridge reports whether another worktree of the same
+// repository (or the main checkout) still carries the sage-created
+// .claude/skills bridge. Linked worktrees share one info/exclude, so the entry
+// must survive while any sibling bridge depends on it.
+func anySiblingClaudeSkillsBridge(repoRoot string) bool {
+	commonDir, ok := gitCommonDir(repoRoot)
+	if !ok {
+		return false
+	}
+	roots := []string{filepath.Dir(commonDir)}
+	if entries, err := os.ReadDir(filepath.Join(commonDir, "worktrees")); err == nil {
+		for _, e := range entries {
+			raw, rerr := os.ReadFile(filepath.Join(commonDir, "worktrees", e.Name(), "gitdir"))
+			if rerr != nil {
+				continue
+			}
+			if gd := strings.TrimSpace(string(raw)); gd != "" {
+				roots = append(roots, filepath.Dir(gd))
+			}
+		}
+	}
+	wantRel := filepath.Join("..", ".agents", "skills")
+	for _, root := range roots {
+		link := filepath.Join(root, ".claude", "skills")
+		fi, err := os.Lstat(link)
+		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		if tgt, rerr := os.Readlink(link); rerr == nil && filepath.Clean(tgt) == filepath.Clean(wantRel) {
+			return true
+		}
+	}
+	return false
+}
+
+// gitExcludePath resolves <gitdir>/info/exclude for repoRoot.
 func gitExcludePath(repoRoot string) (string, bool) {
+	gitDir, ok := gitCommonDir(repoRoot)
+	if !ok {
+		return "", false
+	}
+	return filepath.Join(gitDir, "info", "exclude"), true
+}
+
+// gitCommonDir resolves the git dir holding repoRoot's shared info/exclude,
+// following a `.git` file and a linked worktree's commondir. ok is false when
+// repoRoot is not a git checkout.
+func gitCommonDir(repoRoot string) (string, bool) {
 	gitEntry := filepath.Join(repoRoot, ".git")
 	fi, err := os.Stat(gitEntry)
 	if err != nil {
@@ -223,7 +267,7 @@ func gitExcludePath(repoRoot string) (string, bool) {
 			gitDir = filepath.Clean(cd)
 		}
 	}
-	return filepath.Join(gitDir, "info", "exclude"), true
+	return gitDir, true
 }
 
 // ensureGitExcludeEntry appends pattern to the repo's .git/info/exclude
@@ -433,6 +477,18 @@ func syncScopedRules(agentsDir, home string) error {
 	return nil
 }
 
+// adoptableRuleDestination reports whether an untracked rule destination may
+// be overwritten as-is: a regular file whose bytes already match the render.
+// A symlink never is — writeFileAtomic would replace the link, not its target.
+func adoptableRuleDestination(dst string, rendered []byte) bool {
+	fi, err := os.Lstat(dst)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	existing, rerr := os.ReadFile(dst)
+	return rerr == nil && bytes.Equal(existing, rendered)
+}
+
 func mirrorScopedRulesInto(dstDir string, rules []scopedRule, render func(scopedRule) []byte) error {
 	if err := os.MkdirAll(dstDir, dirMode); err != nil {
 		return fmt.Errorf("creating %s: %w", dstDir, err)
@@ -458,15 +514,18 @@ func mirrorScopedRulesInto(dstDir string, rules []scopedRule, render func(scoped
 	for _, r := range rules {
 		dst := filepath.Join(dstDir, r.Name)
 		rendered := render(r)
-		if existing, rerr := os.ReadFile(dst); rerr == nil &&
-			!isTrackedCommandTarget(dstDir, r.Name, dst, previous, prevByCanonical) &&
-			!bytes.Equal(existing, rendered) {
+		_, lerr := os.Lstat(dst)
+		exists := lerr == nil
+		tracked := isTrackedCommandTarget(dstDir, r.Name, dst, previous, prevByCanonical)
+		if exists && !tracked && !adoptableRuleDestination(dst, rendered) {
 			return fmt.Errorf(
 				"%s already exists and was not created by sage; move or delete it, then re-run `sage sync` to pick up the %q rule",
 				dst, strings.TrimSuffix(r.Name, filepath.Ext(r.Name)))
 		}
 		currentCanonical[canonicalResourceName(r.Name)] = true
-		names = append(names, r.Name)
+		if tracked || !exists {
+			names = append(names, r.Name)
+		}
 		if err := writeFileAtomic(dst, rendered, fileMode); err != nil {
 			return err
 		}
