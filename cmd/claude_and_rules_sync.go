@@ -178,15 +178,20 @@ func removeLocalClaudeSkillsBridge(absLocalAgentsDir string) {
 	}
 	repoRoot := filepath.Dir(absLocalAgentsDir)
 	claudeSkills := filepath.Join(repoRoot, ".claude", "skills")
-	fi, err := os.Lstat(claudeSkills)
-	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+	if fi, err := os.Lstat(claudeSkills); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		wantRel := filepath.Join("..", ".agents", "skills")
+		if tgt, rerr := os.Readlink(claudeSkills); rerr == nil && filepath.Clean(tgt) == filepath.Clean(wantRel) {
+			if err := os.Remove(claudeSkills); err != nil {
+				return // bridge still on disk: keep the exclusion it relies on
+			}
+		}
+	} else if err != nil && !os.IsNotExist(err) {
 		return
 	}
-	wantRel := filepath.Join("..", ".agents", "skills")
-	if tgt, rerr := os.Readlink(claudeSkills); rerr == nil && filepath.Clean(tgt) == filepath.Clean(wantRel) {
-		if err := os.Remove(claudeSkills); err == nil && !anySiblingClaudeSkillsBridge(repoRoot) {
-			removeGitExcludeEntry(repoRoot, ".claude/skills")
-		}
+	// Absent, replaced by the user's own directory, or linked elsewhere: the
+	// exclusion would now only hide the user's real .claude/skills.
+	if !anySiblingClaudeSkillsBridge(repoRoot) {
+		removeGitExcludeEntry(repoRoot, ".claude/skills")
 	}
 }
 

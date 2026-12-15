@@ -379,3 +379,36 @@ func TestSyncScopedRulesAdoptsIdenticalUntrackedRule(t *testing.T) {
 		t.Fatalf("expected the adopted rule refreshed, got %q", string(got))
 	}
 }
+
+func TestProfileClearDropsExcludeWhenBridgeReplacedByUserDir(t *testing.T) {
+	projectDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(projectDir, ".git", "info"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	excludePath := filepath.Join(projectDir, ".git", "info", "exclude")
+	if err := os.WriteFile(excludePath, []byte(".claude/skills\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(projectDir, ".agents", "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	userSkill := filepath.Join(projectDir, ".claude", "skills", "mine", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(userSkill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(userSkill, []byte("---\nname: mine\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	removeLocalClaudeSkillsBridge(filepath.Join(projectDir, ".agents"))
+	got, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatalf("reading exclude: %v", err)
+	}
+	if strings.Contains(string(got), ".claude/skills") {
+		t.Fatalf("expected the stale exclude entry dropped, got %q", string(got))
+	}
+	if _, err := os.Stat(userSkill); err != nil {
+		t.Fatalf("user-authored skill must survive clear: %v", err)
+	}
+}
