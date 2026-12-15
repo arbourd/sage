@@ -449,3 +449,38 @@ func TestProfileClearKeepsUserAuthoredExcludeWithoutBridge(t *testing.T) {
 		t.Fatalf("a repo sage never bridged must keep its hand-authored exclude line, got %q", string(got))
 	}
 }
+
+func TestProfileClearDropsExcludeForPremarkerBridge(t *testing.T) {
+	projectDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(projectDir, ".git", "info"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	excludePath := filepath.Join(projectDir, ".git", "info", "exclude")
+	if err := os.WriteFile(excludePath, []byte(".claude/skills\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(projectDir, ".agents", "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(projectDir, ".claude", "skills")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", ".agents", "skills"), link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	// A bridge installed before the marker existed still drops the line: the
+	// removed sage-target symlink is itself the record.
+	removeLocalClaudeSkillsBridge(filepath.Join(projectDir, ".agents"))
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatalf("expected the sage bridge removed, err=%v", err)
+	}
+	got, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatalf("reading exclude: %v", err)
+	}
+	if strings.Contains(string(got), ".claude/skills") {
+		t.Fatalf("expected the exclude entry dropped for a pre-marker bridge, got %q", string(got))
+	}
+}

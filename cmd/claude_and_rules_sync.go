@@ -192,21 +192,27 @@ func removeLocalClaudeSkillsBridge(absLocalAgentsDir string) {
 	}
 	repoRoot := filepath.Dir(absLocalAgentsDir)
 	claudeSkills := filepath.Join(repoRoot, ".claude", "skills")
+	removedBridge := false
 	if fi, err := os.Lstat(claudeSkills); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		wantRel := filepath.Join("..", ".agents", "skills")
 		if tgt, rerr := os.Readlink(claudeSkills); rerr == nil && filepath.Clean(tgt) == filepath.Clean(wantRel) {
 			if err := os.Remove(claudeSkills); err != nil {
 				return // bridge still on disk: keep the exclusion it relies on
 			}
+			removedBridge = true
 		}
 	} else if err != nil && !os.IsNotExist(err) {
 		return
 	}
 	// Absent, replaced by the user's own directory, or linked elsewhere: the
-	// exclusion would now only hide the user's real .claude/skills.
+	// exclusion would now only hide the user's real .claude/skills. Without a
+	// removed sage bridge only the marker proves sage wrote that line
+	// (bridges installed before the marker existed rely on the removal itself).
 	markerPath := filepath.Join(absLocalAgentsDir, localClaudeBridgeMarker)
-	if _, err := os.Stat(markerPath); err != nil {
-		return // sage never bridged this repo; the exclude line is the user's
+	if !removedBridge {
+		if _, err := os.Stat(markerPath); err != nil {
+			return
+		}
 	}
 	if !anySiblingClaudeSkillsBridge(repoRoot) {
 		removeGitExcludeEntry(repoRoot, ".claude/skills")
@@ -501,16 +507,17 @@ func syncScopedRules(agentsDir, home string) error {
 	return nil
 }
 
-// adoptableRuleDestination reports whether an untracked rule destination may
-// be overwritten as-is: a regular file whose bytes already match the render.
-// A symlink never is — writeFileAtomic would replace the link, not its target.
-func adoptableRuleDestination(dst string, rendered []byte) bool {
+// adoptableMirrorDestination reports whether an untracked mirror destination
+// may be overwritten as-is: a regular file whose bytes already match the
+// payload. A symlink never is — writeFileAtomic replaces the link, not its
+// target, so a dotfiles-managed file would silently become a regular file.
+func adoptableMirrorDestination(dst string, payload []byte) bool {
 	fi, err := os.Lstat(dst)
 	if err != nil || !fi.Mode().IsRegular() {
 		return false
 	}
 	existing, rerr := os.ReadFile(dst)
-	return rerr == nil && bytes.Equal(existing, rendered)
+	return rerr == nil && bytes.Equal(existing, payload)
 }
 
 func mirrorScopedRulesInto(dstDir string, rules []scopedRule, render func(scopedRule) []byte) error {
@@ -541,7 +548,7 @@ func mirrorScopedRulesInto(dstDir string, rules []scopedRule, render func(scoped
 		_, lerr := os.Lstat(dst)
 		exists := lerr == nil
 		tracked := isTrackedCommandTarget(dstDir, r.Name, dst, previous, prevByCanonical)
-		if exists && !tracked && !adoptableRuleDestination(dst, rendered) {
+		if exists && !tracked && !adoptableMirrorDestination(dst, rendered) {
 			return fmt.Errorf(
 				"%s already exists and was not created by sage; move or delete it, then re-run `sage sync` to pick up the %q rule",
 				dst, strings.TrimSuffix(r.Name, filepath.Ext(r.Name)))

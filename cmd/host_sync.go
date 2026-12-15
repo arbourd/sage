@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -557,7 +556,8 @@ func mirrorCommandsInto(srcDir, dstDir string, sources map[string]string) error 
 		}
 		dst := filepath.Join(dstDir, name)
 		canon := canonicalResourceName(name)
-		if existing, rerr := os.ReadFile(dst); rerr == nil && !isTrackedCommandTarget(dstDir, name, dst, previous, prevByCanonical) && !bytes.Equal(existing, data) {
+		_, lerr := os.Lstat(dst)
+		if lerr == nil && !isTrackedCommandTarget(dstDir, name, dst, previous, prevByCanonical) && !adoptableMirrorDestination(dst, data) {
 			return fmt.Errorf(
 				"%s already exists and was not created by sage; move or delete it, then re-run `sage sync` to pick up the %q command",
 				dst, strings.TrimSuffix(name, filepath.Ext(name)))

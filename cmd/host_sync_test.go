@@ -829,3 +829,36 @@ func TestWriteFileAtomicConcurrent(t *testing.T) {
 		assertNoFileflowStaging(t, dir)
 	})
 }
+
+func TestSyncHostCommandsRefusesSymlinkedDestinationWithMatchingBytes(t *testing.T) {
+	home := t.TempDir()
+	agentsDir := filepath.Join(home, ".agents")
+	claudeCmds := filepath.Join(home, ".claude", "commands")
+	if err := os.MkdirAll(claudeCmds, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mkFile(t, agentsDir, "commands/deploy.md", "# Deploy\n")
+	dotfiles := filepath.Join(home, "dotfiles", "deploy.md")
+	if err := os.MkdirAll(filepath.Dir(dotfiles), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dotfiles, []byte("# Deploy\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(claudeCmds, "deploy.md")
+	if err := os.Symlink(dotfiles, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	err := syncHostCommands(agentsDir, home, filepath.Join(home, ".omp", "agent"))
+	if err == nil {
+		t.Fatalf("expected syncHostCommands to refuse a symlinked command destination")
+	}
+	if !strings.Contains(err.Error(), "not created by sage") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	fi, lerr := os.Lstat(link)
+	if lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected the user symlink to survive, lstat err=%v", lerr)
+	}
+}
