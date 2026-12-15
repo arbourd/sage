@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -400,13 +401,32 @@ func mirrorScopedRulesInto(dstDir string, rules []scopedRule, render func(scoped
 	if raw, err := readBoundedFile(manifestPath, maxConfigFileBytes); err == nil {
 		_ = json.Unmarshal(raw, &prev)
 	}
+	previous := make(map[string]bool, len(prev.Files))
+	prevByCanonical := make(map[string][]string, len(prev.Files))
+	for _, name := range prev.Files {
+		if _, verr := validateResourceName(name); verr != nil || previous[name] {
+			continue
+		}
+		previous[name] = true
+		canon := canonicalResourceName(name)
+		prevByCanonical[canon] = append(prevByCanonical[canon], name)
+	}
 
 	currentCanonical := make(map[string]bool, len(rules))
 	names := make([]string, 0, len(rules))
 	for _, r := range rules {
+		dst := filepath.Join(dstDir, r.Name)
+		rendered := render(r)
+		if existing, rerr := os.ReadFile(dst); rerr == nil &&
+			!isTrackedCommandTarget(dstDir, r.Name, dst, previous, prevByCanonical) &&
+			!bytes.Equal(existing, rendered) {
+			return fmt.Errorf(
+				"%s already exists and was not created by sage; move or delete it, then re-run `sage sync` to pick up the %q rule",
+				dst, strings.TrimSuffix(r.Name, filepath.Ext(r.Name)))
+		}
 		currentCanonical[canonicalResourceName(r.Name)] = true
 		names = append(names, r.Name)
-		if err := writeFileAtomic(filepath.Join(dstDir, r.Name), render(r), fileMode); err != nil {
+		if err := writeFileAtomic(dst, rendered, fileMode); err != nil {
 			return err
 		}
 	}

@@ -77,6 +77,41 @@ func TestLocalProfileUseBridgesClaudeSkillsAndExcludesGit(t *testing.T) {
 	}
 }
 
+func TestSyncScopedRulesRefusesToOverwriteUntrackedRule(t *testing.T) {
+	fakeHome := t.TempDir()
+	agentsDir := filepath.Join(fakeHome, ".agents")
+	claudeRules := filepath.Join(fakeHome, ".claude", "rules")
+	if err := os.MkdirAll(filepath.Join(agentsDir, "rules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(claudeRules, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	goRule := "---\nglobs:\n  - \"**/*.go\"\n---\n# Go Rule\nRun go vet.\n"
+	if err := os.WriteFile(filepath.Join(agentsDir, "rules", "go.md"), []byte(goRule), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	userRule := "# my hand-written go rules\n"
+	if err := os.WriteFile(filepath.Join(claudeRules, "go.md"), []byte(userRule), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := syncScopedRules(agentsDir, fakeHome)
+	if err == nil {
+		t.Fatalf("expected syncScopedRules to refuse overwriting an untracked rule")
+	}
+	if !strings.Contains(err.Error(), "was not created by sage") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got, rerr := os.ReadFile(filepath.Join(claudeRules, "go.md"))
+	if rerr != nil {
+		t.Fatalf("reading user rule: %v", rerr)
+	}
+	if string(got) != userRule {
+		t.Fatalf("user rule overwritten: got %q", string(got))
+	}
+}
+
 func TestSyncScopedRulesEmitsClaudeAndAGYAndPrunesDeleted(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("SAGE_GEMINI_PLUGIN", "sage-agents")
