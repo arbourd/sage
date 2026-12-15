@@ -75,6 +75,47 @@ func TestLocalProfileUseBridgesClaudeSkillsAndExcludesGit(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(projectDir, ".claude", "skills")); !os.IsNotExist(err) {
 		t.Fatalf("expected .claude/skills bridge symlink removed on clear")
 	}
+	excl, err = os.ReadFile(filepath.Join(projectDir, ".git", "info", "exclude"))
+	if err != nil {
+		t.Fatalf("reading .git/info/exclude after clear: %v", err)
+	}
+	if strings.Contains(string(excl), ".claude/skills") {
+		t.Fatalf("expected .claude/skills dropped from .git/info/exclude on clear, got %q", string(excl))
+	}
+}
+
+func TestRemoveGitExcludeEntryFollowsWorktreeCommondir(t *testing.T) {
+	projectDir := t.TempDir()
+	commonDir := t.TempDir()
+	worktreeGitDir := filepath.Join(commonDir, "worktrees", "wt")
+	if err := os.MkdirAll(worktreeGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(worktreeGitDir, "commondir"), []byte("../..\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, ".git"), []byte("gitdir: "+worktreeGitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	excludePath := filepath.Join(commonDir, "info", "exclude")
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(excludePath, []byte("*.log\n.claude/skills\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	removeGitExcludeEntry(projectDir, ".claude/skills")
+	got, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatalf("reading common info/exclude: %v", err)
+	}
+	if strings.Contains(string(got), ".claude/skills") {
+		t.Fatalf("expected .claude/skills removed from common info/exclude, got %q", string(got))
+	}
+	if !strings.Contains(string(got), "*.log") {
+		t.Fatalf("expected unrelated exclude patterns preserved, got %q", string(got))
+	}
 }
 
 func TestSyncScopedRulesRefusesToOverwriteUntrackedRule(t *testing.T) {

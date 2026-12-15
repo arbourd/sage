@@ -169,7 +169,9 @@ func ensureLocalClaudeSkillsBridge(absLocalAgentsDir string) error {
 }
 
 // removeLocalClaudeSkillsBridge removes <repo>/.claude/skills only if it is
-// the symlink created by ensureLocalClaudeSkillsBridge.
+// the symlink created by ensureLocalClaudeSkillsBridge, and drops the
+// `.claude/skills` info/exclude line that bridge added so a user-authored
+// skills directory is visible to git again.
 func removeLocalClaudeSkillsBridge(absLocalAgentsDir string) {
 	if filepath.Base(absLocalAgentsDir) != ".agents" {
 		return
@@ -182,27 +184,30 @@ func removeLocalClaudeSkillsBridge(absLocalAgentsDir string) {
 	}
 	wantRel := filepath.Join("..", ".agents", "skills")
 	if tgt, rerr := os.Readlink(claudeSkills); rerr == nil && filepath.Clean(tgt) == filepath.Clean(wantRel) {
-		_ = os.Remove(claudeSkills)
+		if err := os.Remove(claudeSkills); err == nil {
+			removeGitExcludeEntry(repoRoot, ".claude/skills")
+		}
 	}
 }
 
-// ensureGitExcludeEntry appends pattern to the repo's .git/info/exclude
-// (handling both normal repos and linked git worktrees) if not already present.
-func ensureGitExcludeEntry(repoRoot, pattern string) error {
+// gitExcludePath resolves <gitdir>/info/exclude for repoRoot, following a
+// `.git` file and a linked worktree's commondir. ok is false when repoRoot is
+// not a git checkout.
+func gitExcludePath(repoRoot string) (string, bool) {
 	gitEntry := filepath.Join(repoRoot, ".git")
 	fi, err := os.Stat(gitEntry)
 	if err != nil {
-		return nil // not a git repo root
+		return "", false
 	}
 	gitDir := gitEntry
 	if !fi.IsDir() {
 		raw, rerr := os.ReadFile(gitEntry)
 		if rerr != nil {
-			return nil
+			return "", false
 		}
 		line := strings.TrimSpace(string(raw))
 		if !strings.HasPrefix(line, "gitdir:") {
-			return nil
+			return "", false
 		}
 		gd := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
 		if !filepath.IsAbs(gd) {
@@ -218,7 +223,16 @@ func ensureGitExcludeEntry(repoRoot, pattern string) error {
 			gitDir = filepath.Clean(cd)
 		}
 	}
-	excludePath := filepath.Join(gitDir, "info", "exclude")
+	return filepath.Join(gitDir, "info", "exclude"), true
+}
+
+// ensureGitExcludeEntry appends pattern to the repo's .git/info/exclude
+// (handling both normal repos and linked git worktrees) if not already present.
+func ensureGitExcludeEntry(repoRoot, pattern string) error {
+	excludePath, ok := gitExcludePath(repoRoot)
+	if !ok {
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Dir(excludePath), dirMode); err != nil {
 		return nil
 	}
@@ -234,6 +248,33 @@ func ensureGitExcludeEntry(repoRoot, pattern string) error {
 	}
 	content += pattern + "\n"
 	return writeFileAtomic(excludePath, []byte(content), fileMode)
+}
+
+// removeGitExcludeEntry drops every pattern line from the repo's
+// .git/info/exclude. A user-authored line with the same text is removed too:
+// once the sage bridge is gone the pattern hides a user's real .claude/skills.
+func removeGitExcludeEntry(repoRoot, pattern string) {
+	excludePath, ok := gitExcludePath(repoRoot)
+	if !ok {
+		return
+	}
+	existing, err := os.ReadFile(excludePath)
+	if err != nil {
+		return
+	}
+	lines := strings.Split(string(existing), "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.TrimSpace(line) == pattern {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	content := strings.Join(kept, "\n")
+	if content == string(existing) {
+		return
+	}
+	_ = writeFileAtomic(excludePath, []byte(content), fileMode)
 }
 
 type scopedRule struct {
