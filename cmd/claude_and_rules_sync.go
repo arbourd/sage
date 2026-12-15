@@ -523,9 +523,7 @@ func mirrorScopedRulesInto(dstDir string, rules []scopedRule, render func(scoped
 				dst, strings.TrimSuffix(r.Name, filepath.Ext(r.Name)))
 		}
 		currentCanonical[canonicalResourceName(r.Name)] = true
-		if tracked || !exists {
-			names = append(names, r.Name)
-		}
+		names = append(names, r.Name)
 		if err := writeFileAtomic(dst, rendered, fileMode); err != nil {
 			return err
 		}

@@ -341,3 +341,41 @@ func TestProfileClearKeepsExcludeWhileSiblingWorktreeBridgeLives(t *testing.T) {
 		t.Fatalf("expected the exclude entry dropped once no bridge remains, got %q", string(got))
 	}
 }
+
+func TestSyncScopedRulesAdoptsIdenticalUntrackedRule(t *testing.T) {
+	fakeHome := t.TempDir()
+	agentsDir := filepath.Join(fakeHome, ".agents")
+	claudeRules := filepath.Join(fakeHome, ".claude", "rules")
+	if err := os.MkdirAll(filepath.Join(agentsDir, "rules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(claudeRules, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(agentsDir, "rules", "go.md")
+	if err := os.WriteFile(src, []byte("---\nglobs:\n  - \"**/*.go\"\n---\n# Go Rule\nRun go vet.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A pre-existing identical file with no manifest is adopted, matching
+	// mirrorCommandsInto, so the upstream edit below must refresh it.
+	identical := renderClaudeScopedRule(scopedRule{Name: "go.md", Globs: []string{"**/*.go"}, Body: "# Go Rule\nRun go vet.\n"})
+	if err := os.WriteFile(filepath.Join(claudeRules, "go.md"), identical, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncScopedRules(agentsDir, fakeHome); err != nil {
+		t.Fatalf("adopting an identical untracked rule must not fail: %v", err)
+	}
+	if err := os.WriteFile(src, []byte("---\nglobs:\n  - \"**/*.go\"\n---\n# Go Rule\nRun go vet and go test.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncScopedRules(agentsDir, fakeHome); err != nil {
+		t.Fatalf("re-sync after adoption must refresh, not refuse: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(claudeRules, "go.md"))
+	if err != nil {
+		t.Fatalf("reading adopted rule: %v", err)
+	}
+	if !strings.Contains(string(got), "Run go vet and go test.") {
+		t.Fatalf("expected the adopted rule refreshed, got %q", string(got))
+	}
+}
