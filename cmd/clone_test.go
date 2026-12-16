@@ -1651,6 +1651,122 @@ func TestCloneRepoLocalPath(t *testing.T) {
 	}
 }
 
+// execFixtureRepo commits an executable script and returns the repository path,
+// the commit hash, and the hash of the script blob.
+func execFixtureRepo(t *testing.T) (dir string, commit, blob plumbing.Hash) {
+	t.Helper()
+	dir = t.TempDir()
+	repo, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree: %v", err)
+	}
+	script := filepath.Join(dir, "run.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho hi\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	blob, err = wt.Add("run.sh")
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	commit, err = wt.Commit("script", &git.CommitOptions{Author: &object.Signature{
+		Name: "tester", Email: "tester@example.com", When: time.Now(),
+	}})
+	if err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	return dir, commit, blob
+}
+
+// TestCheckoutPinnedCommitToleratesDirtyWorktree covers the Windows pin
+// failure: NTFS stores no exec bit, so go-git reports every 100755 file as
+// modified right after the clone and a merge-mode checkout refuses the dirty
+// worktree. Dropping the exec bit on Linux reproduces the same status.
+func TestCheckoutPinnedCommitToleratesDirtyWorktree(t *testing.T) {
+	src, commit, _ := execFixtureRepo(t)
+
+	cloneDir := filepath.Join(t.TempDir(), "clone")
+	if _, err := git.PlainClone(cloneDir, false, &git.CloneOptions{URL: src}); err != nil {
+		t.Fatalf("PlainClone: %v", err)
+	}
+	script := filepath.Join(cloneDir, "run.sh")
+	if err := os.Chmod(script, 0o644); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+
+	repo, err := git.PlainOpen(cloneDir)
+	if err != nil {
+		t.Fatalf("PlainOpen: %v", err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree: %v", err)
+	}
+	status, err := wt.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if status.IsClean() {
+		t.Fatal("fixture is clean: the missing exec bit did not look like a change")
+	}
+
+	if err := checkoutPinnedCommit(cloneDir, commit); err != nil {
+		t.Fatalf("checkoutPinnedCommit on a worktree git calls dirty: %v", err)
+	}
+
+	status, err = wt.Status()
+	if err != nil {
+		t.Fatalf("Status after checkout: %v", err)
+	}
+	if !status.IsClean() {
+		t.Fatalf("worktree still dirty after pinned checkout: %v", status)
+	}
+	info, err := os.Stat(script)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o100 == 0 {
+		t.Fatalf("pinned checkout did not restore the recorded exec bit: %v", info.Mode())
+	}
+}
+
+// TestCloneRepoPinnedObjectErrorsAreNotMasked pins the error mapping: a SHA that
+// does not name a commit in the clone reports what actually went wrong, and only
+// an unresolvable ref becomes "no branch, tag, or commit named".
+func TestCloneRepoPinnedObjectErrorsAreNotMasked(t *testing.T) {
+	src, _, blob := execFixtureRepo(t)
+
+	dir, err := cloneRepo(src, blob.String())
+	if err == nil {
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		t.Fatal("expected an error pinning a blob hash, got nil")
+	}
+	if dir != "" {
+		t.Fatalf("expected empty dir path on error, got %q", dir)
+	}
+	if strings.Contains(err.Error(), "no branch, tag, or commit named") {
+		t.Fatalf("a real checkout failure was reported as a missing ref: %v", err)
+	}
+	if !strings.Contains(err.Error(), "unsupported object type") {
+		t.Fatalf("expected the underlying go-git error, got: %v", err)
+	}
+
+	dir, err = cloneRepo(src, strings.Repeat("a", 40))
+	if err == nil {
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		t.Fatal("expected an error pinning an absent commit, got nil")
+	}
+	if !strings.Contains(err.Error(), "no branch, tag, or commit named") {
+		t.Fatalf("a commit the clone does not carry should read as a missing ref, got: %v", err)
+	}
+}
+
 func TestCloneRepoNonexistentRefFailsBeforeMutation(t *testing.T) {
 	src := t.TempDir()
 	repo, err := git.PlainInit(src, false)
