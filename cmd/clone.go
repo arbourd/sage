@@ -429,19 +429,15 @@ func cloneRepoPathsContext(ctx context.Context, repo, ref string, paths []string
 		if err != nil {
 			return "", err
 		}
-		r, err := git.PlainOpen(tmpDir)
-		if err != nil {
+		if err := checkoutPinnedCommit(tmpDir, hash); err != nil {
 			_ = os.RemoveAll(tmpDir)
-			return "", fmt.Errorf("opening clone: %w", err)
-		}
-		wt, err := r.Worktree()
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return "", fmt.Errorf("opening worktree: %w", err)
-		}
-		if err := wt.Checkout(&git.CheckoutOptions{Hash: hash}); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return "", notFoundErrorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
+			// Only a commit this clone really does not carry is a bad ref. Any
+			// other failure (a dirty worktree, an I/O error) is the real cause
+			// and must reach the user instead of being renamed a missing ref.
+			if errors.Is(err, plumbing.ErrObjectNotFound) || errors.Is(err, plumbing.ErrReferenceNotFound) {
+				return "", notFoundErrorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
+			}
+			return "", fmt.Errorf("checking out commit %s in %s: %w", ref, redactURL(repo), redactError(err))
 		}
 		if err := ctx.Err(); err != nil {
 			_ = os.RemoveAll(tmpDir)
@@ -481,6 +477,24 @@ func cloneRepoPathsContext(ctx context.Context, repo, ref string, paths []string
 		return "", formatCloneError(repo, cerr)
 	}
 	return "", notFoundErrorf("no branch, tag, or commit named %q in %s", ref, redactURL(repo))
+}
+
+// checkoutPinnedCommit switches the temporary clone at dir to commit hash.
+// The clone belongs to sage and nothing else holds it, so the checkout is
+// forced: a filesystem that cannot store the recorded file modes reports every
+// executable file as modified straight after the clone (NTFS has no exec bit),
+// and a merge-mode checkout refuses a dirty worktree. Discarding that phantom
+// state costs nothing the pin needs.
+func checkoutPinnedCommit(dir string, hash plumbing.Hash) error {
+	r, err := git.PlainOpen(dir)
+	if err != nil {
+		return fmt.Errorf("opening clone: %w", err)
+	}
+	wt, err := r.Worktree()
+	if err != nil {
+		return fmt.Errorf("opening worktree: %w", err)
+	}
+	return wt.Checkout(&git.CheckoutOptions{Hash: hash, Force: true})
 }
 
 // shallowCloneOptions is the minimum fetch for a pinned branch or tag, or for
