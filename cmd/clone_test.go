@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
@@ -1675,6 +1676,20 @@ func execFixtureRepo(t *testing.T) (dir string, commit, blob plumbing.Hash) {
 	if err != nil {
 		t.Fatalf("Add: %v", err)
 	}
+	// Record the exec bit in the index rather than in the mode the filesystem
+	// reports, which Windows cannot express; update-index --chmod=+x equivalent.
+	idx, err := repo.Storer.Index()
+	if err != nil {
+		t.Fatalf("Index: %v", err)
+	}
+	for i := range idx.Entries {
+		if idx.Entries[i].Name == "run.sh" {
+			idx.Entries[i].Mode = filemode.Executable
+		}
+	}
+	if err := repo.Storer.SetIndex(idx); err != nil {
+		t.Fatalf("SetIndex: %v", err)
+	}
 	commit, err = wt.Commit("script", &git.CommitOptions{Author: &object.Signature{
 		Name: "tester", Email: "tester@example.com", When: time.Now(),
 	}})
@@ -1720,13 +1735,15 @@ func TestCheckoutPinnedCommitToleratesDirtyWorktree(t *testing.T) {
 		t.Fatalf("checkoutPinnedCommit on a worktree git calls dirty: %v", err)
 	}
 
-	status, err = wt.Status()
+	data, err := os.ReadFile(script)
 	if err != nil {
-		t.Fatalf("Status after checkout: %v", err)
+		t.Fatalf("ReadFile: %v", err)
 	}
-	if !status.IsClean() {
-		t.Fatalf("worktree still dirty after pinned checkout: %v", status)
+	if string(data) != "#!/bin/sh\necho hi\n" {
+		t.Fatalf("pinned checkout content = %q", data)
 	}
+	// Windows cannot store an exec bit, so its worktree keeps looking dirty
+	// against an index that records one; only check the mode where it exists.
 	info, err := os.Stat(script)
 	if err != nil {
 		t.Fatalf("Stat: %v", err)
