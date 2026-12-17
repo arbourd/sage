@@ -295,3 +295,192 @@ func TestGlobalProfilePrunesOrphanedGeminiSkills(t *testing.T) {
 		t.Fatalf("expected stale ~/.gemini/config/skills/article-writing to be pruned, stat err=%v", err)
 	}
 }
+
+// resolvedTempDir returns a temp directory whose path holds no symlinked
+// component, so a link target compared as a string is compared exactly. macOS
+// hands out /var/folders/... paths that resolve through /private/var.
+func resolvedTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatalf("resolving %s: %v", dir, err)
+	}
+	return resolved
+}
+
+// linkTarget returns the absolute target of the symlink at path.
+func linkTarget(t *testing.T, path string) string {
+	t.Helper()
+	target, err := os.Readlink(path)
+	if err != nil {
+		t.Fatalf("reading link %s: %v", path, err)
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(path), target)
+	}
+	return target
+}
+
+// catalogChainFixture lays out the install a locally-sourced skill gets while a
+// profile is active: the skill's real directory lives outside ~/.agents and its
+// catalog entry is a link to it, so a link at the catalog entry is a chain.
+func catalogChainFixture(t *testing.T) (globalDir, realSkill, catalogSkill string, cfg *Config) {
+	t.Helper()
+	home := resolvedTempDir(t)
+	setTestHome(t, home)
+	globalDir = filepath.Join(home, ".agents")
+	realSkill = filepath.Join(home, "code", "steve-skills", "agentsview")
+	mkFile(t, realSkill, "SKILL.md", "---\nname: agentsview\ndescription: chain fixture\n---\n")
+
+	catalogSkill = filepath.Join(globalDir, "catalog", "skills", "agentsview")
+	if err := os.MkdirAll(filepath.Dir(catalogSkill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := createLink(realSkill, catalogSkill); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg = &Config{
+		SchemaVersion:  CurrentSchemaVersion,
+		ActiveProfiles: []string{"core"},
+		Profiles:       map[string]ProfileSpec{"core": {Description: "Core"}},
+		Skills: []Resource{
+			{Name: "agentsview", LocalPath: realSkill, Profiles: []string{"core"}},
+		},
+	}
+	if err := cfg.Save(globalDir); err != nil {
+		t.Fatal(err)
+	}
+	return globalDir, realSkill, catalogSkill, cfg
+}
+
+// TestGlobalProfileActivationLinksSingleHopThroughCatalog pins the Windows
+// contract: the active entry must reach the skill's content in one hop even
+// though the catalog entry it is derived from is itself a link. Two reparse
+// points in one open are untraversable on Windows, which is what made the Gemini
+// mirror skip these skills (PR #7) instead of reading them.
+func TestGlobalProfileActivationLinksSingleHopThroughCatalog(t *testing.T) {
+	globalDir, realSkill, catalogSkill, cfg := catalogChainFixture(t)
+
+	if _, err := reconcileGlobalActiveProfiles(globalDir, cfg, false); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	active := filepath.Join(globalDir, "skills", "agentsview")
+	target := linkTarget(t, active)
+	if !samePath(target, realSkill) {
+		t.Fatalf("active skill links to %s, want the skill's real path %s (catalog entry %s)", target, realSkill, catalogSkill)
+	}
+	// Asserted on the target's own depth (Lstat), never by following it.
+	fi, err := os.Lstat(target)
+	if err != nil {
+		t.Fatalf("lstat link target %s: %v", target, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("active skill %s -> %s is a two-hop chain", active, target)
+	}
+	if resolved, err := filepath.EvalSymlinks(active); err != nil || !samePath(resolved, realSkill) {
+		t.Fatalf("EvalSymlinks(%s) = %q, %v; want %s", active, resolved, err, realSkill)
+	}
+}
+
+// TestGlobalProfileActivationRepairsCatalogChain pins the upgrade: a chain left
+// by an older release is rewritten to the single-hop target by the next
+// reconciliation, because a chain that resolves to the same content would
+// otherwise be reported current forever.
+func TestGlobalProfileActivationRepairsCatalogChain(t *testing.T) {
+	globalDir, realSkill, catalogSkill, cfg := catalogChainFixture(t)
+	active := filepath.Join(globalDir, "skills", "agentsview")
+	if err := createLink(catalogSkill, active); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := reconcileGlobalActiveProfiles(globalDir, cfg, false)
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if report.Linked != 1 || report.Unchanged != 0 {
+		t.Fatalf("expected the chained entry to be relinked, got %+v", report)
+	}
+	if got := linkTarget(t, active); !samePath(got, realSkill) {
+		t.Fatalf("active skill still links to %s, want %s", got, realSkill)
+	}
+}
+
+// TestGlobalProfileActivationLinkIsIdempotent pins that the single-hop link is
+// stable: a second reconcile and the preview's own plan both see it as current.
+func TestGlobalProfileActivationLinkIsIdempotent(t *testing.T) {
+	globalDir, realSkill, _, cfg := catalogChainFixture(t)
+
+	if _, err := reconcileGlobalActiveProfiles(globalDir, cfg, false); err != nil {
+		t.Fatalf("first reconcile: %v", err)
+	}
+	second, err := reconcileGlobalActiveProfiles(globalDir, cfg, false)
+	if err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+	if second.Linked != 0 || second.Pruned != 0 || second.Unchanged != 1 {
+		t.Fatalf("second reconcile rewrote a current link: %+v", second)
+	}
+
+	report, actions := planProfileActivation(globalDir, cfg)
+	if len(actions) != 0 || report.Linked != 0 {
+		t.Fatalf("preview plan disagrees with the applied tree: report=%+v actions=%+v", report, actions)
+	}
+	if got := linkTarget(t, filepath.Join(globalDir, "skills", "agentsview")); !samePath(got, realSkill) {
+		t.Fatalf("active skill links to %s, want %s", got, realSkill)
+	}
+}
+
+// TestGlobalProfileActivationKeepsRealCatalogEntryLink pins the POSIX
+// regression: when the catalog holds the content itself there is no chain to
+// break, and the active entry links at the catalog entry exactly as before.
+func TestGlobalProfileActivationKeepsRealCatalogEntryLink(t *testing.T) {
+	home := resolvedTempDir(t)
+	setTestHome(t, home)
+	globalDir := filepath.Join(home, ".agents")
+	catalogSkill := filepath.Join(globalDir, "catalog", "skills", "core-skill")
+	mkFile(t, catalogSkill, "SKILL.md", "---\nname: core-skill\ndescription: core\n---\n")
+
+	cfg := &Config{
+		SchemaVersion:  CurrentSchemaVersion,
+		ActiveProfiles: []string{"core"},
+		Profiles:       map[string]ProfileSpec{"core": {Description: "Core"}},
+		Skills: []Resource{
+			{Name: "core-skill", LocalPath: catalogSkill, Profiles: []string{"core"}},
+		},
+	}
+	if err := cfg.Save(globalDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := reconcileGlobalActiveProfiles(globalDir, cfg, false); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	active := filepath.Join(globalDir, "skills", "core-skill")
+	if got := linkTarget(t, active); !samePath(got, catalogSkill) {
+		t.Fatalf("active skill links to %s, want the catalog entry %s", got, catalogSkill)
+	}
+}
+
+// TestLocalProfileUseLinksSingleHop pins the same contract for a project-local
+// .agents tree, which resolves its sources out of the global catalog.
+func TestLocalProfileUseLinksSingleHop(t *testing.T) {
+	globalDir, realSkill, _, cfg := catalogChainFixture(t)
+	localAgents := filepath.Join(resolvedTempDir(t), ".agents")
+
+	var buf bytes.Buffer
+	if err := executeLocalProfileUse(globalDir, cfg, localAgents, []string{"core"}, false, true, false, &buf); err != nil {
+		t.Fatalf("executeLocalProfileUse: %v", err)
+	}
+
+	active := filepath.Join(localAgents, "skills", "agentsview")
+	target := linkTarget(t, active)
+	if !samePath(target, realSkill) {
+		t.Fatalf("local skill links to %s, want the skill's real path %s", target, realSkill)
+	}
+	if fi, err := os.Lstat(target); err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("local skill %s -> %s is a two-hop chain (err=%v)", active, target, err)
+	}
+}
