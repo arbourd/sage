@@ -75,11 +75,8 @@ func findTasks(repoDir string) ([]string, error) {
 // of all files inside any commands/ directory.
 func findCommands(repoDir string) ([]string, error) {
 	var paths []string
-	realRepo, err := filepath.EvalSymlinks(repoDir)
-	if err != nil {
-		return nil, err
-	}
-	err = filepath.WalkDir(repoDir, func(path string, d fs.DirEntry, err error) error {
+	realRepo, resolved := resolveRepoRoot(repoDir)
+	err := filepath.WalkDir(repoDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -91,7 +88,7 @@ func findCommands(repoDir string) ([]string, error) {
 		}
 		// Any file directly inside a directory named "commands".
 		if strings.EqualFold(filepath.Base(filepath.Dir(path)), "commands") {
-			if d.Type()&fs.ModeSymlink != 0 && !linksInside(path, realRepo) {
+			if d.Type()&fs.ModeSymlink != 0 && (!resolved || !linksInside(path, realRepo)) {
 				// A link out of the repo is a command sage materialized
 				// (profile use), not one this source authors.
 				return nil
@@ -105,6 +102,20 @@ func findCommands(repoDir string) ([]string, error) {
 		return nil
 	})
 	return paths, err
+}
+
+// resolveRepoRoot returns the canonical root the symlink-escape guard compares
+// against and whether that resolution succeeded. When it fails the walked path
+// is returned unchanged: a Windows junction (or any reparse point) can make
+// filepath.EvalSymlinks answer ERROR_PATH_NOT_FOUND for a tree that
+// filepath.WalkDir traverses without trouble, so discovery must keep walking
+// with the guard fail-closed instead of discarding the whole scan.
+func resolveRepoRoot(repoDir string) (string, bool) {
+	real, err := filepath.EvalSymlinks(repoDir)
+	if err != nil {
+		return repoDir, false
+	}
+	return real, true
 }
 
 // linksInside reports whether the symlink at path resolves inside root.
@@ -178,12 +189,17 @@ func findByMarker(repoDir string, markerFn func(string) bool, returnDir bool) ([
 // walk and returns a map from ResourceKind to the relative paths of all items
 // of that kind found.
 func detectKinds(repoDir string) (map[ResourceKind][]string, error) {
+	return detectKindsWithResolver(repoDir, resolveRepoRoot)
+}
+
+// detectKindsWithResolver is detectKinds with the root resolver injected so
+// tests can exercise an unresolvable walk root without a real junction on disk.
+// A failed resolution is not an error: the walk proceeds and every symlink is
+// declined, because no root the guard could approve was resolvable.
+func detectKindsWithResolver(repoDir string, resolveRoot func(string) (string, bool)) (map[ResourceKind][]string, error) {
 	result := make(map[ResourceKind][]string, len(allResourceKinds))
-	realRepo, err := filepath.EvalSymlinks(repoDir)
-	if err != nil {
-		return nil, err
-	}
-	err = filepath.WalkDir(repoDir, func(path string, d fs.DirEntry, err error) error {
+	realRepo, resolved := resolveRoot(repoDir)
+	err := filepath.WalkDir(repoDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -226,7 +242,7 @@ func detectKinds(repoDir string) (map[ResourceKind][]string, error) {
 			result[KindMemory] = append(result[KindMemory], filepath.ToSlash(rel))
 		}
 		if strings.EqualFold(parentBase, "commands") {
-			if d.Type()&fs.ModeSymlink != 0 && !linksInside(path, realRepo) {
+			if d.Type()&fs.ModeSymlink != 0 && (!resolved || !linksInside(path, realRepo)) {
 				return nil
 			}
 			rel, err := filepath.Rel(repoDir, path)

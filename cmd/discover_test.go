@@ -35,3 +35,99 @@ func TestFindCommandsSkipsMaterializedSymlinks(t *testing.T) {
 		t.Fatalf("findCommands = %q, want %q", got, want)
 	}
 }
+
+// A source tree can hold ordinary resources plus command symlinks that point
+// out of it (sage's own `profile use` output). detectKinds must adopt the
+// authored files and decline the out-of-tree links; an in-tree link stays.
+func TestDetectKindsDeclinesOutsideCommandSymlinks(t *testing.T) {
+	repo := t.TempDir()
+	mkFile(t, repo, "skills/go/SKILL.md", "")
+	mkFile(t, repo, "commands/real.md", "x")
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outside, []byte("y"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "commands", "outside.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real.md", filepath.Join(repo, "commands", "alias.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	found, err := detectKinds(repo)
+	if err != nil {
+		t.Fatalf("detectKinds: %v", err)
+	}
+	if got := sortedStrings(found[KindSkill]); len(got) != 1 || got[0] != "skills/go" {
+		t.Errorf("skills = %v, want [skills/go]", got)
+	}
+	want := []string{"commands/alias.md", "commands/real.md"}
+	if got := sortedStrings(found[KindCommand]); !slices.Equal(got, want) {
+		t.Errorf("commands = %v, want %v", got, want)
+	}
+}
+
+// The Windows journal case: the walk root does not resolve (a junction crossing
+// volumes makes filepath.EvalSymlinks answer ERROR_PATH_NOT_FOUND) while
+// filepath.WalkDir traverses the same tree fine. The scan must still return the
+// authored resources and decline every symlink, since no root could be resolved
+// to approve one against.
+func TestDetectKindsUnresolvableRootStillScans(t *testing.T) {
+	repo := t.TempDir()
+	mkFile(t, repo, "skills/go/SKILL.md", "")
+	mkFile(t, repo, "commands/real.md", "x")
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outside, []byte("y"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "commands", "outside.md")); err != nil {
+		t.Fatal(err)
+	}
+	// In-tree relative link, still declined: without a resolved root the guard
+	// cannot prove the target stays inside the tree it walked.
+	if err := os.Symlink("real.md", filepath.Join(repo, "commands", "alias.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	unresolvable := func(root string) (string, bool) { return root, false }
+	found, err := detectKindsWithResolver(repo, unresolvable)
+	if err != nil {
+		t.Fatalf("detectKindsWithResolver: %v", err)
+	}
+	if got := sortedStrings(found[KindSkill]); len(got) != 1 || got[0] != "skills/go" {
+		t.Errorf("skills = %v, want [skills/go]", got)
+	}
+	want := []string{"commands/real.md"}
+	if got := sortedStrings(found[KindCommand]); !slices.Equal(got, want) {
+		t.Errorf("commands = %v, want %v", got, want)
+	}
+}
+
+// A dangling symlink inside the tree must not abort the scan.
+func TestDetectKindsAndFindCommandsTolerateDanglingSymlinks(t *testing.T) {
+	repo := t.TempDir()
+	mkFile(t, repo, "skills/go/SKILL.md", "")
+	mkFile(t, repo, "commands/real.md", "x")
+	if err := os.Symlink("missing.md", filepath.Join(repo, "commands", "broken.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	found, err := detectKinds(repo)
+	if err != nil {
+		t.Fatalf("detectKinds: %v", err)
+	}
+	if got := sortedStrings(found[KindSkill]); len(got) != 1 || got[0] != "skills/go" {
+		t.Errorf("skills = %v, want [skills/go]", got)
+	}
+	if got := sortedStrings(found[KindCommand]); len(got) != 1 || got[0] != "commands/real.md" {
+		t.Errorf("commands = %v, want [commands/real.md]", got)
+	}
+
+	commands, err := findCommands(repo)
+	if err != nil {
+		t.Fatalf("findCommands: %v", err)
+	}
+	if got := sortedStrings(commands); len(got) != 1 || got[0] != "commands/real.md" {
+		t.Errorf("findCommands = %v, want [commands/real.md]", got)
+	}
+}
