@@ -499,6 +499,14 @@ func mirrorExistingSkills(agentsDir string) error {
 	return mirrorExistingSkillsContext(context.Background(), agentsDir, os.Stderr)
 }
 
+// mirrorExistingSkillsContext mirrors the skills under the primary agents root
+// into the Gemini config root. A skill whose entry can be read but whose files
+// cannot - on Windows a junction on the path yields "The path cannot be
+// traversed because it contains an untrusted mount point" - is skipped with a
+// warning and the rest of the mirror still runs: reaching one unreadable skill
+// must not void the mirror for every other skill. Errors are returned only for
+// whole-mirror problems: an unreadable source root, an unusable destination
+// root, a failed destination write, or ctx cancellation.
 func mirrorExistingSkillsContext(ctx context.Context, agentsDir string, errOut io.Writer) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -520,36 +528,49 @@ func mirrorExistingSkillsContext(ctx context.Context, agentsDir string, errOut i
 		return fmt.Errorf("reading %s: %w", sourceRoot, err)
 	}
 
+	mirrored, skipped := 0, 0
+	skipSkill := func(name string, reason error) {
+		skipped++
+		if errOut != nil {
+			_, _ = fmt.Fprintf(errOut, "warning: skipping skill %q: %v\n", name, reason)
+		}
+	}
+
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		source := filepath.Join(sourceRoot, entry.Name())
+		name := entry.Name()
+		source := filepath.Join(sourceRoot, name)
 		info, err := os.Stat(source)
 		if os.IsNotExist(err) {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("checking %s: %w", source, err)
+			skipSkill(name, fmt.Errorf("reading %s: %w", source, err))
+			continue
 		}
 		if !info.IsDir() {
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(source, "SKILL.md")); os.IsNotExist(err) {
+		marker := filepath.Join(source, "SKILL.md")
+		if _, err := os.Stat(marker); os.IsNotExist(err) {
 			continue
 		} else if err != nil {
-			return fmt.Errorf("checking skill marker in %s: %w", source, err)
+			skipSkill(name, fmt.Errorf("reading %s: %w", marker, err))
+			continue
 		}
 
-		dest, err := containedResourceDestination(roots[1], KindSkill, entry.Name())
+		dest, err := containedResourceDestination(roots[1], KindSkill, name)
 		if err != nil {
 			if _, ok := errors.AsType[*validationError](err); ok {
+				skipped++
 				if errOut != nil {
 					_, _ = fmt.Fprintf(errOut, "warning: skipping unportable skill directory: %v\n", err)
 				}
 				continue
 			}
-			return fmt.Errorf("resolving mirror destination for %q: %w", entry.Name(), err)
+			return fmt.Errorf("resolving mirror destination for %q: %w", name, err)
 		}
 		if _, err := os.Lstat(dest); err == nil {
 			continue
@@ -559,16 +580,19 @@ func mirrorExistingSkillsContext(ctx context.Context, agentsDir string, errOut i
 
 		sourceInfo, err := os.Lstat(source)
 		if err != nil {
-			return fmt.Errorf("checking %s: %w", source, err)
+			skipSkill(name, fmt.Errorf("reading %s: %w", source, err))
+			continue
 		}
 		if sourceInfo.Mode()&os.ModeSymlink != 0 {
 			target, err := filepath.EvalSymlinks(source)
 			if err != nil {
-				return fmt.Errorf("resolving %s: %w", source, err)
+				skipSkill(name, fmt.Errorf("resolving %s: %w", source, err))
+				continue
 			}
 			if err := linkPath(target, dest, KindSkill); err != nil {
 				return err
 			}
+			mirrored++
 			continue
 		}
 		// Stage copy into a sibling directory and atomically rename so an
@@ -590,6 +614,11 @@ func mirrorExistingSkillsContext(ctx context.Context, agentsDir string, errOut i
 			_ = os.RemoveAll(staging)
 			return err
 		}
+		mirrored++
+	}
+
+	if (mirrored > 0 || skipped > 0) && errOut != nil {
+		_, _ = fmt.Fprintf(errOut, "mirrored %d skill(s) to Gemini, skipped %d\n", mirrored, skipped)
 	}
 	return nil
 }

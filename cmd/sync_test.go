@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,6 +65,65 @@ func TestSyncMirrorFailsOnAncestorSymlink(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "failed to sync") {
 		t.Errorf("expected 'failed to sync' error, got: %v", err)
+	}
+}
+
+// TestMirrorExistingSkillsSkipsUnreadableSkill pins the per-skill failure
+// contract: one unreadable skill is warned and skipped while every other skill
+// still mirrors, and the function reports success. The fixture is a
+// self-referential symlink, which no platform can stat, standing in for a
+// skill behind a Windows junction that reports "The path cannot be traversed".
+func TestMirrorExistingSkillsSkipsUnreadableSkill(t *testing.T) {
+	dir := setupTestAgentsDir(t)
+	home := filepath.Dir(dir)
+
+	mkFile(t, dir, "skills/good/SKILL.md", "good skill")
+	if err := os.Symlink("bad", filepath.Join(dir, "skills", "bad")); err != nil {
+		t.Skipf("symlinks not supported: %v", err)
+	}
+
+	var errOut bytes.Buffer
+	if err := mirrorExistingSkillsContext(context.Background(), dir, &errOut); err != nil {
+		t.Fatalf("one unreadable skill must not void the mirror: %v", err)
+	}
+
+	geminiGood := filepath.Join(home, ".gemini", "config", "skills", "good", "SKILL.md")
+	contents, err := os.ReadFile(geminiGood)
+	if err != nil {
+		t.Fatalf("good skill was not mirrored: %v", err)
+	}
+	if string(contents) != "good skill" {
+		t.Errorf("mirrored good skill contents = %q, want %q", string(contents), "good skill")
+	}
+
+	geminiBad := filepath.Join(home, ".gemini", "config", "skills", "bad")
+	if _, err := os.Lstat(geminiBad); !os.IsNotExist(err) {
+		t.Errorf("unreadable skill must not be mirrored, Lstat(%s) err = %v", geminiBad, err)
+	}
+
+	out := errOut.String()
+	if !strings.Contains(out, `skipping skill "bad"`) {
+		t.Errorf("warning must name the skipped skill, got %q", out)
+	}
+	if !strings.Contains(out, "mirrored 1 skill(s) to Gemini, skipped 1") {
+		t.Errorf("summary must report mirrored and skipped counts, got %q", out)
+	}
+}
+
+// TestMirrorExistingSkillsReportsWholeMirrorFailure keeps the whole-mirror
+// contract: an unusable destination root is still an error, not a skip.
+func TestMirrorExistingSkillsReportsWholeMirrorFailure(t *testing.T) {
+	dir := setupTestAgentsDir(t)
+	home := filepath.Dir(dir)
+
+	mkFile(t, dir, "skills/good/SKILL.md", "good skill")
+	// A regular file where the Gemini skills root belongs: no per-skill skip can
+	// repair that, so the mirror must fail rather than report a clean run.
+	mkFile(t, home, ".gemini/config/skills", "not a directory")
+
+	var errOut bytes.Buffer
+	if err := mirrorExistingSkillsContext(context.Background(), dir, &errOut); err == nil {
+		t.Fatal("expected an error when the destination root is not a directory, got nil")
 	}
 }
 
