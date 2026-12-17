@@ -338,6 +338,89 @@ func TestCloneParentCancelAbortsWedgedTransfer(t *testing.T) {
 	assertDirEmpty(t, tmp)
 }
 
+// cancellationEchoClone replaces the go-git transfer with one that honours the
+// guard's cancel and returns it, the way go-git surfaces its dead context once a
+// stall aborts the transfer.
+func cancellationEchoClone(t *testing.T) {
+	t.Helper()
+	prev := plainCloneContext
+	plainCloneContext = func(ctx context.Context, _ string, _ bool, _ *git.CloneOptions) (*git.Repository, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	t.Cleanup(func() { plainCloneContext = prev })
+}
+
+// TestCloneStallSurvivesCancellationEcho covers a stalling transfer whose answer
+// is the cancellation the guard just issued. That answer races the tripped
+// signal into the waiter, and used to be reported as a bare context cancellation
+// about half the time; the stall must win whichever ready channel it observes.
+func TestCloneStallSurvivesCancellationEcho(t *testing.T) {
+	tmp := isolatedTmpDir(t)
+	withCloneBudget(t, 150*time.Millisecond, 20*time.Second)
+	withoutGitCLI(t)
+	cancellationEchoClone(t)
+
+	dir, err := cloneToTemp(context.Background(), "https://example.invalid/stablyai/orca.git", shallowCloneOptions(plumbing.HEAD, nil), plumbing.HEAD, false)
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+		t.Fatalf("expected no directory on a stalled clone, got %q", dir)
+	}
+	if !errors.Is(err, errCloneStalled) {
+		t.Fatalf("expected errCloneStalled, got %v", err)
+	}
+	var exitErr *ExitError
+	if !errors.As(err, &exitErr) || exitErr.Code != "CLONE_STALLED" {
+		t.Fatalf("expected a CLONE_STALLED error, got %v", err)
+	}
+	assertDirEmpty(t, tmp)
+}
+
+// TestCloneGuardWaitReportsStallWhenBothSignalsReady pins the ordering directly:
+// with the guard already tripped and a cancellation echo already delivered, both
+// cases are ready at the same instant, so no select order may change the result.
+func TestCloneGuardWaitReportsStallWhenBothSignalsReady(t *testing.T) {
+	g := newCloneGuard(context.Background(), t.TempDir(), time.Hour, time.Hour)
+	g.fail(errCloneStalled)
+
+	result := make(chan error, 1)
+	result <- context.Canceled
+
+	got, answered := g.wait(context.Background(), result)
+	if answered {
+		t.Fatalf("cancellation echo was taken as the transfer's own answer: %v", got)
+	}
+	if !errors.Is(got, errCloneStalled) {
+		t.Fatalf("expected errCloneStalled, got %v", got)
+	}
+	if err := g.close(); !errors.Is(err, errCloneStalled) {
+		t.Fatalf("close lost the stall reason: %v", err)
+	}
+}
+
+// TestCloneGuardWaitKeepsTransportAnswer makes sure the guard only reclaims a
+// cancellation echo: a transfer that reported a real failure as the guard trips
+// keeps its own error, and one that answered without any trip is not renamed.
+func TestCloneGuardWaitKeepsTransportAnswer(t *testing.T) {
+	tripped := newCloneGuard(context.Background(), t.TempDir(), time.Hour, time.Hour)
+	tripped.fail(errCloneStalled)
+	t.Cleanup(func() { _ = tripped.close() })
+	transportErr := errors.New("dial tcp 10.0.0.1:443: connection refused")
+	result := make(chan error, 1)
+	result <- transportErr
+	if got, answered := tripped.wait(context.Background(), result); !answered || !errors.Is(got, transportErr) {
+		t.Fatalf("transport answer lost to the guard trip: got %v answered=%v", got, answered)
+	}
+
+	untripped := newCloneGuard(context.Background(), t.TempDir(), time.Hour, time.Hour)
+	t.Cleanup(func() { _ = untripped.close() })
+	echo := make(chan error, 1)
+	echo <- context.Canceled
+	if got, answered := untripped.wait(context.Background(), echo); !answered || !errors.Is(got, context.Canceled) {
+		t.Fatalf("untripped cancellation was renamed: got %v answered=%v", got, answered)
+	}
+}
+
 // TestCloneAttemptErrorPrefersTransportError covers a clone that reported its own
 // failure as the guard trips: the transport's error must be reported and the
 // doomed clone must not be retried through git, while a transfer the guard had
