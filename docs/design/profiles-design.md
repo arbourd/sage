@@ -136,7 +136,7 @@ During global `sage sync`:
 2. `resolveActiveResources(cfg, activeProfiles)` expands profile `includes` transitively:
    - If `cfg.ActiveProfiles` is empty and no resource has `Profiles`, **all** resources are active (legacy mode).
    - Otherwise, resources matching `cfg.ActiveProfiles` (plus any resource with `profiles: [core]`) are selected.
-3. Active global skills are linked from `~/.agents/catalog/skills/<name>` into `~/.agents/skills/<name>` and mirrored to `~/.gemini/config/skills/<name>`. Stale links in `~/.agents/skills/` that belong to inactive catalog skills are pruned cleanly.
+3. Active global skills are linked from `~/.agents/catalog/skills/<name>` into `~/.agents/skills/<name>` and mirrored to `~/.gemini/config/skills/<name>`. The active link points at the catalog entry's **resolved** target, so a locally-sourced skill (whose catalog entry is itself a link) is still one reparse point away from its content — Windows refuses to traverse two in one open. Stale links in `~/.agents/skills/` that belong to inactive catalog skills are pruned cleanly.
 4. Active global agents in `~/.agents/agents/` (and `omp/agents/`, `claude/agents/`) are synced to `~/.omp/agent/agents/` and `~/.claude/agents/`.
 
 ### 2. Project-Local Profile Activation (`./.agents/`)
@@ -145,8 +145,8 @@ When `sage profile use <profile...>` or `sage profile use --auto` runs in a proj
 1. Resolves requested profiles (expanding `includes`, e.g., `game-dev` → `["game-dev", "go"]`).
 2. Writes `./.agents/sage.yaml` with `active_profiles: [game-dev, go]`.
 3. For each resource in global `~/.agents/sage.yaml` matching those profiles (excluding resources already active globally in `core` unless `--standalone` is passed):
-   - Creates a symlink `./.agents/skills/<name> -> ~/.agents/catalog/skills/<name>`.
-   - Creates a symlink `./.agents/agents/<name>.md -> ~/.agents/catalog/agents/<name>.md`.
+   - Creates a symlink `./.agents/skills/<name> -> ~/.agents/catalog/skills/<name>` (resolved through the catalog entry, so a chained entry still yields a single-hop link).
+   - Creates a symlink `./.agents/agents/<name>.md -> ~/.agents/catalog/agents/<name>.md` (resolved the same way).
    - If `./.claude/` exists in the project, links `./.claude/skills/<name>` and `./.claude/agents/<name>.md`.
 4. Prunes symlinks in `./.agents/skills/` that were previously managed by `sage profile` but are no longer in the active profile set.
 

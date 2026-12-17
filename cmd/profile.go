@@ -550,12 +550,17 @@ func planProfileActivation(globalDir string, cfg *Config) (ProfileUseReport, []p
 					catSrc = resolved
 				}
 			}
+			// The catalog entry of a locally-sourced resource is itself a link,
+			// so pointing the active entry at it would spend one of the two
+			// reparse points Windows lets a single open traverse. Link to the
+			// resource's real path instead; the catalog stays authoritative.
+			catSrc = linkSourceTarget(catSrc)
 
 			_, dstErr := os.Lstat(dst)
 			dstExists := dstErr == nil
 
 			if active {
-				if dstExists && sameSymlinkTarget(dst, catSrc) {
+				if dstExists && symlinkTargetIs(dst, catSrc) {
 					report.Unchanged++
 					continue
 				}
@@ -759,9 +764,14 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 				})
 				continue
 			}
+			// resolveCatalogResourceSource answers the catalog entry, which is
+			// itself a link for locally-sourced resources. Link the project tree
+			// to the resource's real path so it stays traversable on a host that
+			// refuses two reparse points in one open.
+			src = linkSourceTarget(src)
 
 			if fi, lerr := os.Lstat(dst); lerr == nil {
-				if fi.Mode()&os.ModeSymlink != 0 && sameSymlinkTarget(dst, src) {
+				if fi.Mode()&os.ModeSymlink != 0 && symlinkTargetIs(dst, src) {
 					report.Unchanged++
 					continue
 				}
@@ -832,8 +842,9 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 		}
 		desired[key] = Resource{Name: agentName}
 		nextManaged = append(nextManaged, key)
+		srcMD = linkSourceTarget(srcMD)
 		if fi, lerr := os.Lstat(dstMD); lerr == nil {
-			if fi.Mode()&os.ModeSymlink != 0 && sameSymlinkTarget(dstMD, srcMD) {
+			if fi.Mode()&os.ModeSymlink != 0 && symlinkTargetIs(dstMD, srcMD) {
 				report.Unchanged++
 				continue
 			}
@@ -1015,6 +1026,39 @@ func sameSymlinkTarget(linkPath, wantTarget string) bool {
 	evalGot, err1 := filepath.EvalSymlinks(linkPath)
 	evalWant, err2 := filepath.EvalSymlinks(wantTarget)
 	return err1 == nil && err2 == nil && samePath(evalGot, evalWant)
+}
+
+// linkSourceTarget resolves a link source to the resource's own path so the
+// installed link is one hop from the content. A catalog entry is itself a link
+// for locally-sourced resources, and Windows refuses to traverse two reparse
+// points in a single open, so linking at the catalog entry strands the resource
+// behind an untraversable chain. An unresolvable source is returned unchanged:
+// a broken source must still install as a broken link rather than disappear.
+func linkSourceTarget(src string) string {
+	if src == "" {
+		return src
+	}
+	real, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return src
+	}
+	return real
+}
+
+// symlinkTargetIs reports whether the symlink at linkPath points at want
+// directly, without following the chain behind either path. Matched through
+// EvalSymlinks a two-hop chain would count as current and never be repaired by
+// the next reconciliation, which is precisely the install a single-hop host
+// cannot read.
+func symlinkTargetIs(linkPath, want string) bool {
+	got, err := os.Readlink(linkPath)
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(got) {
+		got = filepath.Join(filepath.Dir(linkPath), got)
+	}
+	return samePath(got, want)
 }
 
 func readProfileManagedMarker(localAgentsDir string) map[string]bool {
