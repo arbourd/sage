@@ -223,6 +223,11 @@ func (g *cloneGuard) touch() {
 	g.mu.Unlock()
 }
 
+// fail records why before signalling the abort and cancelling the transfer. The
+// order is load-bearing: every waiter that observes tripped or the transfer's
+// context ending must see the reason already recorded, so a transfer returning
+// the cancellation it was just given is recognised as the guard's own abort
+// rather than as its verdict.
 func (g *cloneGuard) fail(why error) {
 	g.mu.Lock()
 	if g.why == nil {
@@ -244,6 +249,47 @@ func (g *cloneGuard) err() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.why
+}
+
+// wait blocks until the transfer answers, the guard aborts, or the caller's
+// context ends, and reports the error to surface plus whether the transfer
+// answered on its own. The outcome does not depend on which ready signal it
+// observes: a delivered answer is the transfer's own unless it is the
+// cancellation echo of the abort, which deliver resolves back to the stall.
+func (g *cloneGuard) wait(parent context.Context, result <-chan error) (error, bool) {
+	var err error
+	select {
+	case delivered := <-result:
+		return g.deliver(delivered)
+	case <-g.fired():
+		// fail records the reason before closing tripped, so it is never nil.
+		err = g.err()
+	case <-parent.Done():
+		err = parent.Err()
+	}
+	// The transfer may answer between the trip and this probe. An answer already
+	// delivered is the transfer's own, so it outranks the abort — but a
+	// cancellation echo is resolved back to the abort by deliver.
+	select {
+	case delivered := <-result:
+		return g.deliver(delivered)
+	default:
+	}
+	return err, false
+}
+
+// deliver reports whether a transfer error is the transfer's own verdict. A
+// cancellation error observed after the guard tripped only echoes the cancel
+// fail just issued — go-git surfaces its dead context that way — so the recorded
+// abort reason wins and the attempt counts as abandoned. Any other error, and
+// any error seen without a trip, is the transfer's own and is reported as such.
+func (g *cloneGuard) deliver(err error) (error, bool) {
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		if why := g.err(); why != nil {
+			return why, false
+		}
+	}
+	return err, true
 }
 
 // close stops the watchdog and reports why the clone was aborted, if it was.
@@ -549,34 +595,22 @@ func cloneToTemp(ctx context.Context, repo string, opts *git.CloneOptions, fallb
 	cloneOpts.URL = repo
 	cloneOpts.Progress = guard
 	result := make(chan error, 1)
+	// Resolve the entry point before abandoning the goroutine: it outlives a
+	// tripped guard, and a test that swaps the seam must not race its read.
+	clone := plainCloneContext
 	go func() {
-		_, err := plainCloneContext(guard.ctx, tmpDir, false, &cloneOpts)
+		_, err := clone(guard.ctx, tmpDir, false, &cloneOpts)
 		result <- err
 	}()
 
 	// A wedged go-git transfer need not observe cancellation at all, so stop
 	// waiting when the guard trips or the parent is cancelled rather than
 	// depending on it. The abandoned goroutine can only write into tmpDir, which
-	// is removed below, and holds no state the rest of the sync needs.
-	var cloneErr error
-	gotResult := false
-	select {
-	case cloneErr = <-result:
-		gotResult = true
-	case <-guard.fired():
-		cloneErr = guard.err()
-	case <-ctx.Done():
-		cloneErr = ctx.Err()
-	}
-	if !gotResult {
-		// A clone that reported its own outcome must not be masked by the
-		// guard racing it: take the delivery whenever it is already there.
-		select {
-		case cloneErr = <-result:
-			gotResult = true
-		default:
-		}
-	}
+	// is removed below, and holds no state the rest of the sync needs. A transfer
+	// that observed the guard's cancel reports it as context.Canceled; wait
+	// resolves that echo back to the abort reason so the outcome does not depend
+	// on which ready channel the select lands on.
+	cloneErr, gotResult := guard.wait(ctx, result)
 	guardErr := guard.close()
 
 	if ctx.Err() != nil {
