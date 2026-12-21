@@ -356,13 +356,13 @@ func cloneRepoContext(ctx context.Context, repo, ref string) (string, error) {
 	return cloneRepoPathsContext(ctx, repo, ref, nil)
 }
 
-// cloneRepoPathsContext clones a repo while honoring ctx cancellation and
+// cloneRepoPathsGoGit clones a repo with go-git while honoring ctx cancellation and
 // removing the temporary directory if cloning is aborted. When paths name real
 // sub-paths of the repo and the system git supports it, only those paths are
 // checked out through a blobless sparse partial clone, so a monorepo is not
 // downloaded in full to read one folder. Every other case, and every sparse
 // failure, takes the full shallow clone.
-func cloneRepoPathsContext(ctx context.Context, repo, ref string, paths []string) (string, error) {
+func cloneRepoPathsGoGit(ctx context.Context, repo, ref string, paths []string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -733,7 +733,7 @@ func resolveLatestTag(repo string) (string, error) {
 	return resolveLatestTagContext(context.Background(), repo)
 }
 
-func resolveLatestTagContext(ctx context.Context, repo string) (string, error) {
+func resolveLatestTagGoGit(ctx context.Context, repo string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
