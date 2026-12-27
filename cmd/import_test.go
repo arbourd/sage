@@ -76,6 +76,63 @@ func TestShellRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSplitShellTokens(t *testing.T) {
+	cases := []struct {
+		in   string
+		want []string
+	}{
+		{"", nil},
+		{"https://github.com/owner/repo", []string{"https://github.com/owner/repo"}},
+		{"'hello world'", []string{"hello world"}},
+		{"''", []string{""}},
+		{"'a'\\''b'", []string{"a'b"}},
+		{"--path 'my dir' owner/repo", []string{"--path", "my dir", "owner/repo"}},
+	}
+	for _, tc := range cases {
+		got, err := splitShellTokens(tc.in)
+		if err != nil {
+			t.Errorf("splitShellTokens(%q): %v", tc.in, err)
+			continue
+		}
+		if len(got) != len(tc.want) {
+			t.Errorf("splitShellTokens(%q) = %q, want %q", tc.in, got, tc.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Errorf("splitShellTokens(%q)[%d] = %q, want %q", tc.in, i, got[i], tc.want[i])
+			}
+		}
+	}
+}
+
+func TestSplitShellTokensMatchesShellQuote(t *testing.T) {
+	for _, s := range []string{"hello world", "a'b", "", "simple", "/tmp/my dir/with spaces"} {
+		got, err := splitShellTokens(shellQuote(s))
+		if err != nil {
+			t.Errorf("splitShellTokens(shellQuote(%q)): %v", s, err)
+			continue
+		}
+		if len(got) != 1 || got[0] != s {
+			t.Errorf("round-trip %q: shellQuote=%q split=%q", s, shellQuote(s), got)
+		}
+	}
+}
+
+func TestSplitShellTokensUnterminatedQuote(t *testing.T) {
+	for _, in := range []string{"'unclosed", "repo --path 'unclosed", "'a'\\''b"} {
+		if got, err := splitShellTokens(in); err == nil {
+			t.Errorf("splitShellTokens(%q) = %q, want error", in, got)
+		}
+	}
+}
+
+func TestParseImportSourcesUnterminatedQuote(t *testing.T) {
+	if _, err := parseImportSources([]byte("sage add 'unclosed\n")); err == nil {
+		t.Fatal("parseImportSources accepted unterminated quote")
+	}
+}
+
 func TestImportPreviewDoesNotMutate(t *testing.T) {
 	dir := setupTestAgentsDir(t)
 	cfg, err := LoadConfig(dir)

@@ -83,11 +83,12 @@ func (s syncPlanSummary) Drift() bool {
 var testPreviewClone func(ctx context.Context, repo, ref string) (string, error)
 
 // localPreviewStatus measures how the installed entry for src differs from it.
-func localPreviewStatus(agentsDir string, kind ResourceKind, r Resource, src string) (syncPlanStatus, error) {
+// cache may be nil, in which case every lookup is resolved fresh.
+func localPreviewStatus(agentsDir string, kind ResourceKind, r Resource, src string, cache *resourceResolveCache) (syncPlanStatus, error) {
 	if _, err := os.Stat(src); err != nil {
 		return "", fmt.Errorf("local source not found: %w", err)
 	}
-	dest, err := containedResourceDestination(agentsDir, kind, r.Name)
+	dest, err := cache.dest(agentsDir, kind, r.Name)
 	if err != nil {
 		return "", err
 	}
@@ -206,7 +207,7 @@ func buildSyncPlanContext(ctx context.Context, agentsDir string, cfg *Config, fi
 	// and then adjusted for the derived active tree. One plan, two consumers.
 	installRoot := syncInstallRoot(agentsDir, cfg)
 	activationDrift := profileActivationDrift(agentsDir, cfg)
-	localPaths := make(map[string]string)
+	cache := newResourceResolveCache()
 
 	keep := func(r Resource) bool {
 		for _, f := range filters {
@@ -232,7 +233,7 @@ func buildSyncPlanContext(ctx context.Context, agentsDir string, cfg *Config, fi
 				continue
 			}
 			if r.LocalPath != "" {
-				resolved, rerr := resolveLocalPathCached(r.LocalPath, localPaths)
+				resolved, rerr := cache.local(r.LocalPath)
 				if rerr != nil {
 					entries = append(entries, syncPlanEntry{Kind: kind, Name: r.Name, Source: r.LocalPath, Err: rerr})
 					summary.Failed++
@@ -242,7 +243,7 @@ func buildSyncPlanContext(ctx context.Context, agentsDir string, cfg *Config, fi
 				if r.Path != "" && r.Path != "." {
 					src = filepath.Join(resolved, filepath.FromSlash(r.Path))
 				}
-				status, serr := localPreviewStatus(installRoot, kind, r, src)
+				status, serr := localPreviewStatus(installRoot, kind, r, src, cache)
 				if serr != nil {
 					entries = append(entries, syncPlanEntry{Kind: kind, Name: r.Name, Source: r.LocalPath, Err: serr})
 					summary.Failed++

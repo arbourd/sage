@@ -438,7 +438,19 @@ func TestReadOnlyCommandsDoNotRecoverAbandonedDirs(t *testing.T) {
 	}
 }
 
+// isolateAgentsLockEnv points every per-user lock/cache directory variable at
+// a temp dir so tests never write sage-lock-* files into the developer's real
+// cache or runtime dirs.
+func isolateAgentsLockEnv(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "LOCALAPPDATA"} {
+		t.Setenv(key, dir)
+	}
+}
+
 func TestAcquireAgentsLockSerializesConcurrentCallers(t *testing.T) {
+	isolateAgentsLockEnv(t)
 	dir := t.TempDir()
 	var inCrit atomic.Int32
 	var overlap atomic.Bool
@@ -461,6 +473,59 @@ func TestAcquireAgentsLockSerializesConcurrentCallers(t *testing.T) {
 	wg.Wait()
 	if overlap.Load() {
 		t.Fatal("concurrent callers overlapped inside agents lock")
+	}
+}
+
+func TestAddLocalTakesAgentsLock(t *testing.T) {
+	isolateAgentsLockEnv(t)
+	home := resolvedTempDir(t)
+	setTestHome(t, home)
+	agentsDir := filepath.Join(home, ".agents")
+
+	srcDir := filepath.Join(t.TempDir(), "added-skill")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "SKILL.md"), []byte("---\nname: added-skill\ndescription: a local skill\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	unlock, err := acquireAgentsLock(agentsDir)
+	if err != nil {
+		t.Fatalf("acquireAgentsLock: %v", err)
+	}
+	released := false
+	defer func() {
+		if !released {
+			unlock()
+		}
+	}()
+
+	done := make(chan struct{})
+	var addErr error
+	go func() {
+		_, _, addErr = runCLIContext(t.Context(), "--agents-dir", agentsDir, "add", srcDir)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		t.Fatalf("sage add completed while the agents lock was held (err=%v)", addErr)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	unlock()
+	released = true
+	select {
+	case <-done:
+		if addErr != nil {
+			t.Fatalf("sage add after lock release: %v", addErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("sage add did not complete after lock release")
+	}
+	if _, err := os.Lstat(filepath.Join(agentsDir, "skills", "added-skill")); err != nil {
+		t.Fatalf("sage add did not install the local skill: %v", err)
 	}
 }
 
@@ -1024,6 +1089,7 @@ func TestParseImportShellLineValidation(t *testing.T) {
 }
 
 func TestProfileGlobalReloadsUnderLock(t *testing.T) {
+	isolateAgentsLockEnv(t)
 	home := resolvedTempDir(t)
 	setTestHome(t, home)
 	globalDir := filepath.Join(home, ".agents")
@@ -1109,6 +1175,7 @@ func TestImportStructuredJSONSkipsLocalRepoPath(t *testing.T) {
 }
 
 func TestSyncLocalProfileReloadsUnderLock(t *testing.T) {
+	isolateAgentsLockEnv(t)
 	home := resolvedTempDir(t)
 	setTestHome(t, home)
 	globalDir := filepath.Join(home, ".agents")
@@ -1170,6 +1237,7 @@ func TestSyncLocalProfileReloadsUnderLock(t *testing.T) {
 }
 
 func TestAcquireAgentsLockDoesNotCreateAgentsDir(t *testing.T) {
+	isolateAgentsLockEnv(t)
 	parent := t.TempDir()
 	dir := filepath.Join(parent, "not-yet-created")
 	wd, err := os.Getwd()
@@ -1230,6 +1298,7 @@ func TestAcquireAgentsLockDoesNotCreateAgentsDir(t *testing.T) {
 }
 
 func TestRefusedCollidingLocalAddCreatesNoAgentsDir(t *testing.T) {
+	isolateAgentsLockEnv(t)
 	home := t.TempDir()
 	setTestHome(t, home)
 	srcDir := t.TempDir()
@@ -1260,6 +1329,7 @@ func TestRefusedCollidingLocalAddCreatesNoAgentsDir(t *testing.T) {
 }
 
 func TestAgentsLockKeyResolvesSymlinkedAncestor(t *testing.T) {
+	isolateAgentsLockEnv(t)
 	base := t.TempDir()
 	realDir := filepath.Join(base, "real")
 	linkDir := filepath.Join(base, "link")
@@ -1315,12 +1385,16 @@ func TestAcquireAgentsLockRefusesSymlink(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix /tmp lock path symlink test")
 	}
+	isolateAgentsLockEnv(t)
 	agentsDir := filepath.Join(t.TempDir(), "agents")
 	victim := filepath.Join(t.TempDir(), "victim")
 	if err := os.WriteFile(victim, []byte("untouched"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	lockPath := agentsLockPath(agentsDir)
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	_ = os.Remove(lockPath)
 	if err := os.Symlink(victim, lockPath); err != nil {
 		t.Skipf("symlink unavailable: %v", err)

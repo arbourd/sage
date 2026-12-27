@@ -831,7 +831,7 @@ func TestLocalPreviewStatusRejectsBrokenSymlinks(t *testing.T) {
 		t.Skipf("symlink creation not supported: %v", err)
 	}
 
-	status, err := localPreviewStatus(symAgents, KindSkill, Resource{Name: "rel-broken-lexical"}, srcAlpha)
+	status, err := localPreviewStatus(symAgents, KindSkill, Resource{Name: "rel-broken-lexical"}, srcAlpha, newResourceResolveCache())
 	if err == nil || !strings.Contains(err.Error(), "broken symlink at ") {
 		t.Fatalf("Repro A: got (status=%q, err=%v), want broken symlink error", status, err)
 	}
@@ -853,7 +853,7 @@ func TestLocalPreviewStatusRejectsBrokenSymlinks(t *testing.T) {
 		t.Skipf("symlink creation not supported: %v", err)
 	}
 
-	status, err = localPreviewStatus(physAgents, KindSkill, Resource{Name: "abs-broken-clean"}, srcViaJump)
+	status, err = localPreviewStatus(physAgents, KindSkill, Resource{Name: "abs-broken-clean"}, srcViaJump, newResourceResolveCache())
 	if err == nil || !strings.Contains(err.Error(), "broken symlink at ") {
 		t.Fatalf("Repro B: got (status=%q, err=%v), want broken symlink error", status, err)
 	}
@@ -862,7 +862,7 @@ func TestLocalPreviewStatusRejectsBrokenSymlinks(t *testing.T) {
 	if err := os.Symlink(srcAlpha, filepath.Join(physSkills, "abs-live")); err != nil {
 		t.Skipf("symlink creation not supported: %v", err)
 	}
-	if status, err := localPreviewStatus(physAgents, KindSkill, Resource{Name: "abs-live"}, srcAlpha); err != nil || status != syncPlanLive {
+	if status, err := localPreviewStatus(physAgents, KindSkill, Resource{Name: "abs-live"}, srcAlpha, newResourceResolveCache()); err != nil || status != syncPlanLive {
 		t.Fatalf("Control C: got (status=%q, err=%v), want (%q, nil)", status, err, syncPlanLive)
 	}
 
@@ -874,7 +874,7 @@ func TestLocalPreviewStatusRejectsBrokenSymlinks(t *testing.T) {
 	if err := os.Symlink(relToAlpha, filepath.Join(physSkills, "rel-live")); err != nil {
 		t.Skipf("symlink creation not supported: %v", err)
 	}
-	if status, err := localPreviewStatus(physAgents, KindSkill, Resource{Name: "rel-live"}, srcAlpha); err != nil || status != syncPlanLive {
+	if status, err := localPreviewStatus(physAgents, KindSkill, Resource{Name: "rel-live"}, srcAlpha, newResourceResolveCache()); err != nil || status != syncPlanLive {
 		t.Fatalf("Control D: got (status=%q, err=%v), want (%q, nil)", status, err, syncPlanLive)
 	}
 
@@ -882,7 +882,7 @@ func TestLocalPreviewStatusRejectsBrokenSymlinks(t *testing.T) {
 	if err := os.Symlink(realSibling, filepath.Join(physSkills, "abs-changed")); err != nil {
 		t.Skipf("symlink creation not supported: %v", err)
 	}
-	if status, err := localPreviewStatus(physAgents, KindSkill, Resource{Name: "abs-changed"}, srcAlpha); err != nil || status != syncPlanChanged {
+	if status, err := localPreviewStatus(physAgents, KindSkill, Resource{Name: "abs-changed"}, srcAlpha, newResourceResolveCache()); err != nil || status != syncPlanChanged {
 		t.Fatalf("Control E: got (status=%q, err=%v), want (%q, nil)", status, err, syncPlanChanged)
 	}
 }

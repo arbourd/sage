@@ -139,22 +139,33 @@ func containedResourceDestination(root string, kind ResourceKind, name string) (
 		return "", errors.New("managed root cannot be empty")
 	}
 
+	return destFromEntry(newKindRootEntry(root, kind), validName)
+}
+
+// kindRootCache memoizes resolved kind-root paths for one batch operation.
+// Every call still validates the resource name, checks lexical containment,
+// runs securejoin.SecureJoin on the leaf destination, and re-checks the
+// managed-root ancestor against symlink/reparse swaps; callers must never
+// retain a cache beyond a single command pass.
+type kindRootCache map[kindRootKey]kindRootEntry
+
+type kindRootKey struct {
+	root string
+	kind ResourceKind
+}
+
+type kindRootEntry struct {
+	cleanRoot        string
+	expectedKindRoot string
+	secRoot          string
+	singleComponent  bool
+}
+
+// newKindRootEntry precomputes the trusted paths for one (root, kind) pair.
+func newKindRootEntry(root string, kind ResourceKind) kindRootEntry {
 	cleanRoot := filepath.Clean(root)
 	sub := subDir(kind)
 	expectedKindRoot := filepath.Join(cleanRoot, sub)
-
-	// validName is already verified equal to pathologize.Clean(name) with no
-	// separators, and expectedKindRoot is a trusted root plus one kind directory,
-	// so filepath.Join matches pathologize.Join without re-running pathologize.Clean.
-	dest := filepath.Join(expectedKindRoot, validName)
-
-	// Verify lexical containment under expectedKindRoot
-	rel, err := filepath.Rel(expectedKindRoot, dest)
-	if err != nil || rel == "." || escapesRel(rel) {
-		return "", fmt.Errorf("destination %q escapes expected resource root %q", dest, expectedKindRoot)
-	}
-
-	// Verify via securejoin that the path cannot escape expectedKindRoot.
 	// SecureJoin rejects roots containing "..", so resolve the kind root to an
 	// absolute path first (a relative --agents-dir such as ../shared/.agents is
 	// otherwise a hard failure).
@@ -164,21 +175,124 @@ func containedResourceDestination(root string, kind ResourceKind, name string) (
 			secRoot = abs
 		}
 	}
-	secDest, err := securejoin.SecureJoin(secRoot, validName)
+	return kindRootEntry{
+		cleanRoot:        cleanRoot,
+		expectedKindRoot: expectedKindRoot,
+		secRoot:          secRoot,
+		singleComponent:  !strings.ContainsAny(sub, `/\`),
+	}
+}
+
+// destFromEntry resolves and validates a destination for an already validated
+// portable name under one resolved kind root. validName is already verified
+// equal to pathologize.Clean(name) with no separators, and the entry's kind
+// root is a trusted root plus one kind directory, so filepath.Join matches
+// pathologize.Join without re-running pathologize.Clean.
+func destFromEntry(entry kindRootEntry, validName string) (string, error) {
+	dest := filepath.Join(entry.expectedKindRoot, validName)
+
+	// Verify lexical containment under expectedKindRoot
+	rel, err := filepath.Rel(entry.expectedKindRoot, dest)
+	if err != nil || rel == "." || escapesRel(rel) {
+		return "", fmt.Errorf("destination %q escapes expected resource root %q", dest, entry.expectedKindRoot)
+	}
+
+	// Verify via securejoin that the path cannot escape expectedKindRoot.
+	secDest, err := securejoin.SecureJoin(entry.secRoot, validName)
 	if err != nil {
 		return "", fmt.Errorf("secure destination resolution failed for %q: %w", validName, err)
 	}
-	secRel, err := filepath.Rel(secRoot, secDest)
+	secRel, err := filepath.Rel(entry.secRoot, secDest)
 	if err != nil || secRel == "." || escapesRel(secRel) {
-		return "", fmt.Errorf("secure destination %q escapes expected resource root %q", secDest, expectedKindRoot)
+		return "", fmt.Errorf("secure destination %q escapes expected resource root %q", secDest, entry.expectedKindRoot)
 	}
 
 	// Check that no ancestor inside cleanRoot is a symlink or reparse point.
-	if err := checkNoSymlinkAncestors(cleanRoot, dest); err != nil {
+	// A single-component kind directory has exactly one ancestor to inspect, so
+	// it is stat'd directly here rather than through checkNoSymlinkAncestors;
+	// the message stays identical so callers cannot tell the paths apart.
+	if entry.singleComponent {
+		if fi, lerr := os.Lstat(entry.expectedKindRoot); lerr != nil {
+			if !os.IsNotExist(lerr) {
+				return "", fmt.Errorf("checking ancestor directory %q: %w", entry.expectedKindRoot, lerr)
+			}
+		} else if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return "", fmt.Errorf("ancestor directory %q inside managed root is a symbolic link or reparse point", entry.expectedKindRoot)
+		}
+	} else if err := checkNoSymlinkAncestors(entry.cleanRoot, dest); err != nil {
 		return "", err
 	}
-
 	return dest, nil
+}
+
+func (c kindRootCache) dest(root string, kind ResourceKind, name string) (string, error) {
+	validName, err := validateResourceName(name)
+	if err != nil {
+		return "", err
+	}
+	if root == "" {
+		return "", errors.New("managed root cannot be empty")
+	}
+	key := kindRootKey{root: root, kind: kind}
+	entry, ok := c[key]
+	if !ok {
+		entry = newKindRootEntry(root, kind)
+		c[key] = entry
+	}
+	return destFromEntry(entry, validName)
+}
+
+// resourceResolveCache memoizes resource resolution for one command pass:
+// resolved kind roots, resolved local source paths, and resolved link-source
+// parents. A nil *resourceResolveCache is the uncached path; every method then
+// delegates straight to the canonical helper and allocates nothing.
+//
+// Every map is lazily initialized on first write, so a zero-value
+// &resourceResolveCache{} or a partial literal such as
+// &resourceResolveCache{roots: shared} is always safe to use.
+type resourceResolveCache struct {
+	roots       kindRootCache
+	localRoots  map[string]string
+	linkParents map[string]string
+}
+
+func newResourceResolveCache() *resourceResolveCache {
+	return &resourceResolveCache{
+		roots:       make(kindRootCache, len(allResourceKinds)*3),
+		localRoots:  make(map[string]string),
+		linkParents: make(map[string]string),
+	}
+}
+
+// dest returns the validated destination of name under root/<subDir(kind)>.
+func (c *resourceResolveCache) dest(root string, kind ResourceKind, name string) (string, error) {
+	if c == nil {
+		return containedResourceDestination(root, kind, name)
+	}
+	if c.roots == nil {
+		c.roots = make(kindRootCache, len(allResourceKinds)*3)
+	}
+	return c.roots.dest(root, kind, name)
+}
+
+// local returns resolveLocalPath(raw), resolving each distinct raw path once
+// per pass. Failures are not memoized: they are rare and must stay cheap.
+func (c *resourceResolveCache) local(raw string) (string, error) {
+	if c == nil {
+		return resolveLocalPath(raw)
+	}
+	if resolved, ok := c.localRoots[raw]; ok {
+		return resolved, nil
+	}
+	resolved, err := resolveLocalPath(raw)
+	if err != nil {
+		return "", err
+	}
+	if c.localRoots == nil {
+		c.localRoots = make(map[string]string)
+	}
+	c.localRoots[raw] = resolved
+	return resolved, nil
 }
 
 // checkNoSymlinkAncestors verifies that no ancestor directory strictly between

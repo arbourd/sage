@@ -608,3 +608,114 @@ func TestMemoriesRemoveKeepsUserAuthoredDotMdCompanion(t *testing.T) {
 		t.Fatalf("expected the Sage-managed symlink to be removed (err=%v)", err)
 	}
 }
+
+func TestKindRootCacheRejectsLeafContainmentEscapes(t *testing.T) {
+	root := t.TempDir()
+	skillsDir := filepath.Join(root, "skills")
+	if err := os.MkdirAll(skillsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(skillsDir, "safe-skill"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	symlinks := map[string]string{
+		"link-dot":    ".",
+		"link-dotdot": "..",
+		"link-root":   string(filepath.Separator),
+		"link-self":   "link-self",
+		"loop-a":      "loop-b",
+		"loop-b":      "loop-a",
+	}
+	for name, target := range symlinks {
+		if err := os.Symlink(target, filepath.Join(skillsDir, name)); err != nil {
+			t.Skipf("symlink creation not supported: %v", err)
+		}
+	}
+
+	cache := make(kindRootCache)
+	// Warm cache with a legitimate entry first.
+	if got, err := cache.dest(root, KindSkill, "safe-skill"); err != nil {
+		t.Fatalf("warm cache failed: %v", err)
+	} else if want, werr := containedResourceDestination(root, KindSkill, "safe-skill"); werr != nil || got != want {
+		t.Fatalf("warm cache got (%q, %v), want (%q, %v)", got, err, want, werr)
+	}
+
+	for name := range symlinks {
+		t.Run(name, func(t *testing.T) {
+			wantDest, wantErr := containedResourceDestination(root, KindSkill, name)
+			gotDest, gotErr := cache.dest(root, KindSkill, name)
+			if wantErr == nil {
+				t.Fatalf("expected containedResourceDestination(%q) to fail, got %q", name, wantDest)
+			}
+			if gotErr == nil {
+				t.Fatalf("kindRootCache.dest(%q) succeeded with %q, want error %v", name, gotDest, wantErr)
+			}
+			if gotErr.Error() != wantErr.Error() {
+				t.Fatalf("kindRootCache.dest(%q) error = %q, want %q", name, gotErr.Error(), wantErr.Error())
+			}
+		})
+	}
+
+	// Ensure a cached source resolution cannot treat link-dot as a source dir.
+	if src, err := resolveCatalogResourceSource(root, KindSkill, Resource{Name: "link-dot"}, &resourceResolveCache{roots: cache}); err == nil {
+		t.Fatalf("resolveCatalogResourceSource(link-dot) succeeded with %q, want error", src)
+	}
+
+	// Ensure a kind directory replaced by a symlink mid-pass is still rejected.
+	swapRoot := t.TempDir()
+	swapCache := make(kindRootCache)
+	if _, err := swapCache.dest(swapRoot, KindSkill, "safe-skill"); err != nil {
+		t.Fatalf("initial swapRoot cache warm failed: %v", err)
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(swapRoot, "skills")); err != nil {
+		t.Skipf("symlink creation not supported: %v", err)
+	}
+	if dest, err := swapCache.dest(swapRoot, KindSkill, "next-skill"); err == nil {
+		t.Fatalf("kindRootCache.dest succeeded with %q after kind root became a symlink", dest)
+	} else if !strings.Contains(err.Error(), "symbolic link or reparse point") {
+		t.Fatalf("unexpected error after kind root symlink swap: %v", err)
+	}
+}
+
+// TestResourceResolveCacheNilMaps pins lazy map initialization: a cache built as
+// a zero value or as a partial literal (only some maps set) must survive its
+// first write on every memoized path instead of panicking on a nil map.
+func TestResourceResolveCacheNilMaps(t *testing.T) {
+	root := t.TempDir()
+	local := t.TempDir()
+	src := filepath.Join(local, "skill-dir")
+	if err := os.Mkdir(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	caches := map[string]*resourceResolveCache{
+		"zero value": {},
+		"roots only": {roots: make(kindRootCache)},
+		"local roots only": {
+			localRoots:  make(map[string]string),
+			linkParents: make(map[string]string),
+		},
+	}
+	for label, cache := range caches {
+		t.Run(label, func(t *testing.T) {
+			wantDest, werr := containedResourceDestination(root, KindSkill, "safe-skill")
+			gotDest, gerr := cache.dest(root, KindSkill, "safe-skill")
+			if gerr != nil || werr != nil || gotDest != wantDest {
+				t.Fatalf("dest = (%q, %v), want (%q, %v)", gotDest, gerr, wantDest, werr)
+			}
+			wantLocal, lerr := resolveLocalPath(local)
+			gotLocal, gerr := cache.local(local)
+			if gerr != nil || lerr != nil || gotLocal != wantLocal {
+				t.Fatalf("local = (%q, %v), want (%q, %v)", gotLocal, gerr, wantLocal, lerr)
+			}
+			if got, want := linkSourceTarget(src, cache), linkSourceTarget(src, nil); got != want {
+				t.Fatalf("linkSourceTarget = %q, want %q", got, want)
+			}
+			if cache.roots == nil || cache.localRoots == nil {
+				t.Fatalf("cache maps not initialized: roots=%v localRoots=%v", cache.roots, cache.localRoots)
+			}
+		})
+	}
+}

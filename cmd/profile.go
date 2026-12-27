@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -534,22 +535,22 @@ func seedCatalogFromActive(baseAgentsDir string, cfg *Config) error {
 // 1. <globalDir>/catalog/<subDir(kind)>/<name>
 // 2. <globalDir>/<subDir(kind)>/<name>
 // 3. r.LocalPath + r.Path
-// localPaths may be nil, in which case r.LocalPath is resolved fresh.
-func resolveCatalogResourceSource(globalDir string, kind ResourceKind, r Resource, localPaths map[string]string) (string, error) {
-	catPath, err := containedResourceDestination(catalogRoot(globalDir), kind, r.Name)
+// cache may be nil, in which case every lookup is resolved fresh.
+func resolveCatalogResourceSource(globalDir string, kind ResourceKind, r Resource, cache *resourceResolveCache) (string, error) {
+	catPath, err := cache.dest(catalogRoot(globalDir), kind, r.Name)
 	if err == nil {
 		if _, serr := os.Stat(catPath); serr == nil {
 			return catPath, nil
 		}
 	}
-	directPath, err := containedResourceDestination(globalDir, kind, r.Name)
+	directPath, err := cache.dest(globalDir, kind, r.Name)
 	if err == nil {
 		if _, serr := os.Stat(directPath); serr == nil {
 			return directPath, nil
 		}
 	}
 	if r.LocalPath != "" {
-		resolved, lerr := resolveLocalPathCached(r.LocalPath, localPaths)
+		resolved, lerr := cache.local(r.LocalPath)
 		if lerr == nil && resolved != "" {
 			src := resolved
 			if r.Path != "" && r.Path != "." {
@@ -608,7 +609,7 @@ func planProfileActivation(globalDir string, cfg *Config, restoreAll bool) (Prof
 			// so pointing the active entry at it would spend one of the two
 			// reparse points Windows lets a single open traverse. Link to the
 			// resource's real path instead; the catalog stays authoritative.
-			catSrc = linkSourceTarget(catSrc)
+			catSrc = linkSourceTarget(catSrc, nil)
 
 			dstInfo, dstErr := os.Lstat(dst)
 			dstExists := dstErr == nil
@@ -828,7 +829,7 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 
 	previouslyManaged := readProfileManagedMarker(absLocalDir)
 	var nextManaged []string
-	localPaths := make(map[string]string)
+	cache := newResourceResolveCache()
 
 	// 1. Link desired resources.
 	for _, kind := range allResourceKinds {
@@ -836,7 +837,7 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 			key := string(kind) + ":" + r.Name
 			nextManaged = append(nextManaged, key)
 
-			src, serr := resolveCatalogResourceSource(globalDir, kind, r, localPaths)
+			src, serr := resolveCatalogResourceSource(globalDir, kind, r, cache)
 			if serr != nil {
 				// A single unavailable source must never fail the whole switch:
 				// the other resources are still worth materializing.
@@ -850,7 +851,7 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 				})
 				continue
 			}
-			dst, derr := containedResourceDestination(absLocalDir, kind, r.Name)
+			dst, derr := cache.dest(absLocalDir, kind, r.Name)
 			if derr != nil {
 				report.Skipped++
 				report.Changes = append(report.Changes, ProfileDiffEntry{
@@ -865,7 +866,7 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 			// itself a link for locally-sourced resources. Link the project tree
 			// to the resource's real path so it stays traversable on a host that
 			// refuses two reparse points in one open.
-			src = linkSourceTarget(src)
+			src = linkSourceTarget(src, cache)
 
 			if fi, lerr := os.Lstat(dst); lerr == nil {
 				if isLinkOrJunction(fi) && symlinkTargetIs(dst, src) {
@@ -939,7 +940,7 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 		}
 		desired[key] = Resource{Name: agentName}
 		nextManaged = append(nextManaged, key)
-		srcMD = linkSourceTarget(srcMD)
+		srcMD = linkSourceTarget(srcMD, cache)
 		if fi, lerr := os.Lstat(dstMD); lerr == nil {
 			if isLinkOrJunction(fi) && symlinkTargetIs(dstMD, srcMD) {
 				report.Unchanged++
@@ -1125,13 +1126,10 @@ func sameSymlinkTarget(linkPath, wantTarget string) bool {
 	return err1 == nil && err2 == nil && samePath(evalGot, evalWant)
 }
 
-// linkSourceTarget resolves a link source to the resource's own path so the
-// installed link is one hop from the content. A catalog entry is itself a link
-// for locally-sourced resources, and Windows refuses to traverse two reparse
-// points in a single open, so linking at the catalog entry strands the resource
-// behind an untraversable chain. An unresolvable source is returned unchanged:
-// a broken source must still install as a broken link rather than disappear.
-func linkSourceTarget(src string) string {
+// evalSymlinksOrSelf resolves src, returning it unchanged when it cannot be
+// resolved: a broken source must still install as a broken link rather than
+// disappear.
+func evalSymlinksOrSelf(src string) string {
 	if src == "" {
 		return src
 	}
@@ -1140,6 +1138,52 @@ func linkSourceTarget(src string) string {
 		return src
 	}
 	return real
+}
+
+// linkSourceTarget resolves a link source to the resource's own path so the
+// installed link is one hop from the content. A catalog entry is itself a link
+// for locally-sourced resources, and Windows refuses to traverse two reparse
+// points in a single open, so linking at the catalog entry strands the resource
+// behind an untraversable chain.
+//
+// A non-nil cache lets an already-clean regular source resolve through a
+// memoized EvalSymlinks of its parent directory, the only resolution the full
+// walk contributes for such a path. A non-clean path is never eligible:
+// filepath.Clean collapses "link/.." lexically instead of resolving ".." inside
+// the link's target. Windows (where directory junctions report os.ModeIrregular)
+// and darwin (whose case-insensitive filesystems make the leaf spelling
+// unreliable) always take the full walk, as does a nil cache.
+func linkSourceTarget(src string, cache *resourceResolveCache) string {
+	if cache == nil || runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return evalSymlinksOrSelf(src)
+	}
+	if src == "" || filepath.Clean(src) != src {
+		return evalSymlinksOrSelf(src)
+	}
+	parent := filepath.Dir(src)
+	if parent == src {
+		return evalSymlinksOrSelf(src)
+	}
+	fi, err := os.Lstat(src)
+	if err != nil {
+		return src
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || (!fi.IsDir() && !fi.Mode().IsRegular()) {
+		return evalSymlinksOrSelf(src)
+	}
+	realParent, ok := cache.linkParents[parent]
+	if !ok {
+		real, err := filepath.EvalSymlinks(parent)
+		if err != nil {
+			return src
+		}
+		realParent = real
+		if cache.linkParents == nil {
+			cache.linkParents = make(map[string]string)
+		}
+		cache.linkParents[parent] = realParent
+	}
+	return filepath.Join(realParent, filepath.Base(src))
 }
 
 // symlinkTargetIs reports whether the symlink at linkPath points at want

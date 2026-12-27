@@ -159,24 +159,6 @@ func resolveLocalPath(raw string) (string, error) {
 	return expanded, nil
 }
 
-// resolveLocalPathCached resolves raw via resolveLocalPath, memoizing
-// successes in cache for one command pass. Pass nil to bypass memoization.
-func resolveLocalPathCached(raw string, cache map[string]string) (string, error) {
-	if cache != nil {
-		if resolved, ok := cache[raw]; ok {
-			return resolved, nil
-		}
-	}
-	resolved, err := resolveLocalPath(raw)
-	if err != nil {
-		return "", err
-	}
-	if cache != nil {
-		cache[raw] = resolved
-	}
-	return resolved, nil
-}
-
 // portableLocalPath normalizes any path inside a candidate or known code root
 // to ~/code/<rel> using forward slashes. Paths outside code roots are returned
 // unchanged.

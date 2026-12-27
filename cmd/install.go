@@ -736,16 +736,16 @@ func syncLocalResource(agentsDir string, kind ResourceKind, r Resource, tracker 
 	return syncLocalResourceContext(context.Background(), agentsDir, kind, r, os.Stderr, nil, tracker...)
 }
 
-// syncLocalResourceContext installs one locally-sourced resource. localPaths
-// may be nil, in which case r.LocalPath is resolved fresh.
-func syncLocalResourceContext(ctx context.Context, agentsDir string, kind ResourceKind, r Resource, errOut io.Writer, localPaths map[string]string, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
+// syncLocalResourceContext installs one locally-sourced resource. cache may be
+// nil, in which case every lookup is resolved fresh.
+func syncLocalResourceContext(ctx context.Context, agentsDir string, kind ResourceKind, r Resource, errOut io.Writer, cache *resourceResolveCache, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	resolvedLocal, err := resolveLocalPathCached(r.LocalPath, localPaths)
+	resolvedLocal, err := cache.local(r.LocalPath)
 	if err != nil {
 		return nil, fmt.Errorf("local source %q: %w", r.LocalPath, err)
 	}
@@ -791,7 +791,7 @@ func syncLocalResourceContext(ctx context.Context, agentsDir string, kind Resour
 				}
 				return nil, err
 			}
-			dst, err := containedResourceDestination(root, kind, r.Name)
+			dst, err := cache.dest(root, kind, r.Name)
 			if err != nil {
 				if firstErr == nil {
 					firstErr = err
@@ -937,7 +937,7 @@ func syncLocalResourceContext(ctx context.Context, agentsDir string, kind Resour
 				_ = rollbackAll(txns)
 				return nil, err
 			}
-			dst, err := containedResourceDestination(root, kind, r.Name)
+			dst, err := cache.dest(root, kind, r.Name)
 			if err != nil {
 				if firstErr == nil {
 					firstErr = err

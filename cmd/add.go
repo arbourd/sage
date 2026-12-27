@@ -512,7 +512,15 @@ func installBatch(ctx context.Context, root *rootOptions, cfg *Config, items []b
 			_ = flushPending()
 			return err
 		}
-		previous, hadPrevious := findConfigResource(cfg, b.Kind, name)
+		var previous Resource
+		var hadPrevious bool
+		for _, entry := range idx[key] {
+			if entry.kind == b.Kind && entry.resource.Name == name {
+				previous = entry.resource
+				hadPrevious = true
+				break
+			}
+		}
 		restore := func() {
 			if hadPrevious {
 				_ = cfg.addResourceValidated(b.Kind, previous)
@@ -535,7 +543,7 @@ func installBatch(ctx context.Context, root *rootOptions, cfg *Config, items []b
 			_ = flushPending()
 			return fmt.Errorf("sync failed for %q: %w", name, err)
 		}
-		idx[key] = append(idx[key], indexedResource{kind: b.Kind, resource: r})
+		setIndexedResource(idx, key, indexedResource{kind: b.Kind, resource: r})
 		pendingTxns = append(pendingTxns, txns...)
 		root.infof("  ✓ %s\n", name)
 	}
@@ -590,6 +598,20 @@ func findConfigResource(cfg *Config, kind ResourceKind, name string) (Resource, 
 		}
 	}
 	return Resource{}, false
+}
+
+// setIndexedResource records entry under key, overwriting the entry with the
+// same kind and name in place. Both collision lookups stop at that same first
+// match, so appending would leave a stale duplicate ahead of the entry the next
+// lookup is meant to see.
+func setIndexedResource(idx map[string][]indexedResource, key string, entry indexedResource) {
+	for i, existing := range idx[key] {
+		if existing.kind == entry.kind && existing.resource.Name == entry.resource.Name {
+			idx[key][i] = entry
+			return
+		}
+	}
+	idx[key] = append(idx[key], entry)
 }
 
 // installLocalOne installs one local resource: validates, optionally previews,
@@ -658,7 +680,7 @@ func installLocalBatch(ctx context.Context, root *rootOptions, cfg *Config, batc
 		ctx = context.Background()
 	}
 	idx := cfg.buildCollisionIndex()
-	localPaths := make(map[string]string)
+	cache := newResourceResolveCache()
 	var pendingTxns []installTxn
 	var cfgChanged bool
 
@@ -699,7 +721,15 @@ func installLocalBatch(ctx context.Context, root *rootOptions, cfg *Config, batc
 			_ = flushPending(false)
 			return err
 		}
-		previous, hadPrevious := findConfigResource(cfg, b.Kind, name)
+		var previous Resource
+		var hadPrevious bool
+		for _, entry := range idx[key] {
+			if entry.kind == b.Kind && entry.resource.Name == name {
+				previous = entry.resource
+				hadPrevious = true
+				break
+			}
+		}
 		restore := func() {
 			if hadPrevious {
 				_ = cfg.addResourceValidated(b.Kind, previous)
@@ -712,7 +742,7 @@ func installLocalBatch(ctx context.Context, root *rootOptions, cfg *Config, batc
 			return err
 		}
 		root.infof("  Linking %s %q ...\n", b.Kind, name)
-		txns, err := syncLocalResourceContext(ctx, root.agentsDir, b.Kind, r, root.stderr(), localPaths, tracker)
+		txns, err := syncLocalResourceContext(ctx, root.agentsDir, b.Kind, r, root.stderr(), cache, tracker)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				restore()
@@ -747,7 +777,7 @@ func installLocalBatch(ctx context.Context, root *rootOptions, cfg *Config, batc
 				cfgChanged = true
 			}
 		}
-		idx[key] = append(idx[key], indexedResource{kind: b.Kind, resource: r})
+		setIndexedResource(idx, key, indexedResource{kind: b.Kind, resource: r})
 		pendingTxns = append(pendingTxns, txns...)
 		root.infof("  ✓ %s\n", name)
 	}

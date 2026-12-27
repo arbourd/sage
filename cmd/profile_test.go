@@ -484,3 +484,118 @@ func TestLocalProfileUseLinksSingleHop(t *testing.T) {
 		t.Fatalf("local skill %s -> %s is a two-hop chain (err=%v)", active, target, err)
 	}
 }
+
+// TestLinkSourceTargetParity cross-checks the memoized link-source fast path
+// against the uncached full walk. On Linux the cache is live, so this covers the
+// fast path itself; on darwin and windows linkSourceTarget always takes the full
+// walk, so both sides agree by construction and only the parity contract holds.
+func TestLinkSourceTargetParity(t *testing.T) {
+	base := resolvedTempDir(t)
+	realParent := filepath.Join(base, "real-parent")
+	dirA := filepath.Join(realParent, "dir-a")
+	fileA := filepath.Join(realParent, "file-a")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileA, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symParent := filepath.Join(base, "sym-parent")
+	if err := os.Symlink(realParent, symParent); err != nil {
+		t.Skipf("symlink creation not supported: %v", err)
+	}
+	symLeaf := filepath.Join(realParent, "sym-leaf")
+	if err := os.Symlink(dirA, symLeaf); err != nil {
+		t.Skipf("symlink creation not supported: %v", err)
+	}
+	deepDir := filepath.Join(base, "deep", "nested")
+	if err := os.MkdirAll(deepDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	otherDir := filepath.Join(base, "other-dir")
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deepOtherDir := filepath.Join(base, "deep", "other-dir")
+	if err := os.MkdirAll(deepOtherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symDeep := filepath.Join(base, "sym-deep")
+	if err := os.Symlink(deepDir, symDeep); err != nil {
+		t.Skipf("symlink creation not supported: %v", err)
+	}
+
+	sep := string(filepath.Separator)
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{name: "dir via symlink parent", src: filepath.Join(symParent, "dir-a")},
+		{name: "dir with trailing separator", src: filepath.Join(symParent, "dir-a") + sep},
+		{name: "regular file with trailing separator", src: filepath.Join(symParent, "file-a") + sep},
+		{name: "symlink leaf via symlink parent", src: filepath.Join(symParent, "sym-leaf")},
+		{name: "symlink leaf with trailing separator", src: filepath.Join(symParent, "sym-leaf") + sep},
+		{name: "non-clean dotdot through symlink leaf", src: symLeaf + sep + ".." + sep + "file-a"},
+		{name: "non-clean dotdot through symlink deep to other-dir with trailing separator", src: symDeep + sep + ".." + sep + "other-dir" + sep},
+		{name: "non-clean dotdot through symlink deep with trailing separator", src: symDeep + sep + ".." + sep},
+		{name: "non-clean dotdot through missing with trailing separator", src: filepath.Join(base, "missing") + sep + ".." + sep + "other-dir" + sep},
+		{name: "missing path with trailing separator", src: filepath.Join(symParent, "missing") + sep},
+		{name: "root path", src: sep},
+	}
+
+	cache := newResourceResolveCache()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := linkSourceTarget(tc.src, nil)
+			got := linkSourceTarget(tc.src, cache)
+			if got != want {
+				t.Fatalf("linkSourceTarget(%q) = %q, want %q with cache", tc.src, got, want)
+			}
+		})
+	}
+}
+
+// TestLinkSourceTargetTrailingSlashSymlinkParent pins the lexical
+// collapse regression: filepath.Clean rewrites "<sub>/link/../real/" to
+// "<sub>/real", but when "link" is a symlink the kernel resolves ".." inside
+// the link's target, so the cached fast path must defer to the full walk.
+// Like TestLinkSourceTargetParity it exercises the fast path on Linux only and
+// checks parity everywhere else.
+func TestLinkSourceTargetTrailingSlashSymlinkParent(t *testing.T) {
+	base := resolvedTempDir(t)
+	sub := filepath.Join(base, "sub")
+	other := filepath.Join(sub, "other")
+	realDir := filepath.Join(sub, "real")
+	deepOther := filepath.Join(other, "deeper")
+	for _, dir := range []string{other, realDir, deepOther} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("other", filepath.Join(sub, "link")); err != nil {
+		t.Skipf("symlink creation not supported: %v", err)
+	}
+	deepLink := filepath.Join(sub, "deep-link")
+	if err := os.Symlink(filepath.Join("other", "deeper"), deepLink); err != nil {
+		t.Skipf("symlink creation not supported: %v", err)
+	}
+
+	sep := string(filepath.Separator)
+	link := filepath.Join(sub, "link")
+	cases := []string{
+		// The reported repro: "link/../real/" must not collapse to "sub/real".
+		link + sep + ".." + sep + "real" + sep,
+		link + sep + ".." + sep,
+		// The distinguishing case: the link target is one level below the
+		// symlink's directory, so lexical collapse names a different path.
+		deepLink + sep + ".." + sep,
+		deepLink + sep + ".." + sep + "real" + sep,
+	}
+	cache := newResourceResolveCache()
+	for _, src := range cases {
+		want := linkSourceTarget(src, nil)
+		if got := linkSourceTarget(src, cache); got != want {
+			t.Fatalf("linkSourceTarget(%q) = %q, want %q with cache, %q without", src, got, want, src)
+		}
+	}
+}

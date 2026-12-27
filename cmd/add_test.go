@@ -536,3 +536,25 @@ func TestAddPreviewJSONLocalDoesNotMutate(t *testing.T) {
 		t.Errorf("preview --json wrote sage.yaml (err=%v)", err)
 	}
 }
+
+// TestSetIndexedResourceUpdatesInPlace pins the index write contract: an entry
+// with the same kind and name overwrites the existing one instead of appending a
+// duplicate ahead of it, while a different kind or name stays a separate entry.
+func TestSetIndexedResourceUpdatesInPlace(t *testing.T) {
+	idx := map[string][]indexedResource{}
+	setIndexedResource(idx, "foo", indexedResource{kind: KindSkill, resource: Resource{Name: "foo", Repo: "first"}})
+	setIndexedResource(idx, "foo", indexedResource{kind: KindSkill, resource: Resource{Name: "foo", Repo: "second"}})
+	if got := idx["foo"]; len(got) != 1 || got[0].resource.Repo != "second" {
+		t.Fatalf("idx[foo] = %+v, want a single entry with repo second", got)
+	}
+
+	setIndexedResource(idx, "foo", indexedResource{kind: KindAgent, resource: Resource{Name: "foo"}})
+	if got := idx["foo"]; len(got) != 2 || got[0].kind != KindSkill || got[1].kind != KindAgent {
+		t.Fatalf("idx[foo] = %+v, want skill then agent entries", got)
+	}
+
+	setIndexedResource(idx, "foo", indexedResource{kind: KindSkill, resource: Resource{Name: "Foo"}})
+	if got := idx["foo"]; len(got) != 3 {
+		t.Fatalf("idx[foo] has %d entries, want 3 (same key, different name)", len(got))
+	}
+}

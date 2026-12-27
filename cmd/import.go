@@ -214,7 +214,10 @@ func parseImportShellLine(rawLine string) (importSource, bool, error) {
 	if line == "" || strings.HasPrefix(line, "#") || !strings.HasPrefix(line, "sage add ") {
 		return importSource{}, false, nil
 	}
-	tokens := splitShellTokens(strings.TrimSpace(strings.TrimPrefix(line, "sage add")))
+	tokens, err := splitShellTokens(strings.TrimSpace(strings.TrimPrefix(line, "sage add")))
+	if err != nil {
+		return importSource{}, false, usageErrorf("invalid bootstrap line %q: %v", line, err)
+	}
 	if len(tokens) == 0 {
 		return importSource{}, false, nil
 	}
@@ -265,8 +268,8 @@ func parseImportShellLine(rawLine string) (importSource, bool, error) {
 }
 
 // splitShellTokens splits a POSIX single-quoted shell argument list into
-// unquoted tokens (matching shellQuote).
-func splitShellTokens(s string) []string {
+// unquoted tokens (matching shellQuote). It errors on an unterminated quote.
+func splitShellTokens(s string) ([]string, error) {
 	var tokens []string
 	var cur strings.Builder
 	inToken := false
@@ -285,13 +288,18 @@ func splitShellTokens(s string) []string {
 		inToken = true
 		if c == '\'' {
 			i++
+			closed := false
 			for i < len(s) {
 				if s[i] == '\'' {
 					i++
+					closed = true
 					break
 				}
 				cur.WriteByte(s[i])
 				i++
+			}
+			if !closed {
+				return nil, errors.New("unterminated single quote")
 			}
 			continue
 		}
@@ -307,7 +315,7 @@ func splitShellTokens(s string) []string {
 	if inToken {
 		tokens = append(tokens, cur.String())
 	}
-	return tokens
+	return tokens, nil
 }
 
 // importPreviewEntry is one row of the machine-readable import preview.
