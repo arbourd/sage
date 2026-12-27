@@ -363,7 +363,7 @@ func catalogChainFixture(t *testing.T) (globalDir, realSkill, catalogSkill strin
 func TestGlobalProfileActivationLinksSingleHopThroughCatalog(t *testing.T) {
 	globalDir, realSkill, catalogSkill, cfg := catalogChainFixture(t)
 
-	if _, err := reconcileGlobalActiveProfiles(globalDir, cfg, false); err != nil {
+	if _, err := reconcileGlobalActiveProfiles(globalDir, cfg, false, false); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 
@@ -396,7 +396,7 @@ func TestGlobalProfileActivationRepairsCatalogChain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	report, err := reconcileGlobalActiveProfiles(globalDir, cfg, false)
+	report, err := reconcileGlobalActiveProfiles(globalDir, cfg, false, false)
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -413,10 +413,10 @@ func TestGlobalProfileActivationRepairsCatalogChain(t *testing.T) {
 func TestGlobalProfileActivationLinkIsIdempotent(t *testing.T) {
 	globalDir, realSkill, _, cfg := catalogChainFixture(t)
 
-	if _, err := reconcileGlobalActiveProfiles(globalDir, cfg, false); err != nil {
+	if _, err := reconcileGlobalActiveProfiles(globalDir, cfg, false, false); err != nil {
 		t.Fatalf("first reconcile: %v", err)
 	}
-	second, err := reconcileGlobalActiveProfiles(globalDir, cfg, false)
+	second, err := reconcileGlobalActiveProfiles(globalDir, cfg, false, false)
 	if err != nil {
 		t.Fatalf("second reconcile: %v", err)
 	}
@@ -424,7 +424,7 @@ func TestGlobalProfileActivationLinkIsIdempotent(t *testing.T) {
 		t.Fatalf("second reconcile rewrote a current link: %+v", second)
 	}
 
-	report, actions := planProfileActivation(globalDir, cfg)
+	report, actions := planProfileActivation(globalDir, cfg, false)
 	if len(actions) != 0 || report.Linked != 0 {
 		t.Fatalf("preview plan disagrees with the applied tree: report=%+v actions=%+v", report, actions)
 	}
@@ -455,7 +455,7 @@ func TestGlobalProfileActivationKeepsRealCatalogEntryLink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := reconcileGlobalActiveProfiles(globalDir, cfg, false); err != nil {
+	if _, err := reconcileGlobalActiveProfiles(globalDir, cfg, false, false); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 	active := filepath.Join(globalDir, "skills", "core-skill")

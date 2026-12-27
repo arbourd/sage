@@ -93,6 +93,13 @@ func (o *addOptions) run(ctx context.Context, args []string) error {
 		if o.latestTag {
 			return usageErrorf("--latest-tag requires a remote repository, not a local path")
 		}
+		if !o.preview {
+			unlock, lerr := acquireAndRecover(o.root, o.root.agentsDir)
+			if lerr != nil {
+				return lerr
+			}
+			defer unlock()
+		}
 		return o.addLocalSource(ctx, arg)
 	}
 
@@ -129,8 +136,8 @@ func (o *addOptions) run(ctx context.Context, args []string) error {
 		return err
 	}
 
-	if resPath != "" {
-		if o.preview {
+	if o.preview {
+		if resPath != "" {
 			plans, err := o.planSingleRepo(repo, resPath, tmpDir)
 			if err != nil {
 				return err
@@ -138,10 +145,6 @@ func (o *addOptions) run(ctx context.Context, args []string) error {
 			o.printAddPreview(cfg, plans, repo, ref)
 			return nil
 		}
-		return o.addSinglePath(ctx, cfg, repo, ref, resPath, tmpDir)
-	}
-
-	if o.preview {
 		_, plans, err := o.planAllRepo(repo, tmpDir)
 		if err != nil {
 			return err
@@ -150,6 +153,18 @@ func (o *addOptions) run(ctx context.Context, args []string) error {
 		return nil
 	}
 
+	unlock, lerr := acquireAndRecover(o.root, o.root.agentsDir)
+	if lerr != nil {
+		return lerr
+	}
+	defer unlock()
+	cfg, err = LoadConfig(o.root.agentsDir)
+	if err != nil {
+		return err
+	}
+	if resPath != "" {
+		return o.addSinglePath(ctx, cfg, repo, ref, resPath, tmpDir)
+	}
 	return o.addAllKinds(ctx, cfg, repo, ref, tmpDir)
 }
 

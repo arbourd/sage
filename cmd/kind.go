@@ -132,6 +132,13 @@ func runKindAdd(ctx context.Context, spec kindSpec, o *kindAddOptions, args []st
 	if spec.Kind == KindSkill {
 		arg := strings.Join(args, " ")
 		if isLocalPath(arg) {
+			if !o.preview {
+				unlock, lerr := acquireAndRecover(o.root, o.root.agentsDir)
+				if lerr != nil {
+					return lerr
+				}
+				defer unlock()
+			}
 			ao := &addOptions{
 				root:        o.root,
 				path:        o.path,
@@ -203,6 +210,18 @@ func runKindAdd(ctx context.Context, spec kindSpec, o *kindAddOptions, args []st
 				printAddPreviewTo(o.root.stdout(), cfg, plans, repo, ref, o.previewJSON)
 				return nil
 			}
+			unlock, lerr := acquireAndRecover(o.root, o.root.agentsDir)
+			if lerr != nil {
+				return lerr
+			}
+			defer unlock()
+			cfg, err = LoadConfig(o.root.agentsDir)
+			if err != nil {
+				return err
+			}
+			if err := validateBatch(cfg, batch); err != nil {
+				return err
+			}
 			o.root.infoln("  Installing all ...")
 			if err := installBatch(ctx, o.root, cfg, batch, tmpDir); err != nil {
 				return err
@@ -232,12 +251,25 @@ func runKindAdd(ctx context.Context, spec kindSpec, o *kindAddOptions, args []st
 			return redactError(err)
 		}
 		defer func() { _ = os.RemoveAll(tmpDir) }()
-		plans, err := planSingleRepoIn(o.root.agentsDir, o.name, repo, resPath, tmpDir)
+		if _, err := detectRepoResource(resPath, tmpDir); err != nil {
+			return err
+		}
+		dest, err := containedResourceDestination(o.root.agentsDir, spec.Kind, name)
 		if err != nil {
 			return err
 		}
+		plans := []resourcePlan{{Kind: spec.Kind, Name: name, Path: resPath, Dest: dest}}
 		printAddPreviewTo(o.root.stdout(), cfg, plans, repo, ref, o.previewJSON)
 		return nil
+	}
+	unlock, lerr := acquireAndRecover(o.root, o.root.agentsDir)
+	if lerr != nil {
+		return lerr
+	}
+	defer unlock()
+	cfg, err = LoadConfig(o.root.agentsDir)
+	if err != nil {
+		return err
 	}
 	if err := cfg.AddResource(spec.Kind, r); err != nil {
 		return err
@@ -328,6 +360,15 @@ func runKindRemove(root *rootOptions, spec kindSpec, name string, preview, previ
 			printRemovePreviewTo(root.stdout(), plan)
 		}
 		return nil
+	}
+	unlock, lerr := acquireAndRecover(root, root.agentsDir)
+	if lerr != nil {
+		return lerr
+	}
+	defer unlock()
+	cfg, err = LoadConfigForRemove(root.agentsDir)
+	if err != nil {
+		return err
 	}
 	tracked, _ := findConfigResource(cfg, spec.Kind, name)
 	storedName, ok := cfg.RemoveResource(spec.Kind, name)

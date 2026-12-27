@@ -538,7 +538,7 @@ func TestImportPreviewRedactsCredentialsInHumanAndJSON(t *testing.T) {
 	preview := func(asJSON bool) (string, string) {
 		var out, errOut bytes.Buffer
 		root := &rootOptions{agentsDir: dir, out: &out, err: &errOut}
-		if err := runImportPreview(t.Context(), root, []string{credURL}, asJSON); err != nil {
+		if err := runImportPreview(t.Context(), root, []importSource{{raw: credURL}}, asJSON); err != nil {
 			t.Fatalf("runImportPreview(json=%v): %v", asJSON, err)
 		}
 		return out.String(), errOut.String()
@@ -555,7 +555,7 @@ func TestImportPreviewRedactsCredentialsInHumanAndJSON(t *testing.T) {
 
 	var importOut, importErr bytes.Buffer
 	root := &rootOptions{agentsDir: dir, out: &importOut, err: &importErr}
-	if err := runImport(t.Context(), root, []string{credURL}); err == nil {
+	if err := runImport(t.Context(), root, []importSource{{raw: credURL}}); err == nil {
 		t.Errorf("runImport against unroutable host: expected failure")
 	}
 	for name, got := range map[string]string{"stdout": importOut.String(), "stderr": importErr.String()} {

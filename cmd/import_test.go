@@ -17,29 +17,38 @@ func TestParseImportSources_Shell(t *testing.T) {
 	if len(sources) != 2 {
 		t.Fatalf("got %d sources: %v", len(sources), sources)
 	}
-	if sources[0] != "https://github.com/owner/repo/skill@v1" {
-		t.Errorf("sources[0] = %q, want url@v1", sources[0])
+	if sources[0].target() != "https://github.com/owner/repo/skill@v1" {
+		t.Errorf("sources[0] = %+v, want url@v1", sources[0])
 	}
-	if sources[1] != "/tmp/local-dir" {
-		t.Errorf("sources[1] = %q, want /tmp/local-dir", sources[1])
+	if sources[1].target() != "/tmp/local-dir" {
+		t.Errorf("sources[1] = %+v, want /tmp/local-dir", sources[1])
 	}
 }
 
 func TestParseImportSources_JSON(t *testing.T) {
-	data := []byte(`{"entries":[{"repo":"https://github.com/owner/repo","path":"skill","ref":"v1","install_cmd":"sage add https://github.com/owner/repo/skill@v1"},{"repo":"","local_path":"/tmp/local-dir","install_cmd":"sage add /tmp/local-dir"}],"count":2}`)
+	data := []byte(`{"entries":[{"repo":"https://github.com/owner/repo","path":"skill","ref":"v1","install_cmd":"sage add https://github.com/owner/repo --path skill --ref v1"},{"repo":"","local_path":"/tmp/local-dir","install_cmd":"sage add /tmp/local-dir"}],"count":2}`)
 	sources, err := parseImportSources(data)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
 	if len(sources) != 2 {
-		t.Fatalf("got %d sources: %v", len(sources), sources)
+		t.Fatalf("got %d sources: %+v", len(sources), sources)
 	}
-	if sources[0] != "https://github.com/owner/repo/skill@v1" {
-		t.Errorf("sources[0] = %q, want url/skill@v1", sources[0])
+	if sources[0].repo != "https://github.com/owner/repo" || sources[0].path != "skill" || sources[0].ref != "v1" {
+		t.Errorf("sources[0] = %+v, want structured repo/path/ref", sources[0])
 	}
-	if sources[1] != "/tmp/local-dir" {
-		t.Errorf("sources[1] = %q, want /tmp/local-dir", sources[1])
+	if sources[1].target() != "/tmp/local-dir" {
+		t.Errorf("sources[1] = %+v, want /tmp/local-dir", sources[1])
 	}
+}
+
+// shellUnquote reverses shellQuote for the single-quote form it emits.
+func shellUnquote(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) < 2 || s[0] != '\'' || s[len(s)-1] != '\'' {
+		return s
+	}
+	return strings.ReplaceAll(s[1:len(s)-1], "'\\''", "'")
 }
 
 func TestShellUnquote(t *testing.T) {
@@ -149,7 +158,7 @@ func TestImportEmptyInputReturnsEmpty(t *testing.T) {
 
 func TestImportLocalSkippedInPreviewJSON(t *testing.T) {
 	dir := setupTestAgentsDir(t)
-	sources := []string{"/tmp/local-dir"}
+	sources := []importSource{{raw: "/tmp/local-dir"}}
 
 	var out bytes.Buffer
 	root := &rootOptions{agentsDir: dir, out: &out, err: &bytes.Buffer{}}
@@ -195,8 +204,8 @@ func TestImportIntegration_RoundTrip(t *testing.T) {
 		t.Fatalf("sources = %v, want 2", sources)
 	}
 	for _, s := range sources {
-		if !strings.Contains(s, repoURL) {
-			t.Errorf("source %q does not contain repo %q", s, repoURL)
+		if !strings.Contains(s.target(), repoURL) {
+			t.Errorf("source %+v does not contain repo %q", s, repoURL)
 		}
 	}
 	// JSON round-trip carries repo/path/ref as structured fields.

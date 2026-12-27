@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -103,7 +104,7 @@ func localPreviewStatus(agentsDir string, kind ResourceKind, r Resource, src str
 		if err != nil {
 			return "", err
 		}
-		if fi.Mode()&os.ModeSymlink == 0 {
+		if !isLinkOrJunction(fi) {
 			if kind == KindSkill && fi.IsDir() {
 				if ok, _ := isLocalMirroredSkillInstallManagedBySage(cand); ok {
 					return syncPlanLive, nil
@@ -170,7 +171,7 @@ func profileActivationDrift(agentsDir string, cfg *Config) map[resourceKey]bool 
 	if samePath(syncInstallRoot(agentsDir, cfg), agentsDir) {
 		return nil
 	}
-	_, actions := planProfileActivation(agentsDir, cfg)
+	_, actions := planProfileActivation(agentsDir, cfg, false)
 	drift := make(map[resourceKey]bool, len(actions))
 	for _, a := range actions {
 		drift[resourceKey{kind: a.Kind, name: a.Name}] = true
@@ -375,11 +376,11 @@ func compareRemoteResource(agentsDir string, kind ResourceKind, r Resource, tmpD
 // compareInstalledToSource recursively compares an installed destination
 // subtree against the source subtree it was installed from.
 //
-//   - dest absent            -> new
-//   - dest is a symlink      -> live (a local install is live by construction)
-//   - source and dest differ -> changed (source-only files or per-file hash/mode)
+//   - dest absent                   -> new
+//   - dest is a symlink or junction -> changed (remote resources are real copies)
+//   - source and dest differ        -> changed (source-only files or per-file hash/mode)
 //   - dest has files the source lacks (and nothing else differs) -> removed
-//   - otherwise              -> identical
+//   - otherwise                     -> identical
 //
 // kind decides whether the source fingerprint needs the install path's skill
 // manifest repair applied first: install rewrites an invalid frontmatter name,
@@ -391,8 +392,8 @@ func compareInstalledToSource(srcPath, dstPath string, kind ResourceKind) (syncP
 	} else if err != nil {
 		return "", err
 	}
-	if dstInfo.Mode()&os.ModeSymlink != 0 {
-		return syncPlanLive, nil
+	if isLinkOrJunction(dstInfo) {
+		return syncPlanChanged, nil
 	}
 
 	srcFiles, err := scanResourceFiles(srcPath)
@@ -416,7 +417,17 @@ func compareInstalledToSource(srcPath, dstPath string, kind ResourceKind) (syncP
 			changed = true
 			continue
 		}
-		if sf.hash != df.hash || sf.mode != df.mode {
+		modeDiff := false
+		if runtime.GOOS != "windows" {
+			// Match copyFileContext's mode mask (&^ 0o022, fallback fileMode) so
+			// umask 0002 checkouts do not report permanent permission drift.
+			wantMode := sf.mode &^ 0o022
+			if wantMode == 0 {
+				wantMode = fileMode
+			}
+			modeDiff = wantMode != df.mode
+		}
+		if sf.hash != df.hash || modeDiff {
 			changed = true
 		}
 	}

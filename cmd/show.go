@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 
@@ -287,6 +286,25 @@ func openEntries(ctx context.Context, root *rootOptions, entries []showEntry) er
 	return nil
 }
 
+// revealDir returns target when it is an existing directory, otherwise its
+// parent directory so file browsers never execute non-directory targets.
+func revealDir(target string) string {
+	if fi, err := os.Stat(target); err == nil && fi.IsDir() {
+		return target
+	}
+	return filepath.Dir(target)
+}
+
+// openRevealCommand returns the non-executing reveal command for goos.
+// macOS uses `open -R` (never launches .app/.command bundles); Linux passes
+// the containing directory to `xdg-open`.
+func openRevealCommand(goos, target string) (string, []string) {
+	if goos == "darwin" {
+		return "open", []string{"-R", target}
+	}
+	return "xdg-open", []string{revealDir(target)}
+}
+
 func openPath(ctx context.Context, target string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -302,17 +320,6 @@ func openPath(ctx context.Context, target string) error {
 			return cmd.Run()
 		}
 	}
-	// Fall back to OS default opener.
-	switch runtime.GOOS {
-	case "darwin":
-		return exec.CommandContext(ctx, "open", target).Run()
-	case "windows":
-		return exec.CommandContext(ctx, "cmd", "/c", "start", "", target).Run()
-	default:
-		// Linux: try xdg-open, then sensible-editor.
-		if _, err := exec.LookPath("xdg-open"); err == nil {
-			return exec.CommandContext(ctx, "xdg-open", target).Run()
-		}
-		return exec.CommandContext(ctx, "sensible-editor", target).Run()
-	}
+	// Fall back to OS default opener (no shell invocation on Windows).
+	return openPathOS(ctx, target)
 }

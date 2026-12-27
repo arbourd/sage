@@ -113,10 +113,37 @@ func readImportInput(stdin io.Reader, args []string) ([]byte, error) {
 	return data, nil
 }
 
+// importSource holds one parsed bootstrap entry, keeping structured repo/path/ref
+// separate so remote sub-paths are never concatenated into broken URLs.
+type importSource struct {
+	raw  string // local path or unparsed remote arg
+	repo string
+	path string
+	ref  string
+}
+
+func (s importSource) target() string {
+	if s.repo != "" {
+		return s.repo
+	}
+	return s.raw
+}
+
+func (s importSource) display() string {
+	t := redactURL(s.target())
+	if s.path != "" && s.path != "." {
+		t += " --path " + s.path
+	}
+	if s.ref != "" {
+		t += " --ref " + s.ref
+	}
+	return t
+}
+
 // parseImportSources detects the bootstrap format (JSON vs shell) and returns
-// the normalized source arguments. Local entries are not filtered here so
+// the normalized source entries. Local entries are not filtered here so
 // the preview can report them as skipped.
-func parseImportSources(data []byte) ([]string, error) {
+func parseImportSources(data []byte) ([]importSource, error) {
 	trimmed := strings.TrimSpace(string(data))
 	if trimmed == "" {
 		return nil, nil
@@ -124,10 +151,10 @@ func parseImportSources(data []byte) ([]string, error) {
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 		return parseImportJSON(data)
 	}
-	return parseImportShell(data), nil
+	return parseImportShell(data)
 }
 
-func parseImportJSON(data []byte) ([]string, error) {
+func parseImportJSON(data []byte) ([]importSource, error) {
 	var doc struct {
 		Entries []struct {
 			Repo       string `json:"repo"`
@@ -140,65 +167,147 @@ func parseImportJSON(data []byte) ([]string, error) {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, usageError(fmt.Errorf("parsing bootstrap JSON: %w", err))
 	}
-	var out []string
+	var out []importSource
 	for _, e := range doc.Entries {
 		if e.LocalPath != "" {
-			out = append(out, e.LocalPath)
+			out = append(out, importSource{raw: e.LocalPath})
 			continue
 		}
 		if e.Repo == "" {
 			if e.InstallCmd != "" {
-				if arg := shellArgFromInstallCmd(e.InstallCmd); arg != "" {
-					out = append(out, arg)
+				src, ok, perr := parseImportShellLine(e.InstallCmd)
+				if perr != nil {
+					return nil, perr
+				}
+				if ok {
+					out = append(out, src)
 				}
 			}
 			continue
 		}
-		src := e.Repo
-		if e.Path != "" && e.Path != "." {
-			src = strings.TrimRight(src, "/") + "/" + e.Path
-		}
-		if e.Ref != "" {
-			src += "@" + e.Ref
-		}
-		out = append(out, src)
+		out = append(out, importSource{
+			repo: e.Repo,
+			path: e.Path,
+			ref:  e.Ref,
+		})
 	}
 	return out, nil
 }
 
-func shellArgFromInstallCmd(line string) string {
-	rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "sage add"))
-	return shellUnquote(strings.TrimSpace(rest))
-}
-
-func parseImportShell(data []byte) []string {
-	var out []string
+func parseImportShell(data []byte) ([]importSource, error) {
+	var out []importSource
 	sc := bufio.NewScanner(strings.NewReader(string(data)))
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+		src, ok, err := parseImportShellLine(sc.Text())
+		if err != nil {
+			return nil, err
 		}
-		if !strings.HasPrefix(line, "sage add ") {
-			continue
+		if ok {
+			out = append(out, src)
 		}
-		arg := strings.TrimSpace(strings.TrimPrefix(line, "sage add"))
-		if arg == "" {
-			continue
-		}
-		out = append(out, shellUnquote(arg))
 	}
-	return out
+	return out, nil
 }
 
-// shellUnquote reverses shellQuote for the single-quote form it emits.
-// It handles: 'a'\”b' -> a'b, ” -> "", and bare tokens unchanged.
-func shellUnquote(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) < 2 || s[0] != '\'' || s[len(s)-1] != '\'' {
-		return s
+func parseImportShellLine(rawLine string) (importSource, bool, error) {
+	line := strings.TrimSpace(rawLine)
+	if line == "" || strings.HasPrefix(line, "#") || !strings.HasPrefix(line, "sage add ") {
+		return importSource{}, false, nil
 	}
-	return strings.ReplaceAll(s[1:len(s)-1], "'\\''", "'")
+	tokens := splitShellTokens(strings.TrimSpace(strings.TrimPrefix(line, "sage add")))
+	if len(tokens) == 0 {
+		return importSource{}, false, nil
+	}
+	var src importSource
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		switch {
+		case tok == "--path":
+			if i+1 >= len(tokens) || tokens[i+1] == "" {
+				return importSource{}, false, usageErrorf("missing value for --path in bootstrap line %q", line)
+			}
+			i++
+			src.path = tokens[i]
+		case strings.HasPrefix(tok, "--path="):
+			val := strings.TrimPrefix(tok, "--path=")
+			if val == "" {
+				return importSource{}, false, usageErrorf("missing value for --path in bootstrap line %q", line)
+			}
+			src.path = val
+		case tok == "--ref":
+			if i+1 >= len(tokens) || tokens[i+1] == "" {
+				return importSource{}, false, usageErrorf("missing value for --ref in bootstrap line %q", line)
+			}
+			i++
+			src.ref = tokens[i]
+		case strings.HasPrefix(tok, "--ref="):
+			val := strings.TrimPrefix(tok, "--ref=")
+			if val == "" {
+				return importSource{}, false, usageErrorf("missing value for --ref in bootstrap line %q", line)
+			}
+			src.ref = val
+		case strings.HasPrefix(tok, "-"):
+			return importSource{}, false, usageErrorf("unexpected flag %q in bootstrap line %q", tok, line)
+		case src.raw == "" && src.repo == "":
+			src.raw = tok
+		default:
+			return importSource{}, false, usageErrorf("unexpected extra argument %q in bootstrap line %q", tok, line)
+		}
+	}
+	if src.raw == "" {
+		return importSource{}, false, usageErrorf("missing source argument in bootstrap line %q", line)
+	}
+	if src.path != "" || src.ref != "" {
+		src.repo = src.raw
+		src.raw = ""
+	}
+	return src, true, nil
+}
+
+// splitShellTokens splits a POSIX single-quoted shell argument list into
+// unquoted tokens (matching shellQuote).
+func splitShellTokens(s string) []string {
+	var tokens []string
+	var cur strings.Builder
+	inToken := false
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if c == ' ' || c == '\t' {
+			if inToken {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+			i++
+			continue
+		}
+		inToken = true
+		if c == '\'' {
+			i++
+			for i < len(s) {
+				if s[i] == '\'' {
+					i++
+					break
+				}
+				cur.WriteByte(s[i])
+				i++
+			}
+			continue
+		}
+		if c == '\\' && i+1 < len(s) {
+			i++
+			cur.WriteByte(s[i])
+			i++
+			continue
+		}
+		cur.WriteByte(c)
+		i++
+	}
+	if inToken {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
 }
 
 // importPreviewEntry is one row of the machine-readable import preview.
@@ -219,7 +328,7 @@ type importPlanResult struct {
 // collectImportPlans clones each remote source once and classifies it without
 // mutating the filesystem or manifest. One canonical traversal serves both
 // human and JSON renderers — no duplicated clone loops.
-func collectImportPlans(ctx context.Context, agentsDir string, sources []string, cfg *Config) ([]importPlanResult, error) {
+func collectImportPlans(ctx context.Context, agentsDir string, sources []importSource, cfg *Config) ([]importPlanResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -228,15 +337,16 @@ func collectImportPlans(ctx context.Context, agentsDir string, sources []string,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		displaySrc := redactURL(src)
-		if isLocalPath(src) {
+		displaySrc := src.display()
+		target := src.target()
+		if isLocalPath(target) {
 			out = append(out, importPlanResult{entry: importPreviewEntry{
-				Kind: KindSkill, Name: src, Source: displaySrc,
+				Kind: KindSkill, Name: target, Source: displaySrc,
 				Status: "skipped_local", Error: "local source not portable on this machine",
 			}})
 			continue
 		}
-		repo, ref, resPath, err := parseRepoArg(src, "", "")
+		repo, ref, resPath, err := parseRepoArg(target, src.ref, src.path)
 		if err != nil {
 			out = append(out, importPlanResult{entry: importPreviewEntry{Source: displaySrc, Status: "failed", Error: redactError(err).Error()}})
 			continue
@@ -276,7 +386,7 @@ func collectImportPlans(ctx context.Context, agentsDir string, sources []string,
 	return out, nil
 }
 
-func runImportPreview(ctx context.Context, root *rootOptions, sources []string, asJSON bool) error {
+func runImportPreview(ctx context.Context, root *rootOptions, sources []importSource, asJSON bool) error {
 	cfg, err := LoadConfig(root.agentsDir)
 	if err != nil {
 		return err
@@ -327,10 +437,15 @@ func writeImportPreviewJSON(w io.Writer, entries []importPreviewEntry) error {
 	return enc.Encode(doc)
 }
 
-func runImport(ctx context.Context, root *rootOptions, sources []string) error {
+func runImport(ctx context.Context, root *rootOptions, sources []importSource) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	unlock, lerr := acquireAndRecover(root, root.agentsDir)
+	if lerr != nil {
+		return lerr
+	}
+	defer unlock()
 	cfg, err := LoadConfig(root.agentsDir)
 	if err != nil {
 		return err
@@ -340,8 +455,8 @@ func runImport(ctx context.Context, root *rootOptions, sources []string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if isLocalPath(src) {
-			root.infof("Skipping local source %q (not portable on this machine)\n", redactURL(src))
+		if isLocalPath(src.target()) {
+			root.infof("Skipping local source %q (not portable on this machine)\n", src.display())
 			skipCount++
 			continue
 		}
@@ -349,7 +464,7 @@ func runImport(ctx context.Context, root *rootOptions, sources []string) error {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return err
 			}
-			root.warnf("  \u2717 %s: %v\n", redactURL(src), redactError(err))
+			root.warnf("  \u2717 %s: %v\n", src.display(), redactError(err))
 			failCount++
 			continue
 		}
@@ -366,11 +481,12 @@ func runImport(ctx context.Context, root *rootOptions, sources []string) error {
 	return nil
 }
 
-func runImportOne(ctx context.Context, root *rootOptions, cfg *Config, arg string) error {
-	if isLocalPath(arg) {
-		return usageErrorf("local path %q is not portable", arg)
+func runImportOne(ctx context.Context, root *rootOptions, cfg *Config, src importSource) error {
+	target := src.target()
+	if isLocalPath(target) {
+		return usageErrorf("local path %q is not portable", target)
 	}
-	repo, ref, resPath, err := parseRepoArg(arg, "", "")
+	repo, ref, resPath, err := parseRepoArg(target, src.ref, src.path)
 	if err != nil {
 		return err
 	}

@@ -324,11 +324,33 @@ Examples:
 			}
 
 			if useGlobal {
+				if !usePreview {
+					unlock, lerr := acquireAndRecover(root, globalDir)
+					if lerr != nil {
+						return lerr
+					}
+					defer unlock()
+					globalCfg, err = LoadConfig(globalDir)
+					if err != nil {
+						return err
+					}
+					validated, err = globalCfg.ValidateProfiles(requested)
+					if err != nil {
+						return err
+					}
+				}
 				return executeGlobalProfileUse(globalDir, globalCfg, validated, usePreview, useJSON, quiet, reportOut)
 			}
 			targetLocalDir := ".agents"
 			if cmd.Root().PersistentFlags().Changed("agents-dir") && !isGlobalAgentsDir(root.agentsDir) {
 				targetLocalDir = root.agentsDir
+			}
+			if !usePreview {
+				unlock, lerr := acquireAndRecover(root, targetLocalDir)
+				if lerr != nil {
+					return lerr
+				}
+				defer unlock()
 			}
 			return executeLocalProfileUse(globalDir, globalCfg, targetLocalDir, validated, usePreview, useJSON, quiet, reportOut)
 		},
@@ -357,11 +379,29 @@ Examples:
 			}
 			quiet := root.isQuiet() && !clearPreview
 			if clearGlobal {
+				if !clearPreview {
+					unlock, lerr := acquireAndRecover(root, globalDir)
+					if lerr != nil {
+						return lerr
+					}
+					defer unlock()
+					globalCfg, err = LoadConfig(globalDir)
+					if err != nil {
+						return err
+					}
+				}
 				return executeGlobalProfileClearQuiet(globalDir, globalCfg, clearPreview, clearJSON, quiet, reportOut)
 			}
 			targetLocalDir := ".agents"
 			if cmd.Root().PersistentFlags().Changed("agents-dir") && !isGlobalAgentsDir(root.agentsDir) {
 				targetLocalDir = root.agentsDir
+			}
+			if !clearPreview {
+				unlock, lerr := acquireAndRecover(root, targetLocalDir)
+				if lerr != nil {
+					return lerr
+				}
+				defer unlock()
 			}
 			return executeLocalProfileClearQuiet(targetLocalDir, clearPreview, clearJSON, quiet, reportOut)
 		},
@@ -443,9 +483,22 @@ func seedCatalogFromActive(baseAgentsDir string, cfg *Config) error {
 			if err != nil {
 				continue
 			}
-			// If catalog already has it, skip.
-			if _, cerr := os.Lstat(catPath); cerr == nil {
-				continue
+			// If catalog already has a valid entry, skip. If it is a broken
+			// symlink/junction while activePath is a real dir/file, remove the
+			// broken link and re-seed from activePath.
+			if catInfo, cerr := os.Lstat(catPath); cerr == nil {
+				if _, serr := os.Stat(catPath); serr == nil {
+					continue
+				}
+				if !isLinkOrJunction(catInfo) {
+					continue
+				}
+				if activeInfo, aerr := os.Lstat(activePath); aerr != nil || isLinkOrJunction(activeInfo) {
+					continue
+				}
+				if err := os.Remove(catPath); err != nil {
+					return fmt.Errorf("removing broken catalog link %s: %w", catPath, err)
+				}
 			}
 			fi, aerr := os.Lstat(activePath)
 			if aerr != nil {
@@ -454,7 +507,7 @@ func seedCatalogFromActive(baseAgentsDir string, cfg *Config) error {
 			if err := os.MkdirAll(filepath.Dir(catPath), dirMode); err != nil {
 				return err
 			}
-			if fi.Mode()&os.ModeSymlink != 0 {
+			if isLinkOrJunction(fi) {
 				target, rerr := os.Readlink(activePath)
 				if rerr == nil {
 					if !filepath.IsAbs(target) {
@@ -526,7 +579,7 @@ type profileAction struct {
 // apply for cfg. It never writes to disk. The caller must run
 // seedCatalogFromActive first when it intends to apply the plan, because
 // seeding changes which catalog sources exist.
-func planProfileActivation(globalDir string, cfg *Config) (ProfileUseReport, []profileAction) {
+func planProfileActivation(globalDir string, cfg *Config, restoreAll bool) (ProfileUseReport, []profileAction) {
 	expanded := cfg.ExpandProfiles(cfg.ActiveProfiles)
 	report := ProfileUseReport{ExpandedProfiles: expanded, Changes: []ProfileDiffEntry{}}
 	var actions []profileAction
@@ -540,7 +593,7 @@ func planProfileActivation(globalDir string, cfg *Config) (ProfileUseReport, []p
 
 	for _, kind := range allResourceKinds {
 		for _, r := range cfg.Resources(kind) {
-			active := resourceActive(kind, r, expanded)
+			active := restoreAll || resourceActive(kind, r, expanded)
 			dst, err := containedResourceDestination(globalDir, kind, r.Name)
 			if err != nil {
 				continue
@@ -557,11 +610,30 @@ func planProfileActivation(globalDir string, cfg *Config) (ProfileUseReport, []p
 			// resource's real path instead; the catalog stays authoritative.
 			catSrc = linkSourceTarget(catSrc)
 
-			_, dstErr := os.Lstat(dst)
+			dstInfo, dstErr := os.Lstat(dst)
 			dstExists := dstErr == nil
 
 			if active {
-				if dstExists && symlinkTargetIs(dst, catSrc) {
+				var srcErr error
+				if catSrc != "" {
+					_, srcErr = os.Stat(catSrc)
+				}
+				if catSrc == "" || srcErr != nil {
+					warn := fmt.Sprintf("%s %q is not installed in %s (run 'sage sync' first)", kind, r.Name, globalDir)
+					if srcErr != nil {
+						warn = fmt.Sprintf("%s %q source unavailable: %v", kind, r.Name, srcErr)
+					}
+					report.Skipped++
+					report.Changes = append(report.Changes, ProfileDiffEntry{
+						Action:  "skip",
+						Kind:    kind,
+						Name:    r.Name,
+						Target:  dst,
+						Warning: warn,
+					})
+					continue
+				}
+				if samePath(catSrc, dst) || (dstExists && isLinkOrJunction(dstInfo) && symlinkTargetIs(dst, catSrc)) {
 					report.Unchanged++
 					continue
 				}
@@ -573,9 +645,7 @@ func planProfileActivation(globalDir string, cfg *Config) (ProfileUseReport, []p
 					Source: catSrc,
 					Target: dst,
 				})
-				if catSrc != "" {
-					actions = append(actions, profileAction{Action: "link", Kind: kind, Name: r.Name, Source: catSrc, Target: dst})
-				}
+				actions = append(actions, profileAction{Action: "link", Kind: kind, Name: r.Name, Source: catSrc, Target: dst})
 			} else {
 				if dstExists {
 					report.Pruned++
@@ -609,18 +679,44 @@ func planProfileActivation(globalDir string, cfg *Config) (ProfileUseReport, []p
 	return report, actions
 }
 
+// replaceWithLink atomically swaps dst to a link pointing at src by backing up
+// any existing entry to dst.sage-backup first and restoring it if createLink fails.
+func replaceWithLink(src, dst string) error {
+	if src == "" || samePath(src, dst) {
+		return nil
+	}
+	backup := ""
+	if _, err := os.Lstat(dst); err == nil {
+		backup = dst + ".sage-backup"
+		if err := os.RemoveAll(backup); err != nil {
+			return fmt.Errorf("clearing stale backup %s: %w", backup, err)
+		}
+		if err := os.Rename(dst, backup); err != nil {
+			return fmt.Errorf("backing up %s before linking: %w", dst, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("checking %s: %w", dst, err)
+	}
+	if err := createLink(src, dst); err != nil {
+		if backup != "" {
+			if rerr := os.Rename(backup, dst); rerr != nil {
+				return fmt.Errorf("%w (rollback of %s failed: %v)", err, dst, rerr)
+			}
+		}
+		return err
+	}
+	if backup != "" {
+		_ = os.RemoveAll(backup)
+	}
+	return nil
+}
+
 // applyProfileActivation performs the plan planProfileActivation computed.
 func applyProfileActivation(actions []profileAction) error {
 	for _, a := range actions {
 		switch a.Action {
 		case "link":
-			if a.Source == "" {
-				continue
-			}
-			if _, err := os.Lstat(a.Target); err == nil {
-				_ = os.RemoveAll(a.Target)
-			}
-			if err := createLink(a.Source, a.Target); err != nil {
+			if err := replaceWithLink(a.Source, a.Target); err != nil {
 				return err
 			}
 		case "prune":
@@ -630,7 +726,7 @@ func applyProfileActivation(actions []profileAction) error {
 	return nil
 }
 
-func reconcileGlobalActiveProfiles(globalDir string, cfg *Config, preview bool) (ProfileUseReport, error) {
+func reconcileGlobalActiveProfiles(globalDir string, cfg *Config, preview, restoreAll bool) (ProfileUseReport, error) {
 	if !preview {
 		if err := seedCatalogFromActive(globalDir, cfg); err != nil {
 			return ProfileUseReport{
@@ -644,7 +740,7 @@ func reconcileGlobalActiveProfiles(globalDir string, cfg *Config, preview bool) 
 		}
 	}
 
-	report, actions := planProfileActivation(globalDir, cfg)
+	report, actions := planProfileActivation(globalDir, cfg, restoreAll)
 	report.Scope = "global"
 	report.AgentsDir = globalDir
 	report.Requested = cfg.ActiveProfiles
@@ -667,7 +763,7 @@ func reconcileGlobalActiveProfiles(globalDir string, cfg *Config, preview bool) 
 
 func executeGlobalProfileUse(globalDir string, cfg *Config, profiles []string, preview, asJSON, quiet bool, out io.Writer) error {
 	cfg.ActiveProfiles = profiles
-	report, err := reconcileGlobalActiveProfiles(globalDir, cfg, preview)
+	report, err := reconcileGlobalActiveProfiles(globalDir, cfg, preview, false)
 	if err != nil {
 		return err
 	}
@@ -684,9 +780,8 @@ func executeGlobalProfileClear(globalDir string, cfg *Config, preview, asJSON bo
 }
 
 func executeGlobalProfileClearQuiet(globalDir string, cfg *Config, preview, asJSON, quiet bool, out io.Writer) error {
-	allProfiles := cfg.KnownProfiles()
-	cfg.ActiveProfiles = allProfiles
-	report, err := reconcileGlobalActiveProfiles(globalDir, cfg, preview)
+	cfg.ActiveProfiles = cfg.KnownProfiles()
+	report, err := reconcileGlobalActiveProfiles(globalDir, cfg, preview, true)
 	if err != nil {
 		return err
 	}
@@ -773,12 +868,13 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 			src = linkSourceTarget(src)
 
 			if fi, lerr := os.Lstat(dst); lerr == nil {
-				if fi.Mode()&os.ModeSymlink != 0 && symlinkTargetIs(dst, src) {
+				if isLinkOrJunction(fi) && symlinkTargetIs(dst, src) {
 					report.Unchanged++
 					continue
 				}
-				// Do not overwrite user-authored non-symlink directory unless previously managed.
-				if fi.Mode()&os.ModeSymlink == 0 && !previouslyManaged[key] {
+				// Never overwrite a user-authored real directory or regular file,
+				// even if the key was previously listed in .sage-profile-links.
+				if !isLinkOrJunction(fi) {
 					report.Unchanged++
 					continue
 				}
@@ -793,8 +889,7 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 				Target: dst,
 			})
 			if !preview {
-				_ = os.RemoveAll(dst)
-				if err := createLink(src, dst); err != nil {
+				if err := replaceWithLink(src, dst); err != nil {
 					return err
 				}
 			}
@@ -846,11 +941,11 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 		nextManaged = append(nextManaged, key)
 		srcMD = linkSourceTarget(srcMD)
 		if fi, lerr := os.Lstat(dstMD); lerr == nil {
-			if fi.Mode()&os.ModeSymlink != 0 && symlinkTargetIs(dstMD, srcMD) {
+			if isLinkOrJunction(fi) && symlinkTargetIs(dstMD, srcMD) {
 				report.Unchanged++
 				continue
 			}
-			if fi.Mode()&os.ModeSymlink == 0 && !previouslyManaged[key] {
+			if !isLinkOrJunction(fi) {
 				report.Unchanged++
 				continue
 			}
@@ -864,8 +959,7 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 			Target: dstMD,
 		})
 		if !preview {
-			_ = os.RemoveAll(dstMD)
-			if err := createLink(srcMD, dstMD); err != nil {
+			if err := replaceWithLink(srcMD, dstMD); err != nil {
 				return err
 			}
 		}
@@ -886,7 +980,7 @@ func executeLocalProfileUse(globalDir string, globalCfg *Config, localAgentsDir 
 			continue
 		}
 		fi, lerr := os.Lstat(dst)
-		if lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+		if lerr != nil || !isLinkOrJunction(fi) {
 			continue
 		}
 		report.Pruned++
@@ -953,7 +1047,7 @@ func executeLocalProfileClearQuiet(localAgentsDir string, preview, asJSON, quiet
 			continue
 		}
 		fi, lerr := os.Lstat(dst)
-		if lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+		if lerr != nil || !isLinkOrJunction(fi) {
 			continue
 		}
 		report.Pruned++
@@ -989,7 +1083,8 @@ func resolveManagedKeyDestination(absLocalDir, key string) (ResourceKind, string
 		if _, err := validateResourceName(name); err != nil {
 			return "", "", "", err
 		}
-		return KindAgent, name, filepath.Join(absLocalDir, "agents", name+".md"), nil
+		dst, err := containedResourceDestination(absLocalDir, KindAgent, name+".md")
+		return KindAgent, name, dst, err
 	}
 	kind := ResourceKind(kindStr)
 	dst, err := containedResourceDestination(absLocalDir, kind, name)

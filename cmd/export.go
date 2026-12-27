@@ -82,6 +82,19 @@ type exportJSONOutput struct {
 	Count   int               `json:"count"`
 }
 
+// formatExportRemoteCmd renders a remote resource as a portable `sage add`
+// invocation preserving --path and --ref as separate flags.
+func formatExportRemoteCmd(repo, resPath, ref string) string {
+	parts := []string{"sage", "add", shellQuote(redactURL(repo))}
+	if resPath != "" && resPath != "." {
+		parts = append(parts, "--path", shellQuote(resPath))
+	}
+	if ref != "" {
+		parts = append(parts, "--ref", shellQuote(ref))
+	}
+	return strings.Join(parts, " ")
+}
+
 func exportEntries(cfg *Config) []exportJSONEntry {
 	var out []exportJSONEntry
 	emitRemote := func(kind ResourceKind, resources []Resource) {
@@ -90,20 +103,13 @@ func exportEntries(cfg *Config) []exportJSONEntry {
 				continue
 			}
 			redactedRepo := redactURL(r.Repo)
-			src := redactedRepo
-			if r.Path != "" && r.Path != "." {
-				src = strings.TrimRight(src, "/") + "/" + r.Path
-			}
-			if r.Ref != "" {
-				src += "@" + r.Ref
-			}
 			out = append(out, exportJSONEntry{
 				Kind:       kind,
 				Name:       r.Name,
 				Repo:       redactedRepo,
 				Path:       r.Path,
 				Ref:        r.Ref,
-				InstallCmd: fmt.Sprintf("sage add %s", shellQuote(src)),
+				InstallCmd: formatExportRemoteCmd(r.Repo, r.Path, r.Ref),
 			})
 		}
 	}
@@ -163,14 +169,7 @@ func buildExportLines(cfg *Config) []string {
 			if r.Repo == "" {
 				continue
 			}
-			src := redactURL(r.Repo)
-			if r.Path != "" && r.Path != "." {
-				src = strings.TrimRight(src, "/") + "/" + r.Path
-			}
-			if r.Ref != "" {
-				src += "@" + r.Ref
-			}
-			out = append(out, fmt.Sprintf("sage add %s", shellQuote(src)))
+			out = append(out, formatExportRemoteCmd(r.Repo, r.Path, r.Ref))
 		}
 	}
 	emitRemote(cfg.Skills)

@@ -33,8 +33,8 @@ func syncClaudeGlobalSkills(agentsDir, home string) error {
 	}
 	claudeSkills := filepath.Join(claudeDir, "skills")
 	if fi, err := os.Lstat(claudeSkills); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			// Whole-dir symlink already shares ~/.agents/skills; leave untouched.
+		if isLinkOrJunction(fi) {
+			// Whole-dir symlink/junction already shares ~/.agents/skills; leave untouched.
 			return nil
 		}
 		if !fi.IsDir() {
@@ -81,7 +81,7 @@ func syncClaudeGlobalSkills(agentsDir, home string) error {
 			continue
 		}
 		if fi, lerr := os.Lstat(dst); lerr == nil {
-			if fi.Mode()&os.ModeSymlink == 0 {
+			if !isLinkOrJunction(fi) {
 				continue // preserve user-authored directory
 			}
 			if sameSymlinkTarget(dst, src) {
@@ -114,7 +114,7 @@ func syncClaudeGlobalSkills(agentsDir, home string) error {
 		}
 		p := filepath.Join(claudeSkills, name)
 		fi, lerr := os.Lstat(p)
-		if lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+		if lerr != nil || !isLinkOrJunction(fi) {
 			continue
 		}
 		target, rerr := os.Readlink(p)
@@ -149,14 +149,14 @@ func ensureLocalClaudeSkillsBridge(absLocalAgentsDir string) error {
 	wantRel := filepath.Join("..", ".agents", "skills")
 
 	if fi, err := os.Lstat(claudeSkills); err == nil {
-		if fi.Mode()&os.ModeSymlink == 0 {
+		if !isLinkOrJunction(fi) {
 			// User-authored real directory; do not touch.
 			return nil
 		}
-		if tgt, rerr := os.Readlink(claudeSkills); rerr == nil && filepath.Clean(tgt) == filepath.Clean(wantRel) {
+		if sameSymlinkTarget(claudeSkills, skillsSrc) {
 			return ensureLocalClaudeSkillsExclude(absLocalAgentsDir, repoRoot)
 		}
-		return nil // symlink managed by something else
+		return nil // symlink/junction managed by something else
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -192,10 +192,10 @@ func removeLocalClaudeSkillsBridge(absLocalAgentsDir string) {
 	}
 	repoRoot := filepath.Dir(absLocalAgentsDir)
 	claudeSkills := filepath.Join(repoRoot, ".claude", "skills")
+	skillsSrc := filepath.Join(absLocalAgentsDir, "skills")
 	removedBridge := false
-	if fi, err := os.Lstat(claudeSkills); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		wantRel := filepath.Join("..", ".agents", "skills")
-		if tgt, rerr := os.Readlink(claudeSkills); rerr == nil && filepath.Clean(tgt) == filepath.Clean(wantRel) {
+	if fi, err := os.Lstat(claudeSkills); err == nil && isLinkOrJunction(fi) {
+		if sameSymlinkTarget(claudeSkills, skillsSrc) {
 			if err := os.Remove(claudeSkills); err != nil {
 				return // bridge still on disk: keep the exclusion it relies on
 			}
@@ -241,14 +241,13 @@ func anySiblingClaudeSkillsBridge(repoRoot string) bool {
 			}
 		}
 	}
-	wantRel := filepath.Join("..", ".agents", "skills")
 	for _, root := range roots {
 		link := filepath.Join(root, ".claude", "skills")
 		fi, err := os.Lstat(link)
-		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		if err != nil || !isLinkOrJunction(fi) {
 			continue
 		}
-		if tgt, rerr := os.Readlink(link); rerr == nil && filepath.Clean(tgt) == filepath.Clean(wantRel) {
+		if sameSymlinkTarget(link, filepath.Join(root, ".agents", "skills")) {
 			return true
 		}
 	}

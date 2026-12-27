@@ -434,10 +434,11 @@ func TestSparseClonePinsCheckoutConfig(t *testing.T) {
 	if len(lines) != 3 {
 		t.Fatalf("recorded %d git steps, want 3:\n%s", len(lines), raw)
 	}
-	for i, sub := range []string{" clone ", " sparse-checkout set --no-cone skills/wanted", " checkout"} {
+	wantPrefix := strings.Join(gitHardenedConfigArgs, " ") + " "
+	for i, sub := range []string{" clone ", " sparse-checkout set --no-cone -- skills/wanted", " checkout"} {
 		line := lines[i]
-		if !strings.HasPrefix(line, "-c core.autocrlf=false -c core.eol=lf ") {
-			t.Errorf("step %d does not pin the checkout config: %s", i+1, line)
+		if !strings.HasPrefix(line, wantPrefix) {
+			t.Errorf("step %d does not pin the hardened git config: %s", i+1, line)
 		}
 		if !strings.Contains(line, sub) {
 			t.Errorf("step %d = %q, want it to contain %q", i+1, line, sub)
