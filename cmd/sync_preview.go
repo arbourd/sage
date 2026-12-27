@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -81,23 +82,13 @@ func (s syncPlanSummary) Drift() bool {
 // testSwapHook / testCopyFileHook convention used elsewhere in this package.
 var testPreviewClone func(ctx context.Context, repo, ref string) (string, error)
 
-func localPreviewSource(r Resource) (string, string, error) {
-	resolved, err := resolveLocalPath(r.LocalPath)
-	if err != nil {
-		return "", "", err
-	}
-	src := resolved
-	if r.Path != "" && r.Path != "." {
-		src = filepath.Join(resolved, filepath.FromSlash(r.Path))
-	}
-	return resolved, src, nil
-}
-
-func localPreviewStatus(agentsDir string, kind ResourceKind, r Resource, src string) (syncPlanStatus, error) {
+// localPreviewStatus measures how the installed entry for src differs from it.
+// cache may be nil, in which case every lookup is resolved fresh.
+func localPreviewStatus(agentsDir string, kind ResourceKind, r Resource, src string, cache *resourceResolveCache) (syncPlanStatus, error) {
 	if _, err := os.Stat(src); err != nil {
 		return "", fmt.Errorf("local source not found: %w", err)
 	}
-	dest, err := containedResourceDestination(agentsDir, kind, r.Name)
+	dest, err := cache.dest(agentsDir, kind, r.Name)
 	if err != nil {
 		return "", err
 	}
@@ -105,6 +96,7 @@ func localPreviewStatus(agentsDir string, kind ResourceKind, r Resource, src str
 	if kind == KindMemory {
 		candidates = append(candidates, dest+".md")
 	}
+	cleanSrc := filepath.Clean(src)
 	for _, cand := range candidates {
 		fi, err := os.Lstat(cand)
 		if os.IsNotExist(err) {
@@ -113,7 +105,7 @@ func localPreviewStatus(agentsDir string, kind ResourceKind, r Resource, src str
 		if err != nil {
 			return "", err
 		}
-		if fi.Mode()&os.ModeSymlink == 0 {
+		if !isLinkOrJunction(fi) {
 			if kind == KindSkill && fi.IsDir() {
 				if ok, _ := isLocalMirroredSkillInstallManagedBySage(cand); ok {
 					return syncPlanLive, nil
@@ -121,19 +113,23 @@ func localPreviewStatus(agentsDir string, kind ResourceKind, r Resource, src str
 			}
 			return "", fmt.Errorf("destination exists as file or directory, not symlink: %s", cand)
 		}
+		target, rerr := os.Readlink(cand)
+		if rerr == nil && filepath.IsAbs(target) && target == src {
+			// src was already statted above; cand holds the exact same raw absolute path.
+			return syncPlanLive, nil
+		}
 		if _, err := os.Stat(cand); err != nil {
 			if os.IsNotExist(err) {
 				return "", fmt.Errorf("broken symlink at %s", cand)
 			}
 			return "", err
 		}
-		target, err := os.Readlink(cand)
-		if err == nil {
+		if rerr == nil {
 			absTarget := target
 			if !filepath.IsAbs(target) {
 				absTarget = filepath.Join(filepath.Dir(cand), target)
 			}
-			if filepath.Clean(absTarget) != filepath.Clean(src) {
+			if filepath.Clean(absTarget) != cleanSrc {
 				return syncPlanChanged, nil
 			}
 		}
@@ -176,7 +172,7 @@ func profileActivationDrift(agentsDir string, cfg *Config) map[resourceKey]bool 
 	if samePath(syncInstallRoot(agentsDir, cfg), agentsDir) {
 		return nil
 	}
-	_, actions := planProfileActivation(agentsDir, cfg)
+	_, actions := planProfileActivation(agentsDir, cfg, false)
 	drift := make(map[resourceKey]bool, len(actions))
 	for _, a := range actions {
 		drift[resourceKey{kind: a.Kind, name: a.Name}] = true
@@ -211,6 +207,7 @@ func buildSyncPlanContext(ctx context.Context, agentsDir string, cfg *Config, fi
 	// and then adjusted for the derived active tree. One plan, two consumers.
 	installRoot := syncInstallRoot(agentsDir, cfg)
 	activationDrift := profileActivationDrift(agentsDir, cfg)
+	cache := newResourceResolveCache()
 
 	keep := func(r Resource) bool {
 		for _, f := range filters {
@@ -236,13 +233,17 @@ func buildSyncPlanContext(ctx context.Context, agentsDir string, cfg *Config, fi
 				continue
 			}
 			if r.LocalPath != "" {
-				_, src, rerr := localPreviewSource(r)
+				resolved, rerr := cache.local(r.LocalPath)
 				if rerr != nil {
 					entries = append(entries, syncPlanEntry{Kind: kind, Name: r.Name, Source: r.LocalPath, Err: rerr})
 					summary.Failed++
 					continue
 				}
-				status, serr := localPreviewStatus(installRoot, kind, r, src)
+				src := resolved
+				if r.Path != "" && r.Path != "." {
+					src = filepath.Join(resolved, filepath.FromSlash(r.Path))
+				}
+				status, serr := localPreviewStatus(installRoot, kind, r, src, cache)
 				if serr != nil {
 					entries = append(entries, syncPlanEntry{Kind: kind, Name: r.Name, Source: r.LocalPath, Err: serr})
 					summary.Failed++
@@ -376,11 +377,11 @@ func compareRemoteResource(agentsDir string, kind ResourceKind, r Resource, tmpD
 // compareInstalledToSource recursively compares an installed destination
 // subtree against the source subtree it was installed from.
 //
-//   - dest absent            -> new
-//   - dest is a symlink      -> live (a local install is live by construction)
-//   - source and dest differ -> changed (source-only files or per-file hash/mode)
+//   - dest absent                   -> new
+//   - dest is a symlink or junction -> changed (remote resources are real copies)
+//   - source and dest differ        -> changed (source-only files or per-file hash/mode)
 //   - dest has files the source lacks (and nothing else differs) -> removed
-//   - otherwise              -> identical
+//   - otherwise                     -> identical
 //
 // kind decides whether the source fingerprint needs the install path's skill
 // manifest repair applied first: install rewrites an invalid frontmatter name,
@@ -392,8 +393,8 @@ func compareInstalledToSource(srcPath, dstPath string, kind ResourceKind) (syncP
 	} else if err != nil {
 		return "", err
 	}
-	if dstInfo.Mode()&os.ModeSymlink != 0 {
-		return syncPlanLive, nil
+	if isLinkOrJunction(dstInfo) {
+		return syncPlanChanged, nil
 	}
 
 	srcFiles, err := scanResourceFiles(srcPath)
@@ -417,7 +418,17 @@ func compareInstalledToSource(srcPath, dstPath string, kind ResourceKind) (syncP
 			changed = true
 			continue
 		}
-		if sf.hash != df.hash || sf.mode != df.mode {
+		modeDiff := false
+		if runtime.GOOS != "windows" {
+			// Match copyFileContext's mode mask (&^ 0o022, fallback fileMode) so
+			// umask 0002 checkouts do not report permanent permission drift.
+			wantMode := sf.mode &^ 0o022
+			if wantMode == 0 {
+				wantMode = fileMode
+			}
+			modeDiff = wantMode != df.mode
+		}
+		if sf.hash != df.hash || modeDiff {
 			changed = true
 		}
 	}

@@ -29,8 +29,8 @@ func TestBuildExportLines(t *testing.T) {
 		if len(got) != 1 {
 			t.Fatalf("got %d lines, want 1: %v", len(got), got)
 		}
-		if got[0] != "sage add https://github.com/spf13/go-skills/cobra-viper@v1.2.3" {
-			t.Errorf("got %q, want sage add with repo/path@ref", got[0])
+		if got[0] != "sage add https://github.com/spf13/go-skills --path cobra-viper --ref v1.2.3" {
+			t.Errorf("got %q, want sage add with --path and --ref", got[0])
 		}
 	})
 
@@ -156,7 +156,7 @@ func TestExportCommand(t *testing.T) {
 		if err != nil {
 			t.Fatalf("export: %v", err)
 		}
-		if !strings.Contains(out, "sage add https://github.com/owner/repo/remote-b@v2") {
+		if !strings.Contains(out, "sage add https://github.com/owner/repo --path remote-b --ref v2") {
 			t.Errorf("missing remote line in %q", out)
 		}
 		if !strings.Contains(out, "sage add /tmp/case-local") {
@@ -209,8 +209,8 @@ func TestExportJSON(t *testing.T) {
 			t.Fatalf("entries = %d, want 2", len(entries))
 		}
 		// install_cmd must be a valid sage add line
-		if entries[0].InstallCmd != "sage add https://github.com/owner/repo/remote-b@v2" {
-			t.Errorf("install_cmd[0] = %q, want remote", entries[0].InstallCmd)
+		if entries[0].InstallCmd != "sage add https://github.com/owner/repo --path remote-b --ref v2" {
+			t.Errorf("install_cmd[0] = %q, want remote with --path and --ref", entries[0].InstallCmd)
 		}
 		if entries[1].InstallCmd != "sage add /tmp/case-local" {
 			t.Errorf("install_cmd[1] = %q, want local", entries[1].InstallCmd)

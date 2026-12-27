@@ -80,10 +80,11 @@ func moduleRoot() string {
 // env is one isolated machine: a home directory, a scratch directory for
 // sources, and a working directory for the CLI process.
 type env struct {
-	t    *testing.T
-	home string
-	root string
-	work string
+	t       *testing.T
+	home    string
+	root    string
+	work    string
+	runtime string
 }
 
 func newEnv(t *testing.T) *env {
@@ -91,15 +92,19 @@ func newEnv(t *testing.T) *env {
 
 	base := t.TempDir()
 	e := &env{
-		t:    t,
-		home: filepath.Join(base, "home"),
-		root: filepath.Join(base, "src"),
-		work: filepath.Join(base, "work"),
+		t:       t,
+		home:    filepath.Join(base, "home"),
+		root:    filepath.Join(base, "src"),
+		work:    filepath.Join(base, "work"),
+		runtime: filepath.Join(base, "runtime"),
 	}
 	for _, dir := range []string{e.home, e.root, e.work} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.MkdirAll(e.runtime, 0o700); err != nil {
+		t.Fatal(err)
 	}
 
 	// Everything below assumes the CLI resolves its home from this environment.
@@ -196,10 +201,13 @@ func (e *env) sageIn(dir string, args ...string) result {
 
 	cmd := exec.Command(cliPath, args...)
 	cmd.Dir = dir
-	cmd.Env = append(environWithout("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GITHUB_TOKEN", "GH_TOKEN", "GIT_ASKPASS"),
+	cmd.Env = append(environWithout("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "LOCALAPPDATA", "GITHUB_TOKEN", "GH_TOKEN", "GIT_ASKPASS"),
 		"HOME="+e.home,
 		"USERPROFILE="+e.home,
 		"XDG_CONFIG_HOME="+filepath.Join(e.home, ".config"),
+		"XDG_RUNTIME_DIR="+e.runtime,
+		"XDG_CACHE_HOME="+filepath.Join(filepath.Dir(e.home), "cache"),
+		"LOCALAPPDATA="+filepath.Join(filepath.Dir(e.home), "localappdata"),
 	)
 
 	var stdout, stderr bytes.Buffer
@@ -338,6 +346,14 @@ func treeHash(t *testing.T, root string) string {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
+
+		// Advisory lock files live in the user cache dir; on darwin that is
+		// Library/Caches under HOME, so skip the cache trees' top-level dirs
+		// (and their ancestors) rather than treating their creation as tree
+		// mutation.
+		if d.IsDir() && (rel == "Library" || rel == ".cache") {
+			return filepath.SkipDir
+		}
 
 		info, err := os.Lstat(path)
 		if err != nil {

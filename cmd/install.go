@@ -46,6 +46,7 @@ var (
 	testSwapHook     func(stage, dest string) error
 	testRepairHook   func(stage string) error
 	symlinkFn        = os.Symlink
+	junctionFn       = createDirJunction
 )
 
 // Commit finalizes the update on this root by removing backup and staging paths.
@@ -152,6 +153,10 @@ func recoverAbandonedInRoots(agentsDir string) error {
 				continue
 			}
 			seenDirs[kindDir] = true
+
+			if err := checkNoSymlinkAncestors(root, filepath.Join(kindDir, "x")); err != nil {
+				continue
+			}
 
 			entries, err := os.ReadDir(kindDir)
 			if err != nil {
@@ -310,7 +315,7 @@ func syncResourceFromDirContext(ctx context.Context, agentsDir string, kind Reso
 
 		var hadDest bool
 		if fi, err := os.Lstat(dest); err == nil {
-			if fi.Mode()&os.ModeSymlink == 0 {
+			if !isLinkOrJunction(fi) {
 				if info.IsDir() && !fi.IsDir() {
 					_ = rollbackAll(txns)
 					if tr := firstCollisionTracker(tracker); tr != nil {
@@ -699,7 +704,7 @@ func existingDestinationError(kind ResourceKind, dst string) error {
 func linkPath(src, dst string, kind ResourceKind) error {
 	fi, err := os.Lstat(dst)
 	if err == nil {
-		if fi.Mode()&os.ModeSymlink == 0 {
+		if !isLinkOrJunction(fi) {
 			return existingDestinationError(kind, dst)
 		}
 		if err := os.Remove(dst); err != nil {
@@ -728,17 +733,19 @@ func linkPath(src, dst string, kind ResourceKind) error {
 //     to .sage-backup, linking to the new local path, and retaining the backup
 //     until caller commits. Rollback restores the prior symlink.
 func syncLocalResource(agentsDir string, kind ResourceKind, r Resource, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
-	return syncLocalResourceContext(context.Background(), agentsDir, kind, r, os.Stderr, tracker...)
+	return syncLocalResourceContext(context.Background(), agentsDir, kind, r, os.Stderr, nil, tracker...)
 }
 
-func syncLocalResourceContext(ctx context.Context, agentsDir string, kind ResourceKind, r Resource, errOut io.Writer, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
+// syncLocalResourceContext installs one locally-sourced resource. cache may be
+// nil, in which case every lookup is resolved fresh.
+func syncLocalResourceContext(ctx context.Context, agentsDir string, kind ResourceKind, r Resource, errOut io.Writer, cache *resourceResolveCache, tracker ...*skillManifestCollisionTracker) ([]installTxn, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	resolvedLocal, err := resolveLocalPath(r.LocalPath)
+	resolvedLocal, err := cache.local(r.LocalPath)
 	if err != nil {
 		return nil, fmt.Errorf("local source %q: %w", r.LocalPath, err)
 	}
@@ -784,7 +791,7 @@ func syncLocalResourceContext(ctx context.Context, agentsDir string, kind Resour
 				}
 				return nil, err
 			}
-			dst, err := containedResourceDestination(root, kind, r.Name)
+			dst, err := cache.dest(root, kind, r.Name)
 			if err != nil {
 				if firstErr == nil {
 					firstErr = err
@@ -804,7 +811,7 @@ func syncLocalResourceContext(ctx context.Context, agentsDir string, kind Resour
 			_ = os.RemoveAll(staging)
 
 			if fi, err := os.Lstat(dst); err == nil {
-				if fi.Mode()&os.ModeSymlink == 0 {
+				if !isLinkOrJunction(fi) {
 					if !fi.IsDir() {
 						if firstErr == nil {
 							firstErr = existingDestinationError(kind, dst)
@@ -930,7 +937,7 @@ func syncLocalResourceContext(ctx context.Context, agentsDir string, kind Resour
 				_ = rollbackAll(txns)
 				return nil, err
 			}
-			dst, err := containedResourceDestination(root, kind, r.Name)
+			dst, err := cache.dest(root, kind, r.Name)
 			if err != nil {
 				if firstErr == nil {
 					firstErr = err
@@ -948,7 +955,7 @@ func syncLocalResourceContext(ctx context.Context, agentsDir string, kind Resour
 			var replacedManagedMirror bool
 			backup := dst + ".sage-backup"
 			if fi, err := os.Lstat(dst); err == nil {
-				if fi.Mode()&os.ModeSymlink == 0 {
+				if !isLinkOrJunction(fi) {
 					if kind == KindSkill && fi.IsDir() {
 						managed, merr := hasLocalMirroredSkillInstallMarker(dst, src)
 						if merr != nil {
@@ -1091,7 +1098,7 @@ func managedDestinations(agentsDir string, kind ResourceKind, r Resource) (manag
 				}
 				return nil, nil, fmt.Errorf("checking %s: %w", candidate, lerr)
 			}
-			if r.LocalPath != "" && fi.Mode()&os.ModeSymlink == 0 {
+			if r.LocalPath != "" && !isLinkOrJunction(fi) {
 				if kind == KindSkill && fi.IsDir() {
 					managedBySage, err := isLocalMirroredSkillInstallManagedBySage(candidate)
 					if err == nil && managedBySage {

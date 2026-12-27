@@ -1,12 +1,15 @@
 package cmd
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/spf13/pathologize"
 )
 
 func TestValidateResourceName(t *testing.T) {
@@ -128,6 +131,104 @@ func TestCanonicalResourceNameCollision(t *testing.T) {
 				t.Errorf("expected collision between %q (canonical: %q) and %q (canonical: %q)", tt.a, ca, tt.b, cb)
 			}
 		})
+	}
+}
+
+// TestIsTriviallyCleanPortableNameParity pins the fast-path contract: every
+// name the predicate accepts must survive pathologize.Clean unchanged, so the
+// predicate can only ever skip work, never change a result.
+func TestIsTriviallyCleanPortableNameParity(t *testing.T) {
+	check := func(s string) {
+		t.Helper()
+		if !isTriviallyCleanPortableName(s) {
+			return
+		}
+		if got := pathologize.Clean(s); got != s {
+			t.Errorf("isTriviallyCleanPortableName(%q) = true, but pathologize.Clean gives %q", s, got)
+		}
+		if _, err := validateResourceName(s); err != nil {
+			t.Errorf("validateResourceName(%q) rejected an accepted name: %v", s, err)
+		}
+	}
+
+	// Boundaries of the accepted 5..255-byte window, and lengths beyond it.
+	for n := range 301 {
+		check(strings.Repeat("a", n))
+		check("a" + strings.Repeat("B", n))
+		check(strings.Repeat("-", n))
+		check(strings.Repeat("9", n) + "_Z")
+	}
+
+	// Every ASCII byte, alone and inside an otherwise-clean name: the second
+	// form covers the 5+ byte window where a lone byte cannot reach it.
+	for b := range 128 {
+		check(string(rune(b)))
+		check("abc" + string(rune(b)) + "xyz")
+	}
+
+	// Reserved device names in every casing, with suffixes, extensions, and
+	// dots: the accepted set has to exclude every one of them.
+	reserved := []string{
+		"CON", "PRN", "AUX", "NUL",
+		"CLOCK$", "CONFIG$", "SCREEN$", "$IDLE$",
+		"$Mft", "$MftMirr", "$LogFile", "$Volume", "$AttrDef", "$Bitmap",
+		"$Boot", "$BadClus", "$Secure", "$Upcase", "$Extend", "$Quota",
+		"$ObjId", "$Reparse", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+	}
+	for i := range 10 {
+		reserved = append(reserved, fmt.Sprintf("COM%d", i), fmt.Sprintf("LPT%d", i))
+	}
+	for _, base := range reserved {
+		variants := []string{base, strings.ToLower(base), strings.ToUpper(base)}
+		if len(base) > 1 {
+			variants = append(variants, strings.ToLower(base[:1])+strings.ToUpper(base[1:]))
+		}
+		for _, variant := range variants {
+			check(variant)
+			for _, affix := range []string{" ", ".", "..", ".txt", " .txt", "-1", "_", "x", "1234"} {
+				check(variant + affix)
+				check(affix + variant)
+			}
+		}
+	}
+
+	// Leading and trailing dots, spaces, and dashes around clean cores.
+	for _, core := range []string{"skill", "MY_SKILL", "agent-007", "a1234"} {
+		for _, affix := range []string{"", ".", "..", " ", "  ", "-", "--", ".-", " -. "} {
+			check(affix + core)
+			check(core + affix)
+			check(affix + core + affix)
+		}
+	}
+
+	// Non-ASCII and invalid UTF-8: Clean rewrites or replaces both.
+	for _, s := range []string{
+		"café-skill", "日本語skill", "skill-✗", strings.Repeat("é", 20),
+		"\xff\xfe-skill", "skill\x00", "ＳＫＩＬＬ", "Ⅻ-skill", "skill\u00a0",
+	} {
+		check(s)
+	}
+
+	// Exact boundary expectations, so a predicate that silently widens or
+	// narrows fails instead of only losing (or gaining) speed.
+	for _, tc := range []struct {
+		input string
+		fast  bool
+	}{
+		{"abcd", false},
+		{"abcde", true},
+		{strings.Repeat("a", 255), true},
+		{strings.Repeat("a", 256), false},
+		{"CON", false},
+		{"CON_", false},
+		{"clock$", false},
+		{"task.v1", false},
+		{"café", false},
+		{"MY_SKILL", true},
+	} {
+		if got := isTriviallyCleanPortableName(tc.input); got != tc.fast {
+			t.Errorf("isTriviallyCleanPortableName(%q) = %v, want %v", tc.input, got, tc.fast)
+		}
 	}
 }
 
@@ -505,5 +606,116 @@ func TestMemoriesRemoveKeepsUserAuthoredDotMdCompanion(t *testing.T) {
 	}
 	if _, err := os.Lstat(base); !os.IsNotExist(err) {
 		t.Fatalf("expected the Sage-managed symlink to be removed (err=%v)", err)
+	}
+}
+
+func TestKindRootCacheRejectsLeafContainmentEscapes(t *testing.T) {
+	root := t.TempDir()
+	skillsDir := filepath.Join(root, "skills")
+	if err := os.MkdirAll(skillsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(skillsDir, "safe-skill"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	symlinks := map[string]string{
+		"link-dot":    ".",
+		"link-dotdot": "..",
+		"link-root":   string(filepath.Separator),
+		"link-self":   "link-self",
+		"loop-a":      "loop-b",
+		"loop-b":      "loop-a",
+	}
+	for name, target := range symlinks {
+		if err := os.Symlink(target, filepath.Join(skillsDir, name)); err != nil {
+			t.Skipf("symlink creation not supported: %v", err)
+		}
+	}
+
+	cache := make(kindRootCache)
+	// Warm cache with a legitimate entry first.
+	if got, err := cache.dest(root, KindSkill, "safe-skill"); err != nil {
+		t.Fatalf("warm cache failed: %v", err)
+	} else if want, werr := containedResourceDestination(root, KindSkill, "safe-skill"); werr != nil || got != want {
+		t.Fatalf("warm cache got (%q, %v), want (%q, %v)", got, err, want, werr)
+	}
+
+	for name := range symlinks {
+		t.Run(name, func(t *testing.T) {
+			wantDest, wantErr := containedResourceDestination(root, KindSkill, name)
+			gotDest, gotErr := cache.dest(root, KindSkill, name)
+			if wantErr == nil {
+				t.Fatalf("expected containedResourceDestination(%q) to fail, got %q", name, wantDest)
+			}
+			if gotErr == nil {
+				t.Fatalf("kindRootCache.dest(%q) succeeded with %q, want error %v", name, gotDest, wantErr)
+			}
+			if gotErr.Error() != wantErr.Error() {
+				t.Fatalf("kindRootCache.dest(%q) error = %q, want %q", name, gotErr.Error(), wantErr.Error())
+			}
+		})
+	}
+
+	// Ensure a cached source resolution cannot treat link-dot as a source dir.
+	if src, err := resolveCatalogResourceSource(root, KindSkill, Resource{Name: "link-dot"}, &resourceResolveCache{roots: cache}); err == nil {
+		t.Fatalf("resolveCatalogResourceSource(link-dot) succeeded with %q, want error", src)
+	}
+
+	// Ensure a kind directory replaced by a symlink mid-pass is still rejected.
+	swapRoot := t.TempDir()
+	swapCache := make(kindRootCache)
+	if _, err := swapCache.dest(swapRoot, KindSkill, "safe-skill"); err != nil {
+		t.Fatalf("initial swapRoot cache warm failed: %v", err)
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(swapRoot, "skills")); err != nil {
+		t.Skipf("symlink creation not supported: %v", err)
+	}
+	if dest, err := swapCache.dest(swapRoot, KindSkill, "next-skill"); err == nil {
+		t.Fatalf("kindRootCache.dest succeeded with %q after kind root became a symlink", dest)
+	} else if !strings.Contains(err.Error(), "symbolic link or reparse point") {
+		t.Fatalf("unexpected error after kind root symlink swap: %v", err)
+	}
+}
+
+// TestResourceResolveCacheNilMaps pins lazy map initialization: a cache built as
+// a zero value or as a partial literal (only some maps set) must survive its
+// first write on every memoized path instead of panicking on a nil map.
+func TestResourceResolveCacheNilMaps(t *testing.T) {
+	root := t.TempDir()
+	local := t.TempDir()
+	src := filepath.Join(local, "skill-dir")
+	if err := os.Mkdir(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	caches := map[string]*resourceResolveCache{
+		"zero value": {},
+		"roots only": {roots: make(kindRootCache)},
+		"local roots only": {
+			localRoots:  make(map[string]string),
+			linkParents: make(map[string]string),
+		},
+	}
+	for label, cache := range caches {
+		t.Run(label, func(t *testing.T) {
+			wantDest, werr := containedResourceDestination(root, KindSkill, "safe-skill")
+			gotDest, gerr := cache.dest(root, KindSkill, "safe-skill")
+			if gerr != nil || werr != nil || gotDest != wantDest {
+				t.Fatalf("dest = (%q, %v), want (%q, %v)", gotDest, gerr, wantDest, werr)
+			}
+			wantLocal, lerr := resolveLocalPath(local)
+			gotLocal, gerr := cache.local(local)
+			if gerr != nil || lerr != nil || gotLocal != wantLocal {
+				t.Fatalf("local = (%q, %v), want (%q, %v)", gotLocal, gerr, wantLocal, lerr)
+			}
+			if got, want := linkSourceTarget(src, cache), linkSourceTarget(src, nil); got != want {
+				t.Fatalf("linkSourceTarget = %q, want %q", got, want)
+			}
+			if cache.roots == nil || cache.localRoots == nil {
+				t.Fatalf("cache maps not initialized: roots=%v localRoots=%v", cache.roots, cache.localRoots)
+			}
+		})
 	}
 }

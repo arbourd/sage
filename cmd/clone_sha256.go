@@ -151,9 +151,11 @@ func resolveLatestTagSHA256(ctx context.Context, repo string) (string, error) {
 	return "", usageErrorf("cannot pick the latest tag of SHA-256 repository %s: no tag is a semantic version; pass a ref instead", redactURL(repo))
 }
 
-// runGitCLI runs one non-interactive git step and returns its stdout.
+// runGitCLI runs one non-interactive git step with the hardened config and
+// returns its stdout.
 func runGitCLI(ctx context.Context, gitBin, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, gitBin, args...)
+	hardened := append(append([]string(nil), gitHardenedConfigArgs...), args...)
+	cmd := exec.CommandContext(ctx, gitBin, hardened...)
 	cmd.Dir = dir
 	isolateGitProcess(cmd)
 	cmd.Env = gitCLIEnv()

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -101,5 +102,34 @@ func TestResolveLatestTagSHA256(t *testing.T) {
 	}
 	if got != "v1.2.0" {
 		t.Errorf("resolveLatestTag = %q, want v1.2.0", got)
+	}
+}
+
+// TestCloneSHA256CommitHardensGitConfig proves every step of a pinned-commit
+// clone runs with the same hardened config as the other system-git clones.
+func TestCloneSHA256CommitHardensGitConfig(t *testing.T) {
+	isolatedTmpDir(t)
+	gitBin, audit := sparseStepStub(t, "")
+	useGitStub(t, gitBin)
+
+	dir, err := cloneSHA256CommitWithGitCLI(context.Background(), "https://example.invalid/repo.git", strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatalf("cloneSHA256CommitWithGitCLI: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	raw, err := os.ReadFile(audit)
+	if err != nil {
+		t.Fatalf("reading git argv: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("recorded %d git steps, want 3:\n%s", len(lines), raw)
+	}
+	wantPrefix := strings.Join(gitHardenedConfigArgs, " ") + " "
+	for i, line := range lines {
+		if !strings.HasPrefix(line, wantPrefix) {
+			t.Errorf("step %d does not pin the hardened git config: %s", i+1, line)
+		}
 	}
 }

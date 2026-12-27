@@ -11,10 +11,11 @@ import (
 
 // removePlan is one row of the remove preview report.
 type removePlan struct {
-	Kind   ResourceKind `json:"kind"`
-	Name   string       `json:"name"`
-	Source string       `json:"source"`
-	Dests  []string     `json:"dests"`
+	Kind    ResourceKind `json:"kind"`
+	Name    string       `json:"name"`
+	Source  string       `json:"source"`
+	Dests   []string     `json:"dests"`
+	Skipped []string     `json:"skipped,omitempty"`
 }
 
 // removePlanOutput is the stable machine-readable shape of
@@ -52,17 +53,19 @@ func buildRemovePlan(agentsDir string, cfg *Config, kind ResourceKind, name stri
 	if err != nil {
 		return removePlan{}, err
 	}
-	dests = append(dests, skipped...)
-	return removePlan{Kind: kind, Name: tracked.Name, Source: source, Dests: dests}, nil
+	return removePlan{Kind: kind, Name: tracked.Name, Source: source, Dests: dests, Skipped: skipped}, nil
 }
 
 func printRemovePreviewTo(out io.Writer, plan removePlan) {
 	_, _ = fmt.Fprintf(out, "Would remove %s %q (source: %s)\n", plan.Kind, plan.Name, plan.Source)
-	if len(plan.Dests) == 0 {
+	if len(plan.Dests) == 0 && len(plan.Skipped) == 0 {
 		_, _ = fmt.Fprintln(out, "  (no filesystem destinations found)")
 	} else {
 		for _, d := range plan.Dests {
 			_, _ = fmt.Fprintf(out, "  would remove %s\n", d)
+		}
+		for _, s := range plan.Skipped {
+			_, _ = fmt.Fprintf(out, "  would leave in place (not managed by Sage) %s\n", s)
 		}
 	}
 	_, _ = fmt.Fprintf(out, "Would remove %d resource(s) from manifest. Preview only - nothing changed.\n", 1)

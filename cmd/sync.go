@@ -354,11 +354,6 @@ func runSync(ctx context.Context, root *rootOptions, args []string, preview, pre
 	// run. A killed sync leaves its temp clone behind, and a real run reclaims
 	// those from earlier runs before starting new ones; preview stays read-only.
 	sparseFallbackLog = root.infof
-	if !preview {
-		if n := sweepStaleClones(os.TempDir(), time.Now()); n > 0 {
-			root.verbosef("reclaimed %d leftover clone directories\n", n)
-		}
-	}
 	cfg, err := LoadConfig(root.agentsDir)
 	if err != nil {
 		return err
@@ -369,19 +364,43 @@ func runSync(ctx context.Context, root *rootOptions, args []string, preview, pre
 		return err
 	}
 
+	locked := false
 	total := len(cfg.Skills) + len(cfg.Agents) + len(cfg.Tasks) + len(cfg.Memories)
 	if total == 0 {
 		if len(cfg.ActiveProfiles) > 0 && !isGlobalAgentsDir(root.agentsDir) {
-			return runLocalProfileSync(root, root.agentsDir, cfg, preview, previewJSON)
+			if preview {
+				return runLocalProfileSync(root, root.agentsDir, cfg, preview, previewJSON)
+			}
+			unlock, lerr := acquireAndRecover(root, root.agentsDir)
+			if lerr != nil {
+				return lerr
+			}
+			defer unlock()
+			locked = true
+			// Reload under the lock so concurrent manifest updates are not missed.
+			cfg, err = LoadConfig(root.agentsDir)
+			if err != nil {
+				return err
+			}
+			selector, err = compileSelectors(args, cfg)
+			if err != nil {
+				return err
+			}
+			total = len(cfg.Skills) + len(cfg.Agents) + len(cfg.Tasks) + len(cfg.Memories)
+			if total == 0 && len(cfg.ActiveProfiles) > 0 && !isGlobalAgentsDir(root.agentsDir) {
+				return runLocalProfileSync(root, root.agentsDir, cfg, preview, previewJSON)
+			}
 		}
-		if preview && previewJSON {
-			printSyncPlanJSONTo(root.stdout(), nil, syncPlanSummary{})
+		if total == 0 {
+			if preview && previewJSON {
+				printSyncPlanJSONTo(root.stdout(), nil, syncPlanSummary{})
+				return nil
+			}
+			root.infoln("No resources in manifest. Use 'sage add' to add one.")
+			root.infoln()
+			root.infoln(emptyOnboardingHint())
 			return nil
 		}
-		root.infoln("No resources in manifest. Use 'sage add' to add one.")
-		root.infoln()
-		root.infoln(emptyOnboardingHint())
-		return nil
 	}
 
 	if preview {
@@ -389,6 +408,26 @@ func runSync(ctx context.Context, root *rootOptions, args []string, preview, pre
 			return runSyncPreviewContext(ctx, root.stdout(), root.stdoutColor(), root.agentsDir, cfg, previewJSON)
 		}
 		return runSyncPreviewContext(ctx, root.stdout(), root.stdoutColor(), root.agentsDir, cfg, previewJSON, selector.matches)
+	}
+
+	if !locked {
+		unlock, lerr := acquireAndRecover(root, root.agentsDir)
+		if lerr != nil {
+			return lerr
+		}
+		defer unlock()
+		// Reload under the lock so concurrent mutations never race on a stale manifest.
+		cfg, err = LoadConfig(root.agentsDir)
+		if err != nil {
+			return err
+		}
+		selector, err = compileSelectors(args, cfg)
+		if err != nil {
+			return err
+		}
+	}
+	if n := sweepStaleClones(os.TempDir(), time.Now()); n > 0 {
+		root.verbosef("reclaimed %d leftover clone directories\n", n)
 	}
 
 	var failed int
@@ -479,7 +518,7 @@ func runSync(ctx context.Context, root *rootOptions, args []string, preview, pre
 				return err
 			}
 			root.infof("  Linking %s %q ...\n", e.kind, e.res.Name)
-			txns, err := syncLocalResourceContext(ctx, syncTargetDir, e.kind, e.res, root.stderr(), tracker)
+			txns, err := syncLocalResourceContext(ctx, syncTargetDir, e.kind, e.res, root.stderr(), nil, tracker)
 			if err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					_ = rollbackAll(txns)
@@ -598,7 +637,7 @@ func runSync(ctx context.Context, root *rootOptions, args []string, preview, pre
 				_, _ = cfg.RemoveResource(b.Kind, name)
 			}
 			root.infof("  New %s %q found, linking ...\n", b.Kind, name)
-			txns, err := syncLocalResourceContext(ctx, syncTargetDir, b.Kind, r, root.stderr(), tracker)
+			txns, err := syncLocalResourceContext(ctx, syncTargetDir, b.Kind, r, root.stderr(), nil, tracker)
 			if err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					_ = rollbackAll(txns)
@@ -677,7 +716,7 @@ func runSync(ctx context.Context, root *rootOptions, args []string, preview, pre
 	// inactive entries sync just installed and leave --preview reporting them
 	// as drift forever. `sage profile use` owns project-local activation.
 	if len(cfg.ActiveProfiles) > 0 && isGlobalAgentsDir(root.agentsDir) {
-		if _, err := reconcileGlobalActiveProfiles(root.agentsDir, cfg, false); err != nil {
+		if _, err := reconcileGlobalActiveProfiles(root.agentsDir, cfg, false, false); err != nil {
 			root.warnf("✗ reconciling active profiles: %s\n", err)
 			failed++
 		}

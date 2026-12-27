@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -91,6 +93,13 @@ func (o *addOptions) run(ctx context.Context, args []string) error {
 		if o.latestTag {
 			return usageErrorf("--latest-tag requires a remote repository, not a local path")
 		}
+		if !o.preview {
+			unlock, lerr := acquireAndRecover(o.root, o.root.agentsDir)
+			if lerr != nil {
+				return lerr
+			}
+			defer unlock()
+		}
 		return o.addLocalSource(ctx, arg)
 	}
 
@@ -127,8 +136,8 @@ func (o *addOptions) run(ctx context.Context, args []string) error {
 		return err
 	}
 
-	if resPath != "" {
-		if o.preview {
+	if o.preview {
+		if resPath != "" {
 			plans, err := o.planSingleRepo(repo, resPath, tmpDir)
 			if err != nil {
 				return err
@@ -136,10 +145,6 @@ func (o *addOptions) run(ctx context.Context, args []string) error {
 			o.printAddPreview(cfg, plans, repo, ref)
 			return nil
 		}
-		return o.addSinglePath(ctx, cfg, repo, ref, resPath, tmpDir)
-	}
-
-	if o.preview {
 		_, plans, err := o.planAllRepo(repo, tmpDir)
 		if err != nil {
 			return err
@@ -148,6 +153,18 @@ func (o *addOptions) run(ctx context.Context, args []string) error {
 		return nil
 	}
 
+	unlock, lerr := acquireAndRecover(o.root, o.root.agentsDir)
+	if lerr != nil {
+		return lerr
+	}
+	defer unlock()
+	cfg, err = LoadConfig(o.root.agentsDir)
+	if err != nil {
+		return err
+	}
+	if resPath != "" {
+		return o.addSinglePath(ctx, cfg, repo, ref, resPath, tmpDir)
+	}
 	return o.addAllKinds(ctx, cfg, repo, ref, tmpDir)
 }
 
@@ -485,16 +502,25 @@ func installBatch(ctx context.Context, root *rootOptions, cfg *Config, items []b
 		}
 		name := b.Resource.Name
 		r := b.Resource
-		if _, err := validateResourceName(name); err != nil {
+		validName, err := validateResourceName(name)
+		if err != nil {
 			_ = flushPending()
 			return err
 		}
-		key := canonicalResourceName(name)
+		key := strings.ToLower(validName)
 		if err := checkCollisionAgainst(idx[key], b.Kind, r); err != nil {
 			_ = flushPending()
 			return err
 		}
-		previous, hadPrevious := findConfigResource(cfg, b.Kind, name)
+		var previous Resource
+		var hadPrevious bool
+		for _, entry := range idx[key] {
+			if entry.kind == b.Kind && entry.resource.Name == name {
+				previous = entry.resource
+				hadPrevious = true
+				break
+			}
+		}
 		restore := func() {
 			if hadPrevious {
 				_ = cfg.addResourceValidated(b.Kind, previous)
@@ -517,7 +543,7 @@ func installBatch(ctx context.Context, root *rootOptions, cfg *Config, items []b
 			_ = flushPending()
 			return fmt.Errorf("sync failed for %q: %w", name, err)
 		}
-		idx[key] = append(idx[key], indexedResource{kind: b.Kind, resource: r})
+		setIndexedResource(idx, key, indexedResource{kind: b.Kind, resource: r})
 		pendingTxns = append(pendingTxns, txns...)
 		root.infof("  ✓ %s\n", name)
 	}
@@ -574,6 +600,20 @@ func findConfigResource(cfg *Config, kind ResourceKind, name string) (Resource, 
 	return Resource{}, false
 }
 
+// setIndexedResource records entry under key, overwriting the entry with the
+// same kind and name in place. Both collision lookups stop at that same first
+// match, so appending would leave a stale duplicate ahead of the entry the next
+// lookup is meant to see.
+func setIndexedResource(idx map[string][]indexedResource, key string, entry indexedResource) {
+	for i, existing := range idx[key] {
+		if existing.kind == entry.kind && existing.resource.Name == entry.resource.Name {
+			idx[key][i] = entry
+			return
+		}
+	}
+	idx[key] = append(idx[key], entry)
+}
+
 // installLocalOne installs one local resource: validates, optionally previews,
 // then links via syncLocalResourceContext with transactional manifest handling.
 // srcDesc is shown in "Linking … → <srcDesc>" progress output.
@@ -592,7 +632,7 @@ func (o *addOptions) installLocalOne(ctx context.Context, cfg *Config, kind Reso
 		return err
 	}
 	o.root.infof("Linking %s %q → %s\n", kind, name, srcDesc)
-	txns, err := syncLocalResourceContext(ctx, o.root.agentsDir, kind, r, o.root.stderr(), tracker)
+	txns, err := syncLocalResourceContext(ctx, o.root.agentsDir, kind, r, o.root.stderr(), nil, tracker)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			_ = rollbackAll(txns)
@@ -626,19 +666,34 @@ func (o *addOptions) installLocalOne(ctx context.Context, cfg *Config, kind Reso
 	return nil
 }
 
+func resourceEqual(a, b Resource) bool {
+	return a.Name == b.Name &&
+		a.Repo == b.Repo &&
+		a.Path == b.Path &&
+		a.Ref == b.Ref &&
+		a.LocalPath == b.LocalPath &&
+		slices.Equal(a.Profiles, b.Profiles)
+}
+
 func installLocalBatch(ctx context.Context, root *rootOptions, cfg *Config, batch []batchItem, tracker *skillManifestCollisionTracker) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	before := manifestBytes(root.agentsDir)
 	idx := cfg.buildCollisionIndex()
+	cache := newResourceResolveCache()
 	var pendingTxns []installTxn
+	var cfgChanged bool
 
-	flushPending := func() error {
+	flushPending := func(touchSync bool) error {
 		if len(pendingTxns) == 0 {
 			return nil
 		}
+		prevLastSynced := cfg.LastSyncedAt
+		if touchSync && cfgChanged {
+			cfg.LastSyncedAt = nowFunc().UTC().Format(time.RFC3339)
+		}
 		if err := cfg.Save(root.agentsDir); err != nil {
+			cfg.LastSyncedAt = prevLastSynced
 			_ = rollbackAll(pendingTxns)
 			return err
 		}
@@ -656,16 +711,25 @@ func installLocalBatch(ctx context.Context, root *rootOptions, cfg *Config, batc
 		}
 		name := b.Resource.Name
 		r := b.Resource
-		if _, err := validateResourceName(name); err != nil {
-			_ = flushPending()
+		validName, err := validateResourceName(name)
+		if err != nil {
+			_ = flushPending(false)
 			return err
 		}
-		key := canonicalResourceName(name)
+		key := strings.ToLower(validName)
 		if err := checkCollisionAgainst(idx[key], b.Kind, r); err != nil {
-			_ = flushPending()
+			_ = flushPending(false)
 			return err
 		}
-		previous, hadPrevious := findConfigResource(cfg, b.Kind, name)
+		var previous Resource
+		var hadPrevious bool
+		for _, entry := range idx[key] {
+			if entry.kind == b.Kind && entry.resource.Name == name {
+				previous = entry.resource
+				hadPrevious = true
+				break
+			}
+		}
 		restore := func() {
 			if hadPrevious {
 				_ = cfg.addResourceValidated(b.Kind, previous)
@@ -674,11 +738,11 @@ func installLocalBatch(ctx context.Context, root *rootOptions, cfg *Config, batc
 			_, _ = cfg.RemoveResource(b.Kind, name)
 		}
 		if err := cfg.addResourceValidated(b.Kind, r); err != nil {
-			_ = flushPending()
+			_ = flushPending(false)
 			return err
 		}
 		root.infof("  Linking %s %q ...\n", b.Kind, name)
-		txns, err := syncLocalResourceContext(ctx, root.agentsDir, b.Kind, r, root.stderr(), tracker)
+		txns, err := syncLocalResourceContext(ctx, root.agentsDir, b.Kind, r, root.stderr(), cache, tracker)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				restore()
@@ -688,7 +752,7 @@ func installLocalBatch(ctx context.Context, root *rootOptions, cfg *Config, batc
 			}
 			if len(txns) == 0 {
 				restore()
-				_ = flushPending()
+				_ = flushPending(false)
 				return fmt.Errorf("link failed for %q: %w", name, err)
 			}
 			pendingTxns = append(pendingTxns, txns...)
@@ -702,7 +766,18 @@ func installLocalBatch(ctx context.Context, root *rootOptions, cfg *Config, batc
 			}
 			return fmt.Errorf("link failed for %q: %w", name, err)
 		}
-		idx[key] = append(idx[key], indexedResource{kind: b.Kind, resource: r})
+		if !hadPrevious {
+			cfgChanged = true
+		} else {
+			effective := r
+			if len(effective.Profiles) == 0 && len(previous.Profiles) > 0 {
+				effective.Profiles = previous.Profiles
+			}
+			if !resourceEqual(previous, effective) {
+				cfgChanged = true
+			}
+		}
+		setIndexedResource(idx, key, indexedResource{kind: b.Kind, resource: r})
 		pendingTxns = append(pendingTxns, txns...)
 		root.infof("  ✓ %s\n", name)
 	}
@@ -710,10 +785,9 @@ func installLocalBatch(ctx context.Context, root *rootOptions, cfg *Config, batc
 		_ = rollbackAll(pendingTxns)
 		return err
 	}
-	if err := flushPending(); err != nil {
+	if err := flushPending(true); err != nil {
 		return fmt.Errorf("saving manifest: %w", err)
 	}
-	touchLastSyncIfChanged(root.agentsDir, cfg, before, root.stderr())
 	return nil
 }
 

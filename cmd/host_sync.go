@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -137,6 +136,14 @@ func ensureRealSkillsDirsForSync(agentsDir string) error {
 	return repairSkillsDirs(agentsDir, true)
 }
 
+// isLinkOrJunction reports whether fi is a symbolic link or a Windows
+// directory junction (which Go's os.Lstat reports as os.ModeIrregular with
+// IsDir false). Cloud-placeholder directories report os.ModeIrregular with
+// IsDir true and are intentionally excluded.
+func isLinkOrJunction(fi os.FileInfo) bool {
+	return fi != nil && fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 && !fi.IsDir()
+}
+
 func repairSkillsDirs(agentsDir string, checkGeminiTarget bool) error {
 	dirs := []string{filepath.Join(agentsDir, "skills")}
 	home, err := os.UserHomeDir()
@@ -154,7 +161,7 @@ func repairSkillsDirs(agentsDir string, checkGeminiTarget bool) error {
 			}
 			return fmt.Errorf("checking %s: %w", p, lerr)
 		}
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		if isLinkOrJunction(fi) || !fi.IsDir() {
 			if checkGeminiTarget && p == geminiSkills && !isInvertedSkillsSymlink(home, p) {
 				continue
 			}
@@ -200,8 +207,10 @@ func createLink(src, dst string) error {
 	if err := symlinkFn(src, dst); err != nil {
 		if runtime.GOOS == "windows" {
 			if info, serr := os.Stat(src); serr == nil && info.IsDir() {
-				if jerr := exec.Command("cmd", "/c", "mklink", "/J", dst, src).Run(); jerr == nil {
+				if jerr := junctionFn(src, dst); jerr == nil {
 					return nil
+				} else {
+					return fmt.Errorf("creating link %s -> %s: %w (junction fallback failed: %v)", dst, src, err, jerr)
 				}
 			}
 		}
@@ -618,25 +627,76 @@ func isTrackedCommandTarget(dstDir, name, dst string, previous map[string]bool, 
 	return false
 }
 
+var ompMigrateRenameFn = os.Rename
+
+// ensureOMPSkillsLink ensures ompSkills is a link pointing to targetSkills.
+// If ompSkills is a real directory, entries are moved via rename after a
+// pre-flight collision scan; cross-device migration is refused rather than
+// copied so nested metadata (such as .git) and local files are never lost.
 func ensureOMPSkillsLink(targetSkills, ompSkills string) error {
 	fi, err := os.Lstat(ompSkills)
 	if err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-			if dest, rerr := os.Readlink(ompSkills); rerr == nil && samePath(dest, targetSkills) {
+		if isLinkOrJunction(fi) {
+			if sameSymlinkTarget(ompSkills, targetSkills) {
 				return nil
 			}
 			if err := os.Remove(ompSkills); err != nil {
 				return fmt.Errorf("removing old link %s: %w", ompSkills, err)
 			}
+		} else if !fi.IsDir() {
+			return fmt.Errorf("refusing to replace non-directory file %s with link to %s", ompSkills, targetSkills)
 		} else {
-			// Real directory: migrate any skills not yet in targetSkills, then remove it.
-			if entries, rerr := os.ReadDir(ompSkills); rerr == nil {
-				for _, e := range entries {
-					srcEntry := filepath.Join(ompSkills, e.Name())
-					dstEntry := filepath.Join(targetSkills, e.Name())
-					if _, lerr := os.Lstat(dstEntry); os.IsNotExist(lerr) {
-						_ = os.Rename(srcEntry, dstEntry)
+			// Real directory: check for collisions before mutating anything so
+			// locally edited entries in ompSkills are never silently deleted.
+			entries, rerr := os.ReadDir(ompSkills)
+			if rerr != nil {
+				return fmt.Errorf("reading %s for migration: %w", ompSkills, rerr)
+			}
+			var collisions []string
+			for _, e := range entries {
+				dstEntry := filepath.Join(targetSkills, e.Name())
+				dstInfo, lerr := os.Lstat(dstEntry)
+				if lerr != nil {
+					if !os.IsNotExist(lerr) {
+						return fmt.Errorf("checking %s before migrating %s: %w", dstEntry, filepath.Join(ompSkills, e.Name()), lerr)
 					}
+					continue
+				}
+				if isLinkOrJunction(dstInfo) {
+					if _, serr := os.Stat(dstEntry); errors.Is(serr, os.ErrNotExist) {
+						continue // broken link: replaced below
+					}
+				}
+				collisions = append(collisions, e.Name())
+			}
+			if len(collisions) > 0 {
+				sort.Strings(collisions)
+				return fmt.Errorf("refusing to replace %s: entry already exists in %s (%s)",
+					ompSkills, targetSkills, strings.Join(collisions, ", "))
+			}
+			for _, e := range entries {
+				srcEntry := filepath.Join(ompSkills, e.Name())
+				dstEntry := filepath.Join(targetSkills, e.Name())
+				if dstInfo, lerr := os.Lstat(dstEntry); lerr == nil {
+					if isLinkOrJunction(dstInfo) {
+						if _, serr := os.Stat(dstEntry); errors.Is(serr, os.ErrNotExist) {
+							if rerr := os.Remove(dstEntry); rerr != nil {
+								return fmt.Errorf("removing broken link %s before migrating %s: %w", dstEntry, srcEntry, rerr)
+							}
+						} else {
+							return fmt.Errorf("refusing to replace %s: %s appeared in %s during migration", ompSkills, e.Name(), targetSkills)
+						}
+					} else {
+						return fmt.Errorf("refusing to replace %s: %s appeared in %s during migration", ompSkills, e.Name(), targetSkills)
+					}
+				} else if !os.IsNotExist(lerr) {
+					return fmt.Errorf("checking %s before migrating %s: %w", dstEntry, srcEntry, lerr)
+				}
+				if err := ompMigrateRenameFn(srcEntry, dstEntry); err != nil {
+					if isCrossDeviceErr(err) {
+						return fmt.Errorf("cannot migrate %s to %s across devices: move it manually and re-run sync: %w", srcEntry, dstEntry, err)
+					}
+					return fmt.Errorf("migrating %s to %s: %w", srcEntry, dstEntry, err)
 				}
 			}
 			if err := os.RemoveAll(ompSkills); err != nil {
@@ -756,6 +816,9 @@ func syncOMPModelsYML(rootDir, srcPath, dstPath string) error {
 		if strings.HasSuffix(line, "\r") {
 			cr = "\r"
 			line = strings.TrimSuffix(line, "\r")
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
 		}
 		var keyPath, prefix string
 		if m := yamlKVLineRe.FindStringSubmatch(line); m != nil {

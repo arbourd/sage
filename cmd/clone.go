@@ -663,7 +663,7 @@ func cloneWithGitCLI(ctx context.Context, repo string, ref plumbing.ReferenceNam
 		return "", fmt.Errorf("creating temp dir: %w", err)
 	}
 
-	args := []string{"clone", "--depth", "1", "--single-branch", "--no-tags"}
+	args := append(append([]string(nil), gitHardenedConfigArgs...), "clone", "--depth", "1", "--single-branch", "--no-tags")
 	if ref != "" && ref != plumbing.HEAD {
 		args = append(args, "--branch", ref.Short())
 	}

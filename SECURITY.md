@@ -59,7 +59,7 @@ published, so a version you pinned always means the same bytes.
 
 | Boundary | Trust assumption | Enforcement |
 |---|---|---|
-| Remote git repositories (`sage add`, `sage sync`, `sage import`) | **Untrusted.** May contain symlinks, special files, path-traversal names, malformed YAML, oversized files, or hostile git hooks/filters. | Pure-Go `go-git` clone (no external `git` binary, so hooks/smudge filters/fsmonitor never execute); `Lstat` refusal of symlinks and special files; portable name validation + `securejoin`; `O_NOFOLLOW` on Unix writes; group/world write bits stripped (`&^ 0o022`); bounded manifest reads. |
+| Remote git repositories (`sage add`, `sage sync`, `sage import`) | **Untrusted.** May contain symlinks, special files, path-traversal names, malformed YAML, oversized files, or hostile git hooks/filters. | System `git` CLI preferred for blobless sparse partial clones (falling back to in-process `go-git`) with `-c core.hooksPath=/dev/null`, `-c core.autocrlf=false`, `-c core.eol=lf`, `-c core.fsmonitor=false`, `-c submodule.recurse=false`, `GIT_LFS_SKIP_SMUDGE=1`, and inherited `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE`/`GIT_COMMON_DIR` stripped; `Lstat` refusal of symlinks and special files; portable name validation + `securejoin`; `O_NOFOLLOW` on Unix writes; group/world write bits stripped (`&^ 0o022`); bounded manifest reads. |
 | Skill frontmatter & rule markdown (`SKILL.md`, `rules/*.md`) | **Untrusted.** May contain malformed YAML, multi-line scalars, or oversized inputs. | Strict YAML node inspection, 2 MiB size cap on `SKILL.md`, 10 MiB cap on config/rule files, fuzz-tested parsers. |
 | Harness mirror manifests (`.sage-commands.json`, `.sage-rules.json`, `.sage-profile-links`) and env vars (`SAGE_HOSTNAME`, `SAGE_GEMINI_PLUGIN`) | **Untrusted for path safety.** May be tampered with or misconfigured. | Every filename and identifier validated through `validateResourceName` and ancestor-symlink checks before read, write, or delete; host-local secret configs (`models.yml`, `mcp.json`, `mcp_config.json`) always written with mode `0600` (tightening any pre-existing wider mode). |
 | Local operator & `<agents-dir>/sage.yaml` | **Trusted operator intent**, validated fail-closed. | Strict YAML decoding (`KnownFields(true)`), single-document enforcement, schema version check, profile detection rules confined to the target repo root, atomic `fileflow` writes. |
@@ -68,12 +68,18 @@ published, so a version you pinned always means the same bytes.
 
 `sage add`, `sage sync`, `sage validate`, `sage list`, `sage show`, and `sage export`
 never execute scripts, hooks, or binaries found inside any cloned or local
-resource. Because git operations run in-process via `go-git`, git hooks and
-clean/smudge filters in untrusted repositories cannot run. External commands are
-invoked only in narrow, explicit paths: `gh auth token` (fixed arguments for
-GitHub HTTPS auth), `git rev-parse --git-common-dir` (only on `sage profile
-init-hook`), Windows `mklink /J` (directory junction fallback), and the user's
-configured editor/opener (only when the user explicitly passes `sage show --open`).
+resource. Normal sync uses the system `git` CLI (for sparse partial clones when
+git >= 2.27 is installed) with hooks disabled (`core.hooksPath=/dev/null`),
+fsmonitor and recursive submodules disabled, `GIT_LFS_SKIP_SMUDGE=1`, and
+inherited repo-targeting variables stripped, falling back to `go-git` in-process;
+note that operator-defined clean/smudge filters in the user's own git config are
+not disabled by `GIT_LFS_SKIP_SMUDGE=1`. External commands are invoked only in
+narrow, explicit paths: `gh auth token` (fixed arguments for GitHub HTTPS auth),
+`git rev-parse --git-common-dir` (only on `sage profile init-hook`), and the
+user's configured editor or OS file-browser reveal command (only when the user
+explicitly passes `sage show --open`). On Windows, directory junctions are
+created directly via Win32 `DeviceIoControl(FSCTL_SET_REPARSE_POINT)` without a
+shell.
 
 ### Residual risks (by design)
 

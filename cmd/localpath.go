@@ -132,10 +132,10 @@ func resolveLocalPath(raw string) (string, error) {
 	}
 
 	sub, hasCodePrefix := extractCodeSubpath(raw)
-	if !hasCodePrefix {
+	if !hasCodePrefix && expandedEnv != raw {
 		sub, hasCodePrefix = extractCodeSubpath(expandedEnv)
 	}
-	if !hasCodePrefix {
+	if !hasCodePrefix && expanded != expandedEnv && expanded != raw {
 		sub, hasCodePrefix = extractCodeSubpath(expanded)
 	}
 

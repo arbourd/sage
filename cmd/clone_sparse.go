@@ -152,7 +152,7 @@ func sparseCloneContext(ctx context.Context, repo string, ref plumbing.Reference
 	}
 	cloneArgs = append(cloneArgs, "--", repo, tmpDir)
 
-	sparseArgs := append([]string{"-C", tmpDir, "sparse-checkout", "set", "--no-cone"}, patterns...)
+	sparseArgs := append([]string{"-C", tmpDir, "sparse-checkout", "set", "--no-cone", "--"}, patterns...)
 	steps := [][]string{cloneArgs, sparseArgs, {"-C", tmpDir, "checkout"}}
 
 	var stepErr error
@@ -206,6 +206,16 @@ func requireSparseGit(ctx context.Context, gitBin string) error {
 	return nil
 }
 
+// gitHardenedConfigArgs pins checkout encoding and disables repository-level
+// hooks, fsmonitor, and recursive submodules on every system-git invocation.
+var gitHardenedConfigArgs = []string{
+	"-c", "core.autocrlf=false",
+	"-c", "core.eol=lf",
+	"-c", "core.hooksPath=/dev/null",
+	"-c", "core.fsmonitor=false",
+	"-c", "submodule.recurse=false",
+}
+
 // runGitGuarded runs one git step bounded by the guard's context, keeps its
 // stderr tail for the error, and never prompts for credentials.
 func runGitGuarded(guard *cloneGuard, gitBin string, args ...string) error {
@@ -216,7 +226,7 @@ func runGitGuarded(guard *cloneGuard, gitBin string, args ...string) error {
 	if label == "-C" && len(args) > 2 {
 		label = args[2]
 	}
-	args = append([]string{"-c", "core.autocrlf=false", "-c", "core.eol=lf"}, args...)
+	args = append(append([]string(nil), gitHardenedConfigArgs...), args...)
 	cmd := exec.CommandContext(guard.ctx, gitBin, args...)
 	isolateGitProcess(cmd)
 	cmd.Env = gitCLIEnv()
@@ -234,13 +244,31 @@ func runGitGuarded(guard *cloneGuard, gitBin string, args ...string) error {
 }
 
 // gitCLIEnv is the environment every system-git invocation runs with: the
-// machine's configured credentials are used, interactive prompts never are.
+// machine's configured credentials are used, interactive prompts never are,
+// inherited repository-targeting variables are stripped so a caller's GIT_DIR
+// cannot be mutated, and LFS smudge filters are skipped.
 func gitCLIEnv() []string {
-	return append(os.Environ(),
+	strip := map[string]bool{
+		"GIT_DIR":        true,
+		"GIT_WORK_TREE":  true,
+		"GIT_INDEX_FILE": true,
+		"GIT_COMMON_DIR": true,
+	}
+	base := os.Environ()
+	env := make([]string, 0, len(base)+5)
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if strip[strings.ToUpper(k)] {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env,
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_ASKPASS=",
 		"SSH_ASKPASS=",
 		"GCM_INTERACTIVE=never",
+		"GIT_LFS_SKIP_SMUDGE=1",
 	)
 }
 

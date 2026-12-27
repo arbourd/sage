@@ -1,10 +1,14 @@
 package cmd
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -99,6 +103,58 @@ func (o *rootOptions) resolveGlobalAgentsDir() string {
 	return filepath.Join(home, ".agents")
 }
 
+// resolveCanonicalPath resolves the longest existing ancestor prefix of p with
+// filepath.EvalSymlinks and re-appends the non-existing suffix components so
+// paths under symlinked ancestors (e.g. macOS /var -> /private/var) yield the
+// same key before and after agentsDir is created.
+func resolveCanonicalPath(p string) string {
+	canonical := filepath.Clean(p)
+	if abs, err := filepath.Abs(canonical); err == nil {
+		canonical = filepath.Clean(abs)
+	}
+	var suffix []string
+	curr := canonical
+	for {
+		if resolved, err := filepath.EvalSymlinks(curr); err == nil {
+			parts := append([]string{resolved}, suffix...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			return canonical
+		}
+		suffix = append([]string{filepath.Base(curr)}, suffix...)
+		curr = parent
+	}
+}
+
+// agentsLockKey returns a deterministic 16-hex-char identifier for agentsDir
+// so concurrent processes share one advisory lock file outside the agents tree
+// without creating agentsDir just to lock.
+func agentsLockKey(agentsDir string) string {
+	canonical := resolveCanonicalPath(agentsDir)
+	if runtime.GOOS == "windows" {
+		canonical = strings.ToLower(canonical)
+	}
+	sum := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// acquireAndRecover takes the exclusive advisory lock keyed to agentsDir
+// (stored outside the agents tree) and reconciles any abandoned staging/backup
+// paths from a crashed prior mutation. Only mutating commands call this;
+// read-only commands and --preview never touch disk.
+func acquireAndRecover(root *rootOptions, agentsDir string) (func(), error) {
+	unlock, err := acquireAgentsLock(agentsDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := recoverAbandonedInRoots(agentsDir); err != nil {
+		root.warnf("warning: recovering abandoned resource updates: %v\n", err)
+	}
+	return unlock, nil
+}
+
 // NewRootCmd constructs a fresh, isolated sage command tree with no shared
 // package-level command or flag state.
 func NewRootCmd() *cobra.Command {
@@ -154,14 +210,6 @@ Exit codes:
 			}
 
 			opts.verbosef("using agents directory: %s\n", opts.agentsDir)
-
-			// Best-effort reconciliation of abandoned staging/backup paths. This must
-			// not brick read-only commands (list/remove) that a user needs to inspect
-			// or repair state, so it warns rather than failing; the install paths
-			// re-check the specific destination and fail closed there.
-			if err := recoverAbandonedInRoots(opts.agentsDir); err != nil {
-				opts.warnf("warning: recovering abandoned resource updates: %v\n", err)
-			}
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
